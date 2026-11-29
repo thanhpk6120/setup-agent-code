@@ -49,7 +49,7 @@ Execute sequentially through 7 mandatory steps:
 
 ### Step 0: Restore Project Memory (Memorix)
 - Check whether `[Memorix Recall — post-compact]` was already auto-injected by `memorix-gate`.
-- If not present (or if you need deeper details on the active task), call MCP `memorix_search({ query: "<active task or module keywords>", quality: "fast" })` and `memorix_detail({ ids: ["obs:<id>"] })` on the most relevant decisions/fixes/gotchas so you do not re-analyze prior decisions from scratch.
+- If not present (or if you need deeper details on the active task), call MCP `memorix_search({ query: "<active task or module keywords>" })` (persistent hybrid vector + FTS5; or `quality: "fast"` for pure lexical lookup) and `memorix_detail({ typedRefs: ["obs:<id>"] })` on the most relevant decisions/fixes/gotchas so you do not re-analyze prior decisions from scratch.
 - If Memorix MCP is unavailable, skip gracefully and note it in the checklist.
 
 ### Step 1: Load Core Instructions (`AGENTS.md`)

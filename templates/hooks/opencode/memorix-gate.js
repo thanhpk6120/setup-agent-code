@@ -1,7 +1,8 @@
 // @opencode-plugin: memorix-gate
 // OpenCode v2 plugin (event-driven Memorix auto-recall & save gate):
+// - compaction: marks session for automatic post-compaction memory recall.
 // - context: 0ms no-op on normal turns; auto-recalls SQLite FTS5 memories ONLY on
-//   session start, post-compaction (`session.compacted`), or context-gap prompts.
+//   session start, post-compaction (`compaction`), or context-gap prompts.
 // - experimental.idle: if the session edited files without a subsequent Memorix save call, sends one synthetic reminder.
 import { Plugin } from '@opencode/plugin';
 
@@ -9,7 +10,7 @@ let recallModPromise = null;
 function loadRecallMod() {
   if (!recallModPromise) {
     recallModPromise = (async () => {
-      for (const rel of ['./memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+      for (const rel of ['../hooks/memorix-recall.mjs', './memorix-recall.mjs', '../common/memorix-recall.mjs']) {
         try {
           return await import(new URL(rel, import.meta.url).href);
         } catch {}
@@ -24,6 +25,7 @@ const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch'
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
+const SYNTHETIC_PROMPT_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function extractText(raw) {
   if (typeof raw === 'string') return raw;
@@ -49,16 +51,23 @@ function isReadOnlyAgent(event) {
   return String(name).trim().toLowerCase() === 'advisor-readonly';
 }
 
-function extractPromptFromEvent(event) {
-  if (typeof event?.prompt === 'string') return event.prompt;
-  if (typeof event?.userMessage === 'string') return event.userMessage;
+function extractPromptInfo(event) {
+  if (typeof event?.prompt === 'string' && event.prompt.trim()) {
+    return { prompt: event.prompt, key: `p:${event.prompt}` };
+  }
+  if (typeof event?.userMessage === 'string' && event.userMessage.trim()) {
+    return { prompt: event.userMessage, key: `u:${event.userMessage}` };
+  }
   if (Array.isArray(event?.messages)) {
     for (let i = event.messages.length - 1; i >= 0; i--) {
       const m = event.messages[i];
-      if (m && m.role === 'user') return extractText(m.content ?? m.text ?? m.parts);
+      if (m && m.role === 'user') {
+        const text = extractText(m.content ?? m.text ?? m.parts);
+        if (text) return { prompt: text, key: `m:${m.id ?? i}:${text}` };
+      }
     }
   }
-  return '';
+  return { prompt: '', key: '' };
 }
 
 export default Plugin.define({
@@ -67,12 +76,12 @@ export default Plugin.define({
     const loadedSessions = new Set();
     const remindedStart = new Set();
     const pendingCompact = new Set();
-    const lastGapPrompt = new Map();
+    const lastGapKey = new Map();
     const editState = new Map();
 
-    // Listen to compaction events when exposed by OpenCode runtime
+    // Official @opencode/plugin SessionHooks compaction event
     try {
-      await ctx.session.hook('compacted', (event) => {
+      await ctx.session.hook('compaction', (event) => {
         if (event?.sessionID) {
           pendingCompact.add(event.sessionID);
           loadedSessions.delete(event.sessionID);
@@ -85,26 +94,40 @@ export default Plugin.define({
       if (!event?.sessionID) return;
 
       const recallMod = await loadRecallMod();
-      const prompt = extractPromptFromEvent(event);
+      const { prompt, key: promptKey } = extractPromptInfo(event);
+      if (prompt && (recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(prompt) : SYNTHETIC_PROMPT_RE.test(prompt.trim()))) {
+        return;
+      }
       const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(prompt) : false;
       const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(prompt) : false;
+
+      if (!isContextGap && prompt) {
+        lastGapKey.delete(event.sessionID);
+      }
 
       let reason = '';
       if (pendingCompact.has(event.sessionID)) {
         pendingCompact.delete(event.sessionID);
+        if (isContextGap && promptKey) lastGapKey.set(event.sessionID, promptKey);
         reason = 'post-compact';
       } else if (!loadedSessions.has(event.sessionID) && !remindedStart.has(event.sessionID)) {
         if (isTrivial) return;
+        if (isContextGap && promptKey) lastGapKey.set(event.sessionID, promptKey);
         reason = 'session-start';
-      } else if (isContextGap && prompt && lastGapPrompt.get(event.sessionID) !== prompt) {
-        lastGapPrompt.set(event.sessionID, prompt);
+      } else if (isContextGap && promptKey && lastGapKey.get(event.sessionID) !== promptKey) {
+        lastGapKey.set(event.sessionID, promptKey);
         reason = 'context-gap';
       } else {
         return;
       }
 
       remindedStart.add(event.sessionID);
-      const cwd = event.cwd || event.directory || event.workspaceRoot || process.cwd();
+      const cwd = ctx?.location?.directory
+        || ctx?.location?.project?.directory
+        || event.cwd
+        || event.directory
+        || event.workspaceRoot
+        || process.cwd();
       let text = '';
       if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
         try {
@@ -115,10 +138,10 @@ export default Plugin.define({
       if (!text) {
         text = recallMod?.buildFallbackReminder
           ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
-          : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần) để nạp ngữ cảnh dự án.';
+          : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
       }
       if (Array.isArray(event.system)) {
-        event.system.push({ text });
+        event.system.push({ type: 'text', text });
       }
     });
 

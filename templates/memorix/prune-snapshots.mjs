@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -7,23 +8,112 @@ const rawKeep = Number(process.env.MEMORIX_KEEP_SNAPSHOTS ?? 5);
 const KEEP_PER_PROJECT = Number.isInteger(rawKeep) && rawKeep >= 1 ? rawKeep : 5;
 const DRY_RUN = process.argv.includes('--dry-run');
 
-const nodeBin = fs.realpathSync(process.execPath);
-const nodeDir = path.dirname(nodeBin);
-const sqliteCandidates = [
-  path.join(nodeDir, 'node_modules', 'memorix', 'node_modules', 'better-sqlite3'),
-  path.join(nodeDir, 'node_modules', 'better-sqlite3'),
-  path.resolve(nodeDir, '..', 'lib', 'node_modules', 'memorix', 'node_modules', 'better-sqlite3')
-];
-const sqlitePath = sqliteCandidates.find((p) => fs.existsSync(p));
-if (!sqlitePath) {
-  console.error('Cannot find better-sqlite3 near', nodeDir);
-  process.exit(1);
+function locateBetterSqlite3() {
+  let realNode = process.execPath;
+  try { realNode = fs.realpathSync(process.execPath); } catch {}
+  const roots = new Set();
+  for (const bin of [process.execPath, realNode]) {
+    const d = path.dirname(bin);
+    roots.add(path.join(d, 'node_modules'));
+    roots.add(path.resolve(d, '..', 'lib', 'node_modules'));
+  }
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    roots.add(path.join(appData, 'npm', 'node_modules'));
+  } else {
+    roots.add('/opt/homebrew/lib/node_modules');
+    roots.add('/usr/local/lib/node_modules');
+  }
+  const probeRoots = (rootList) => {
+    for (const root of rootList) {
+      for (const rel of [path.join('memorix', 'node_modules', 'better-sqlite3'), 'better-sqlite3']) {
+        const p = path.join(root, rel);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+    return '';
+  };
+  const found = probeRoots(roots);
+  if (found) return found;
+  try {
+    const res = process.platform === 'win32'
+      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd root -g'], { encoding: 'utf8', timeout: 5000, windowsHide: true })
+      : spawnSync('npm', ['root', '-g'], { encoding: 'utf8', timeout: 5000 });
+    const out = (res.stdout || '').trim();
+    if (res.status === 0 && out) {
+      return probeRoots([out]);
+    }
+  } catch {}
+  return '';
 }
 
-const require = createRequire(import.meta.url);
-const Database = require(sqlitePath);
+async function openDatabase(dbPath) {
+  const sqlitePath = locateBetterSqlite3();
+  if (sqlitePath) {
+    let db = null;
+    try {
+      const require = createRequire(import.meta.url);
+      const Database = require(sqlitePath);
+      db = new Database(dbPath);
+      db.pragma('busy_timeout = 10000');
+      db.pragma('foreign_keys = ON');
+      return {
+        prepare: (sql) => db.prepare(sql),
+        exec: (sql) => db.exec(sql),
+        runTransaction: (fn) => db.transaction(fn)(),
+        walCheckpointTruncate: () => db.pragma('wal_checkpoint(TRUNCATE)'),
+        close: () => db.close()
+      };
+    } catch {
+      try { db?.close?.(); } catch {}
+    }
+  }
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON;');
+  return {
+    prepare: (sql) => db.prepare(sql),
+    exec: (sql) => db.exec(sql),
+    runTransaction: (fn) => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        fn();
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+    walCheckpointTruncate: () => db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').all(),
+    close: () => db.close()
+  };
+}
 
-const dbPath = path.join(os.homedir(), '.memorix', 'data', 'memorix.db');
+function isEmbeddingOffInConfig(configPath) {
+  try {
+    if (!fs.existsSync(configPath)) return false;
+    const raw = fs.readFileSync(configPath, 'utf8');
+    let inEmbedding = false;
+    for (const line of raw.split(/\r?\n/)) {
+      const noComment = line.replace(/#.*$/, '').trim();
+      if (!noComment) continue;
+      const header = noComment.match(/^\[([^\]]+)\]$/);
+      if (header) {
+        inEmbedding = header[1].trim().toLowerCase() === 'embedding';
+        continue;
+      }
+      if (inEmbedding && /^provider\s*=\s*["']off["']$/i.test(noComment)) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+const homeDir = process.platform === 'win32'
+  ? (process.env.USERPROFILE || process.env.HOME || os.homedir())
+  : (process.env.HOME || os.homedir());
+const dbPath = path.join(homeDir, '.memorix', 'data', 'memorix.db');
 if (!fs.existsSync(dbPath)) {
   console.error('Database not found:', dbPath);
   process.exit(1);
@@ -33,9 +123,7 @@ const sizeMB = (p) => (fs.existsSync(p) ? +(fs.statSync(p).size / (1024 * 1024))
 const beforeDbMB = sizeMB(dbPath);
 const beforeWalMB = sizeMB(`${dbPath}-wal`);
 
-const db = new Database(dbPath);
-db.pragma('busy_timeout = 10000');
-db.pragma('foreign_keys = ON');
+const db = await openDatabase(dbPath);
 
 const obsBefore = db.prepare('SELECT COUNT(*) AS n FROM observations').get().n;
 const snapsBefore = db.prepare('SELECT COUNT(*) AS n FROM code_state_snapshots').get().n;
@@ -47,14 +135,10 @@ const hasCodeSymbols = hasTable('code_symbols');
 const hasCodeEdges = hasTable('code_edges');
 const hasMaintenanceJobs = hasTable('maintenance_jobs');
 
-const configPath = path.join(os.homedir(), '.memorix', 'config.toml');
-let embeddingOff = false;
-try {
-  if (fs.existsSync(configPath)) {
-    const cfgRaw = fs.readFileSync(configPath, 'utf8');
-    embeddingOff = /\[embedding\][\s\S]*?provider\s*=\s*"off"/i.test(cfgRaw);
-  }
-} catch {}
+const configPath = path.join(homeDir, '.memorix', 'config.toml');
+const embeddingOff = isEmbeddingOffInConfig(configPath);
+const nowMs = Date.now();
+const completedCutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
 
 const toDelete = db.prepare(`
   WITH ranked AS (
@@ -68,13 +152,15 @@ const toDelete = db.prepare(`
 const staleTempPathsCount = hasCodeFiles
   ? db.prepare("SELECT COUNT(*) AS n FROM code_files WHERE path LIKE '%/.tmp-engine/%' OR path LIKE '%\\.tmp-engine\\%' OR path LIKE 'tests/.tmp-engine/%'").get().n
   : 0;
+
+const staleJobsWhere = `
+  status = 'failed'
+  OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < ?))
+  OR (status = 'completed' AND updated_at < ?)
+  ${embeddingOff ? "OR (kind = 'vector-backfill' AND status IN ('pending', 'retry'))" : ''}
+`;
 const staleJobsCount = hasMaintenanceJobs
-  ? db.prepare(`
-      SELECT COUNT(*) AS n FROM maintenance_jobs
-      WHERE status IN ('failed', 'running')
-        OR (status = 'completed' AND updated_at < ?)
-        ${embeddingOff ? "OR (kind = 'vector-backfill' AND status IN ('pending', 'retry'))" : ''}
-    `).get(Date.now() - 7 * 24 * 60 * 60 * 1000).n
+  ? db.prepare(`SELECT COUNT(*) AS n FROM maintenance_jobs WHERE ${staleJobsWhere}`).get(nowMs, completedCutoffMs).n
   : 0;
 
 console.log(`Observations: ${obsBefore} (untouched)`);
@@ -86,7 +172,7 @@ console.log(`Size before: db=${beforeDbMB} MB, wal=${beforeWalMB} MB`);
 
 try {
   if (!DRY_RUN) {
-    const tx = db.transaction(() => {
+    db.runTransaction(() => {
       if (toDelete.length > 0) {
         const delSet = new Set(toDelete);
         const clearStmt = db.prepare('UPDATE code_state_snapshots SET previousSnapshotId = NULL WHERE previousSnapshotId = ?');
@@ -117,15 +203,9 @@ try {
         db.prepare('DELETE FROM code_files WHERE snapshotId IS NOT NULL AND snapshotId NOT IN (SELECT id FROM code_state_snapshots)').run();
       }
       if (hasMaintenanceJobs && staleJobsCount > 0) {
-        db.prepare(`
-          DELETE FROM maintenance_jobs
-          WHERE status IN ('failed', 'running')
-            OR (status = 'completed' AND updated_at < ?)
-            ${embeddingOff ? "OR (kind = 'vector-backfill' AND status IN ('pending', 'retry'))" : ''}
-        `).run(Date.now() - 7 * 24 * 60 * 60 * 1000);
+        db.prepare(`DELETE FROM maintenance_jobs WHERE ${staleJobsWhere}`).run(nowMs, completedCutoffMs);
       }
     });
-    tx();
   }
 
   const obsAfter = db.prepare('SELECT COUNT(*) AS n FROM observations').get().n;
@@ -145,7 +225,7 @@ try {
         console.warn('VACUUM skipped (DB busy — close running memorix/agent processes and re-run):', e.message);
       }
       try {
-        const ck = db.pragma('wal_checkpoint(TRUNCATE)');
+        const ck = db.walCheckpointTruncate();
         console.log('WAL checkpoint:', JSON.stringify(ck));
       } catch (e) {
         console.warn('WAL checkpoint skipped:', e.message);

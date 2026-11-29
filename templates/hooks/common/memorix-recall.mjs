@@ -45,6 +45,7 @@ const CONTEXT_GAP_RE = new RegExp([
 
 const NOISE_TITLE_RE = /^(?:Used\s+\w+|Activity\s*\([^)]+\)|Ran:\s+|Changed\s+\S+|Updated\s+\.|Independent\s+Reviewer\s*:)/i;
 const HOOK_RAW_NARRATIVE_RE = /^File:\s+.+\s+Tool:\s+\w+/i;
+const SYNTHETIC_PROMPT_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|<local-command-[^>]*>|<task-notification>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 const TYPE_PRIORITY = {
   decision: 4,
@@ -67,7 +68,17 @@ export function cleanUserPromptText(raw) {
   return text;
 }
 
+export function isSyntheticPrompt(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (SYNTHETIC_PROMPT_PREFIX_RE.test(trimmed)) return true;
+  const cleaned = cleanUserPromptText(trimmed);
+  return Boolean(cleaned && SYNTHETIC_PROMPT_PREFIX_RE.test(cleaned));
+}
+
 export function isTrivialPrompt(raw) {
+  if (isSyntheticPrompt(raw)) return false;
   const text = cleanUserPromptText(raw);
   if (!text) return false;
   if (text.length <= 40 && TRIVIAL_PROMPT_RE.test(text)) return true;
@@ -75,6 +86,7 @@ export function isTrivialPrompt(raw) {
 }
 
 export function isContextGapPrompt(raw) {
+  if (isSyntheticPrompt(raw)) return false;
   const text = cleanUserPromptText(raw);
   if (!text) return false;
   return CONTEXT_GAP_RE.test(text);
@@ -83,7 +95,6 @@ export function isContextGapPrompt(raw) {
 export function extractSearchTerms(raw, maxTerms = 8) {
   const text = cleanUserPromptText(raw);
   if (!text) return [];
-  // Keep identifiers (foo-bar, foo_bar, foo.mjs, /path/seg) and words >= 3 chars
   const matches = text.match(/[\p{L}\p{N}_./-]{3,}/gu) || [];
   const seen = new Set();
   const terms = [];
@@ -93,7 +104,6 @@ export function extractSearchTerms(raw, maxTerms = 8) {
     const lower = cleaned.toLowerCase();
     if (STOPWORDS.has(lower)) continue;
     if (/^\d+$/.test(lower)) continue;
-    // Split path/slash tokens into searchable sub-tokens too, preserving compound identifiers
     const subParts = cleaned.includes('/') ? cleaned.split('/').filter((p) => p.length >= 3) : [cleaned];
     for (const part of subParts) {
       const pLower = part.toLowerCase();
@@ -123,23 +133,37 @@ function findGitRoot(startDir) {
   return null;
 }
 
+function resolveGitConfigPath(gitRoot) {
+  let gitDir = path.join(gitRoot, '.git');
+  if (fs.existsSync(gitDir) && fs.statSync(gitDir).isFile()) {
+    const ptr = fs.readFileSync(gitDir, 'utf8').match(/^gitdir:\s*(.+)$/mi);
+    if (ptr) gitDir = path.resolve(gitRoot, ptr[1].trim());
+  }
+  const directCfg = path.join(gitDir, 'config');
+  if (fs.existsSync(directCfg)) return directCfg;
+  // Git worktree: .git/worktrees/<name> stores a `commondir` pointer to the shared .git dir
+  const commonDirFile = path.join(gitDir, 'commondir');
+  if (fs.existsSync(commonDirFile)) {
+    const rel = fs.readFileSync(commonDirFile, 'utf8').trim();
+    if (rel) {
+      const commonCfg = path.join(path.resolve(gitDir, rel), 'config');
+      if (fs.existsSync(commonCfg)) return commonCfg;
+    }
+  }
+  return '';
+}
+
 function readGitOriginSlug(gitRoot) {
   if (!gitRoot) return { slug: '', remoteUrl: '' };
   try {
-    let gitDir = path.join(gitRoot, '.git');
-    if (fs.existsSync(gitDir) && fs.statSync(gitDir).isFile()) {
-      const ptr = fs.readFileSync(gitDir, 'utf8').match(/^gitdir:\s*(.+)$/mi);
-      if (ptr) gitDir = path.resolve(gitRoot, ptr[1].trim());
-    }
-    const cfgPath = path.join(gitDir, 'config');
-    if (!fs.existsSync(cfgPath)) return { slug: '', remoteUrl: '' };
+    const cfgPath = resolveGitConfigPath(gitRoot);
+    if (!cfgPath) return { slug: '', remoteUrl: '' };
     const cfg = fs.readFileSync(cfgPath, 'utf8');
     const secMatch = cfg.match(/\[remote\s+"origin"\]([\s\S]*?)(?:\r?\n\[|$)/i);
     if (!secMatch) return { slug: '', remoteUrl: '' };
     const urlMatch = secMatch[1].match(/^\s*url\s*=\s*(.+)$/mi);
     if (!urlMatch) return { slug: '', remoteUrl: '' };
     const remoteUrl = urlMatch[1].trim();
-    // Strip credentials if present: https://token@host/owner/repo.git -> owner/repo
     const cleaned = remoteUrl
       .replace(/\.git$/i, '')
       .replace(/^[a-z]+:\/\/(?:[^@/\s]+@)?[^/]+\//i, '')
@@ -170,7 +194,6 @@ export function resolveProjectIds(cwd, dataDir) {
   const rootKey = normalizePathKey(root);
   const cwdKey = normalizePathKey(effectiveCwd);
 
-  // 1. Match ~/.memorix/data/.project-aliases.json first (authoritative canonical + alias mapping)
   try {
     const aliasPath = path.join(dataDir, '.project-aliases.json');
     if (fs.existsSync(aliasPath)) {
@@ -298,6 +321,23 @@ export async function recallProjectMemories({
     const terms = extractSearchTerms(prompt, 8);
     const ftsQuery = buildFtsQuery(terms);
 
+    let cleanRecentAll = [];
+    const runRecent = (excludeHooks) => db.prepare(`
+      SELECT id, entityName, type, title, narrative, filesModified, createdAt, projectId, source
+      FROM observations
+      WHERE projectId IN (${placeholders})
+        AND (status IS NULL OR status = 'active')
+        AND (type IS NULL OR type != 'probe')
+        AND (entityName IS NULL OR entityName != 'user-profile')
+        ${excludeHooks ? "AND (source IS NULL OR source != 'hook')" : ''}
+      ORDER BY id DESC
+      LIMIT 24
+    `).all(...projectIds);
+
+    try {
+      cleanRecentAll = runRecent(true).filter((r) => !isNoiseRow(r));
+    } catch {}
+
     let matched = [];
     if (ftsQuery) {
       try {
@@ -305,7 +345,7 @@ export async function recallProjectMemories({
           db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts'").get()
         );
         if (hasFts) {
-          const rows = db.prepare(`
+          const runFts = (excludeHooks) => db.prepare(`
             SELECT o.id, o.entityName, o.type, o.title, o.narrative, o.filesModified, o.createdAt, o.projectId, o.source,
                    bm25(observations_fts, 2.0, 3.0, 1.0, 1.0, 0.8, 1.5, 0.3) AS rank
             FROM observations_fts
@@ -314,12 +354,17 @@ export async function recallProjectMemories({
               AND o.projectId IN (${placeholders})
               AND (o.status IS NULL OR o.status = 'active')
               AND (o.type IS NULL OR o.type != 'probe')
+              AND (o.entityName IS NULL OR o.entityName != 'user-profile')
+              ${excludeHooks ? "AND (o.source IS NULL OR o.source != 'hook')" : ''}
             ORDER BY rank ASC, o.id DESC
-            LIMIT 16
+            LIMIT 24
           `).all(ftsQuery, ...projectIds);
-          const cleanRows = rows.filter((r) => !isNoiseRow(r));
-          const pool = cleanRows.length > 0 ? cleanRows : rows;
-          // Re-rank lightly by type signal while preserving BM25 relevance order
+
+          const primaryRows = runFts(true).filter((r) => !isNoiseRow(r));
+          // Only fall back to hook-sourced rows when the project has zero clean memories at all
+          const pool = primaryRows.length > 0
+            ? primaryRows
+            : (cleanRecentAll.length === 0 ? runFts(false) : []);
           pool.sort((a, b) => {
             const pa = (TYPE_PRIORITY[a.type] || 1) * 0.15;
             const pb = (TYPE_PRIORITY[b.type] || 1) * 0.15;
@@ -334,20 +379,21 @@ export async function recallProjectMemories({
 
     let recent = [];
     try {
-      const rows = db.prepare(`
-        SELECT id, entityName, type, title, narrative, filesModified, createdAt, projectId, source
-        FROM observations
-        WHERE projectId IN (${placeholders})
-          AND (status IS NULL OR status = 'active')
-          AND (type IS NULL OR type != 'probe')
-        ORDER BY id DESC
-        LIMIT 24
-      `).all(...projectIds);
-      const nonNoise = rows.filter((r) => !seenIds.has(r.id) && !isNoiseRow(r));
-      const fallback = rows.filter((r) => !seenIds.has(r.id));
-      const picked = nonNoise.length > 0 ? nonNoise : fallback;
+      const cleanUnseen = cleanRecentAll.filter((r) => !seenIds.has(r.id));
+      // Never backfill hook noise into Recent when clean memories already exist (matched or recent)
+      const picked = cleanUnseen.length > 0
+        ? cleanUnseen
+        : (matched.length === 0 && cleanRecentAll.length === 0
+            ? runRecent(false).filter((r) => !seenIds.has(r.id))
+            : []);
       recent = picked.slice(0, maxRecent);
+      for (const r of recent) seenIds.add(r.id);
     } catch {}
+
+    // If this project has 0 project memories, do not suppress fallback with only global user-profile
+    if (matched.length + recent.length === 0) {
+      return { ok: false, reason: 'empty', projectId: primaryId, elapsedMs: Date.now() - started };
+    }
 
     let profile = [];
     try {
@@ -358,50 +404,66 @@ export async function recallProjectMemories({
           AND (status IS NULL OR status = 'active')
         ORDER BY id DESC
         LIMIT ?
-      `).all(maxProfile);
-      profile = rows;
+      `).all(maxProfile + 2);
+      profile = rows.filter((r) => !seenIds.has(r.id)).slice(0, maxProfile);
+      for (const r of profile) seenIds.add(r.id);
     } catch {}
 
     const elapsedMs = Date.now() - started;
-    const total = matched.length + recent.length + profile.length;
-    if (total === 0) {
+    const footerLine = '> Cần đọc chi tiết đầy đủ một mục: gọi `memorix_detail({ typedRefs: ["obs:<id>"] })`. Chuyển sang mảng khác chưa có ở trên: gọi `memorix_search({ query: "<từ khóa>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa tức thì).';
+    const bodySections = [];
+    let renderedMatched = 0;
+    let renderedRecent = 0;
+    let renderedProfile = 0;
+
+    // Reserve header + footer length so total formatted text stays strictly bounded
+    const reservedChars = 220 + footerLine.length;
+    const bodyBudget = Math.max(600, maxChars - reservedChars);
+    let usedChars = 0;
+
+    const appendSection = (heading, items, narrativeLen, counterCb) => {
+      if (!items || items.length === 0) return;
+      const sectionLines = [];
+      let sectionCost = heading.length + 2;
+      for (const item of items) {
+        const line = formatEntryLine(item, narrativeLen);
+        if (usedChars + sectionCost + line.length + 1 > bodyBudget) break;
+        sectionLines.push(line);
+        sectionCost += line.length + 1;
+        counterCb();
+      }
+      if (sectionLines.length > 0) {
+        bodySections.push('', heading, ...sectionLines);
+        usedChars += sectionCost;
+      }
+    };
+
+    appendSection('### Liên quan đến yêu cầu hiện tại', matched, 165, () => { renderedMatched += 1; });
+    appendSection('### Ngữ cảnh gần nhất của dự án', recent, 140, () => { renderedRecent += 1; });
+    if (profile.length > 0) {
+      appendSection('### Hồ sơ người dùng', profile, 120, () => { renderedProfile += 1; });
+    }
+
+    const totalCount = renderedMatched + renderedRecent + renderedProfile;
+    if (totalCount === 0) {
       return { ok: false, reason: 'empty', projectId: primaryId, elapsedMs };
     }
 
     const lines = [
       `[Memorix Recall — ${reason} | project: ${primaryId}]`,
-      `Đã tự động nạp ${total} ký ức liên quan từ bộ nhớ dự án (SQLite FTS5 read-only, ${elapsedMs}ms). Dùng trực tiếp trước khi phân tích lại codebase:`
-    ];
-
-    const appendSection = (heading, items, narrativeLen) => {
-      if (!items || items.length === 0) return;
-      const sectionLines = ['', heading];
-      for (const item of items) {
-        const line = formatEntryLine(item, narrativeLen);
-        const candidate = [...lines, ...sectionLines, line].join('\n');
-        if (candidate.length > maxChars) break;
-        sectionLines.push(line);
-      }
-      if (sectionLines.length > 2) lines.push(...sectionLines);
-    };
-
-    appendSection('### Liên quan đến yêu cầu hiện tại', matched, 165);
-    appendSection('### Ngữ cảnh gần nhất của dự án', recent, 140);
-    if (profile.length > 0) {
-      appendSection('### Hồ sơ người dùng', profile, 120);
-    }
-
-    lines.push(
+      `Đã tự động nạp ${totalCount} ký ức liên quan từ bộ nhớ dự án (SQLite FTS5 read-only, ${elapsedMs}ms). Dùng trực tiếp trước khi phân tích lại codebase:`,
+      ...bodySections,
       '',
-      '> Cần đọc chi tiết đầy đủ một mục: gọi `memorix_detail({ ids: ["obs:<id>"] })`. Chuyển sang mảng khác chưa có ở trên: gọi `memorix_search({ query: "<từ khóa>", quality: "fast" })`.'
-    );
+      footerLine
+    ];
 
     return {
       ok: true,
       projectId: primaryId,
-      matchedCount: matched.length,
-      recentCount: recent.length,
-      profileCount: profile.length,
+      matchedCount: renderedMatched,
+      recentCount: renderedRecent,
+      profileCount: renderedProfile,
+      totalCount,
       elapsedMs,
       text: lines.join('\n')
     };
@@ -426,5 +488,5 @@ export function buildFallbackReminder({ reason = 'session-start', includeAppBind
   const bindHint = includeAppBindHint
     ? ' (nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` trước)'
     : '';
-  return `${prefix}: gọi MCP \`memorix_search({ query: "<từ khóa task>", quality: "fast" })\` (và \`memorix_project_context\` nếu cần tóm tắt nhanh trạng thái repo)${bindHint}; dùng \`memorix_detail\` để đọc sâu các \`obs:<id>\` quan trọng. Chỉ bỏ qua nếu là chào hỏi thuần túy.`;
+  return `${prefix}: gọi MCP \`memorix_search({ query: "<từ khóa task>" })\` (hybrid semantic + FTS5; thêm \`quality: "fast"\` nếu chỉ cần tra từ khóa nhanh) hoặc \`memorix_project_context\` nếu cần tóm tắt nhanh trạng thái repo${bindHint}; dùng \`memorix_detail({ typedRefs: ["obs:<id>"] })\` để đọc sâu các mục quan trọng. Chỉ bỏ qua nếu là chào hỏi thuần túy.`;
 }

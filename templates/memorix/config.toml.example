@@ -11,10 +11,11 @@ base_url = "https://openrouter.ai/api/v1"
 api_key = "<OPENROUTER_API_KEY>"
 
 [embedding]
-# Default "off" uses persistent SQLite FTS5/BM25 (fast, reliable, zero model download).
-# Avoid "fastembed" while the upstream qdrant-fastembed GCS bucket returns AccessDenied.
-# Optional alternatives: "api" (with base_url/api_key/model) or "transformers".
-provider = "off"
+# Default "fastembed" uses fastembed@^3.0.0 (HuggingFace Hub: Qdrant/bge-small-en-v1.5-onnx-Q, 384d,
+# cached centrally in ~/.memorix/models) paired with MEMORIX_ORAMA_HYDRATION_THRESHOLD=1 for fast
+# persistent hybrid search (LanceDB vector + SQLite FTS5 RRF).
+# Optional alternatives: "off" (pure SQLite FTS5/BM25), "api" (base_url/api_key/model), or "transformers".
+provider = "fastembed"
 
 [git]
 auto_hook = true

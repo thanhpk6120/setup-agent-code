@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
@@ -100,9 +101,13 @@ function resolveFallbackBin(bin) {
 function runFallbackStdio(rawBin, args) {
   const bin = resolveFallbackBin(rawBin);
   const isWinCmd = process.platform === 'win32' && (/\.(cmd|bat)$/i.test(bin) || !/[\\/]/.test(bin));
+  const homeDir = process.platform === 'win32'
+    ? (process.env.USERPROFILE || process.env.HOME || os.homedir())
+    : (process.env.HOME || os.homedir());
   const childEnv = {
     ...process.env,
-    MEMORIX_ORAMA_HYDRATION_THRESHOLD: process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD || '1'
+    MEMORIX_ORAMA_HYDRATION_THRESHOLD: process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD || '1',
+    MEMORIX_FASTEMBED_CACHE_DIR: process.env.MEMORIX_FASTEMBED_CACHE_DIR || path.join(homeDir, '.memorix', 'models')
   };
   const child = isWinCmd
     ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', bin, ...args], { stdio: 'inherit', env: childEnv })

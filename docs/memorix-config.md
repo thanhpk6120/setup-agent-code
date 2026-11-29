@@ -1,6 +1,6 @@
 # Hướng dẫn cấu hình & tối ưu Memorix (`~/.memorix/config.toml`)
 
-Tài liệu này hướng dẫn cấu hình Memorix, xử lý các lỗi thường gặp (`fastembed` GCS `AccessDenied`, phình RAM `serve-http`, lỗi `scope: "project"` hybrid search trả 0 kết quả) và cơ chế **Event-Driven Auto-Recall** để áp dụng nhanh trên máy mới sau khi chạy bộ cài `install.ps1` / `install.sh`.
+Tài liệu này hướng dẫn cấu hình Memorix với **`fastembed@^3.0.0` + Hybrid Search bền vững** (LanceDB vector 384d + SQLite FTS5 RRF), xử lý triệt để các lỗi thường gặp (`fastembed@2.1.0` GCS `AccessDenied`, `memorix@1.10.5` khóa `embeddingEnabled=false` khi `serve-http` khởi động, phình RAM `serve-http`, lỗi `scope: "project"` trả 0 kết quả) và cơ chế **Event-Driven Auto-Recall** để áp dụng nhanh trên máy mới sau khi chạy bộ cài `install.ps1` / `install.sh`.
 
 ---
 
@@ -16,7 +16,7 @@ Tạo hoặc cập nhật file cấu hình toàn cục của Memorix tại:
 
 ---
 
-## 2. Cấu hình khuyến nghị (OpenRouter `:free` + SQLite FTS5/BM25)
+## 2. Cấu hình khuyến nghị (OpenRouter `:free` + `fastembed@^3.0.0` Hybrid)
 
 ```toml
 [agent]
@@ -32,10 +32,11 @@ base_url = "https://openrouter.ai/api/v1"
 api_key = "<OPENROUTER_API_KEY>"
 
 [embedding]
-# Mặc định "off" dùng SQLite FTS5/BM25 bền vững (nhanh <100ms, không tải model, không lỗi bucket GCS).
-# Tránh "fastembed" khi bucket qdrant-fastembed trên GCS trả AccessDenied (TAR_BAD_ARCHIVE).
-# Có thể đổi sang "api" (kèm base_url/api_key/model) hoặc "transformers" nếu cần semantic vector.
-provider = "off"
+# Mặc định "fastembed" dùng fastembed@^3.0.0 (tải Qdrant/bge-small-en-v1.5-onnx-Q 384d từ HuggingFace Hub,
+# cache tập trung tại ~/.memorix/models) kết hợp MEMORIX_ORAMA_HYDRATION_THRESHOLD=1 cho hybrid search
+# bền vững (LanceDB vector + SQLite FTS5 RRF, ~200-300ms).
+# Tùy chọn thay thế: "off" (thuần SQLite FTS5/BM25), "api" (base_url/api_key/model), hoặc "transformers".
+provider = "fastembed"
 
 [git]
 auto_hook = true
@@ -77,29 +78,31 @@ Memorix đặt `DEFAULT_FORMATION_TIMEOUT_MS = 12000` (12 giây) và yêu cầu 
 1. **0ms overhead ở lượt chat bình thường:** Khi session đã có ngữ cảnh và không xảy ra compaction hay câu hỏi thiếu context, hook trả `{}` ngay mà không mở DB hay gọi MCP.
 2. **Chỉ tự động nạp ở đúng 3 thời điểm quan trọng:**
    - **Đầu session mới (`session-start`):** Tự nạp top ký ức khớp từ khóa prompt + ký ức gần nhất của dự án (bỏ qua lời chào ngắn kiểu `hi`/`ok` để vẫn nạp ở lượt hỏi thật kế tiếp).
-   - **Ngay sau compaction (`post-compact`):** Tự phát hiện bước `CHECKPOINT` (Antigravity), `compact_boundary` / `SessionStart[compact]` (Claude Code), `compacted` (Codex), `session.compacted` (OpenCode), `session_compact` (OMP) và bơm lại bộ nhớ ngay lập tức.
+   - **Ngay sau compaction (`post-compact`):** Tự phát hiện bước `CHECKPOINT` (Antigravity), `compact_boundary` / `SessionStart[compact]` (Claude Code), `compacted` (Codex), `compaction` (OpenCode), `session_compact` (OMP) và bơm lại bộ nhớ ngay lập tức.
    - **Khi phát hiện thiếu context / hỏi quá khứ (`context-gap`):** Tự kích hoạt khi người dùng nhắc `compact xong`, `quên`, `thiếu context`, `lần trước`, `tiếp tục task`, `vì sao trước đây`...
 3. **Siêu nhanh & Fail-open tuyệt đối (~50–100ms):**
    - Đọc trực tiếp `~/.memorix/data/memorix.db` ở chế độ **`readOnly: true` (`PRAGMA busy_timeout = 300`)** bằng `node:sqlite` built-in -> không chờ `serve-http`, không đụng lock ghi, không bị cắt sạch bởi giới hạn 180 token của `memorix_project_context`.
-   - Nếu DB chưa có hoặc đang bận >300ms -> tự fallback về lời nhắc gọi MCP `memorix_search({ query, quality: "fast" })`, không bao giờ chặn hay làm treo phiên chat.
+   - Nếu DB chưa có hoặc đang bận >300ms -> tự fallback về lời nhắc gọi MCP `memorix_search({ query })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` để tra FTS5 thuần) và `memorix_detail({ typedRefs: ["obs:<id>"] })`, không bao giờ chặn hay làm treo phiên chat.
    - Luôn tắt hoàn toàn cho `REVIEW_GATE_READONLY=1` (`advisor-readonly`), và có thể tắt thủ công bằng `MEMORIX_AUTO_RECALL=0` hoặc `MEMORIX_GATE_ENABLED=0`.
 
 ---
 
 ## 4. Lưu ý vận hành `memorix-mcp-wrapper`, `serve-http` & tránh phình RAM/DB
 
-1. **Wrapper mặc định & `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1`:**
-   - `ensure-serve-http.mjs` và `memorix-mcp-wrapper.mjs` mặc định truyền `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1` cho tiến trình Memorix.
-   - Điều này giúp `serve-http` luôn đi thẳng **SQLite FTS5 persistent** cho cả `scope: "project"` lẫn `scope: "global"`, vừa **vá lỗi lệch ngưỡng `10,000`** (khi tổng DB >10k observations nhưng project hiện tại <10k làm `memorix_search` trả 0 kết quả), vừa **giảm RAM của `serve-http` từ >3 GB xuống ~200 MB**.
+1. **Wrapper mặc định, `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1` & `MEMORIX_FASTEMBED_CACHE_DIR`:**
+   - `ensure-serve-http.mjs` và `memorix-mcp-wrapper.mjs` mặc định truyền `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1` và `MEMORIX_FASTEMBED_CACHE_DIR=~/.memorix/models` cho tiến trình Memorix.
+   - Điều này giúp `serve-http` luôn chạy **persistent hybrid search** (LanceDB `semantic-index` 384d + SQLite FTS5 RRF) cho cả `scope: "project"` lẫn `scope: "global"`, vừa **vá lỗi lệch ngưỡng `10,000`** (khi tổng DB >10k observations nhưng project hiện tại <10k làm `memorix_search` trả 0 kết quả), vừa **giữ RAM `serve-http` ~500 MB** (đã gồm ONNX model, giảm mạnh so với >3.2 GB của Orama in-memory), đồng thời không sinh thư mục rác `./local_cache/` trong repo dự án.
 2. **Nạp lại cấu hình khi đang chạy `serve-http`:** Nếu sửa `~/.memorix/config.toml`, hãy khởi động lại tiến trình `memorix serve-http` để nạp config mới.
-3. **Vì sao tắt `fastembed` mặc định:** Gói `fastembed` tải `fast-bge-small-en-v1.5.tar.gz` từ GCS bucket `qdrant-fastembed` vốn đang trả `AccessDenied` (file XML 399 bytes -> lỗi `TAR_BAD_ARCHIVE`), làm tràn hàng trăm job `vector-backfill` và tạo thư mục rác `./local_cache`. Nếu vẫn muốn cài `fastembed`, chạy `node scripts/setup-memorix.mjs --with-fastembed`.
+3. **Sửa `fastembed` + `hybrid` tự động trong `scripts/setup-memorix.mjs`:**
+   - `fastembed@2.1.0` lỗi `TAR_BAD_ARCHIVE` do GCS bucket `qdrant-fastembed` trả `AccessDenied`. `setup-memorix.mjs` tự động cài/nâng cấp lên **`fastembed@^3.0.0`** (tải chuẩn từ HuggingFace Hub `@huggingface/hub`, `--allow-scripts=onnxruntime-node`).
+   - Đồng thời áp dụng patch idempotent cho `memorix@1.10.5` (`patchMemorixHybridSupport`): đưa `cacheDir` về `~/.memorix/models`, cho phép `allowNetworkProbe: false` nạp model ONNX đã cache trên đĩa (0 network call), kích hoạt lazy hybrid trong `searchObservationsDetailed`, và mở khóa ghi vector LanceDB trong `upgradeVectorSchemaAfterFirstEmbedding` dưới `largeCorpusLazyMode`. Nếu muốn chạy thuần FTS5 không cần ONNX, truyền `--skip-fastembed`.
 4. **Tắt LLM Formation nếu muốn chạy 100% offline/nhanh hơn:** Đổi `formation = "passive"` hoặc xóa `[agent]` / `[memory.llm]`.
 
 ---
 
 ## 5. Cách áp dụng & kiểm tra trên máy mới (1 lệnh)
 
-Chạy script tự động trong repo để cài đặt đầy đủ (`memorix` với `--allow-scripts=better-sqlite3`, `memorix-mcp-wrapper.mjs`, `~/.memorix/config.toml`, `ensure-serve-http.mjs`, `prune-snapshots.mjs` và auto-start):
+Chạy script tự động trong repo để cài đặt đầy đủ (`memorix` với `--allow-scripts=better-sqlite3`, `fastembed@^3.0.0` với `--allow-scripts=onnxruntime-node`, patch hybrid cho `memorix`, `memorix-mcp-wrapper.mjs`, `~/.memorix/config.toml`, `ensure-serve-http.mjs`, `prune-snapshots.mjs` và auto-start):
 
 ```powershell
 # Chạy setup đầy đủ (thay <OPENROUTER_API_KEY> bằng key của bạn)

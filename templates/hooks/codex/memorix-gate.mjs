@@ -30,6 +30,7 @@ const EDIT_TOOLS = new Set([
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
+const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<system-reminder>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function getEventArg() {
   const idx = process.argv.indexOf('--event');
@@ -77,10 +78,14 @@ function extractUserText(step) {
 
 function isRealUserTurnStart(step) {
   if (!step) return false;
-  if (step.source === 'USER_EXPLICIT') return true;
-  if (step.type === 'event_msg' && step.payload?.type === 'user_message') return true;
-  if (step.type === 'response_item' && step.payload?.type === 'message' && step.payload?.role === 'user') return true;
-  return false;
+  if (step.isMeta === true || step.payload?.isMeta === true) return false;
+  const isCandidate = step.source === 'USER_EXPLICIT'
+    || (step.type === 'event_msg' && step.payload?.type === 'user_message')
+    || (step.type === 'response_item' && step.payload?.type === 'message' && step.payload?.role === 'user');
+  if (!isCandidate) return false;
+  const text = extractUserText(step);
+  if (text && SYNTHETIC_USER_PREFIX_RE.test(text)) return false;
+  return true;
 }
 
 function isCompactionStep(step) {
@@ -130,7 +135,7 @@ function getSessionHash(payload, transcriptPath) {
 }
 
 function readGateState(hash) {
-  if (!hash) return { seenStart: false, lastCompactIdx: -1, lastContextGapTurn: -1 };
+  if (!hash) return { seenStart: false, lastCompactIdx: -1, lastContextGapKey: '' };
   const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
   const legacyMarker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
   try {
@@ -139,14 +144,14 @@ function readGateState(hash) {
       return {
         seenStart: Boolean(parsed?.seenStart),
         lastCompactIdx: Number.isInteger(parsed?.lastCompactIdx) ? parsed.lastCompactIdx : -1,
-        lastContextGapTurn: Number.isInteger(parsed?.lastContextGapTurn) ? parsed.lastContextGapTurn : -1
+        lastContextGapKey: typeof parsed?.lastContextGapKey === 'string' ? parsed.lastContextGapKey : ''
       };
     }
   } catch {}
   return {
     seenStart: fs.existsSync(legacyMarker),
     lastCompactIdx: -1,
-    lastContextGapTurn: -1
+    lastContextGapKey: ''
   };
 }
 
@@ -161,7 +166,7 @@ async function handleStart(payload) {
   const steps = readSteps(transcriptPath);
 
   let lastUserIdx = -1;
-  let lastUserText = typeof payload.prompt === 'string' ? payload.prompt : '';
+  let transcriptLastUserText = '';
   let lastCompactIdx = -1;
   let lastLoadIdx = -1;
 
@@ -169,7 +174,7 @@ async function handleStart(payload) {
     const st = steps[i];
     if (isRealUserTurnStart(st)) {
       lastUserIdx = i;
-      if (!lastUserText) lastUserText = extractUserText(st);
+      transcriptLastUserText = extractUserText(st);
     }
     if (isCompactionStep(st)) {
       lastCompactIdx = i;
@@ -178,32 +183,45 @@ async function handleStart(payload) {
       if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
     }
   }
-  if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
-    lastUserText = payload.prompt;
-  }
+
+  const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
+  const isSynthetic = (text) => Boolean(
+    text && (SYNTHETIC_USER_PREFIX_RE.test(text) || (recallMod?.isSyntheticPrompt && recallMod.isSyntheticPrompt(text)))
+  );
+  if (isSynthetic(payloadPrompt)) return {};
+  const lastUserText = payloadPrompt || transcriptLastUserText;
+  if (isSynthetic(lastUserText)) return {};
 
   const hash = getSessionHash(payload, transcriptPath);
   const state = readGateState(hash);
   const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
   const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false;
 
-  const turnMarker = lastUserIdx >= 0 ? lastUserIdx : steps.length;
+  const gapKey = payloadPrompt
+    ? `p:${steps.length}:${crypto.createHash('sha1').update(payloadPrompt).digest('hex').slice(0, 12)}`
+    : lastUserIdx >= 0
+      ? `u:${lastUserIdx}`
+      : '';
+
   let reason = '';
   if (lastCompactIdx >= 0 && lastCompactIdx > state.lastCompactIdx && lastLoadIdx < lastCompactIdx) {
     reason = 'post-compact';
   } else if (!state.seenStart && lastLoadIdx === -1) {
     if (isTrivial) return {};
     reason = 'session-start';
-  } else if (isContextGap && turnMarker !== state.lastContextGapTurn) {
+  } else if (isContextGap && gapKey && gapKey !== state.lastContextGapKey) {
     reason = 'context-gap';
   } else {
+    if (!isContextGap && state.lastContextGapKey) {
+      writeGateState(hash, { ...state, lastContextGapKey: '' });
+    }
     return {};
   }
 
   writeGateState(hash, {
     seenStart: true,
     lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
-    lastContextGapTurn: reason === 'context-gap' ? turnMarker : state.lastContextGapTurn
+    lastContextGapKey: isContextGap ? gapKey : ''
   });
 
   const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
@@ -220,11 +238,12 @@ async function handleStart(payload) {
   if (!additionalContext) {
     additionalContext = recallMod?.buildFallbackReminder
       ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
-      : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần) để nạp ngữ cảnh dự án.';
+      : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
   }
 
+  const count = recalled?.totalCount ?? ((recalled?.matchedCount || 0) + (recalled?.recentCount || 0) + (recalled?.profileCount || 0));
   const sysMsg = recalled?.ok
-    ? `[Memorix] ${reason} — đã tự động nạp ${recalled.matchedCount + recalled.recentCount} ký ức (${recalled.elapsedMs}ms)`
+    ? `[Memorix] ${reason} — đã tự động nạp ${count} ký ức (${recalled.elapsedMs}ms)`
     : `[Memorix] ${reason} — đã nhắc nạp ngữ cảnh dự án (memorix_search / memorix_project_context)`;
 
   return {

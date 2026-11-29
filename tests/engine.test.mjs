@@ -1983,3 +1983,43 @@ test('regression: $-patterns via real runEngine/Goose/hook commands, TOML inline
   assert.ok(agyMcpObj.mcpServers.context7);
 });
 
+test('omp and opencode install memorix-recall.mjs under hooks/, flag misplaced legacy auto-load copies in --doctor, and trigger forbiddenFiles cleanup on install', () => {
+  const home = tempHome();
+  const ompMisplaced = path.join(home, '.omp', 'extensions', 'memorix-recall.mjs');
+  const ocMisplaced = path.join(home, '.config', 'opencode', 'plugins', 'memorix-recall.mjs');
+
+  // Clean install writes canonical hooks/memorix-recall.mjs (never inside auto-load extensions/plugins) and passes --doctor
+  for (const target of ['omp', 'opencode']) {
+    const inst = runEngine(['--target', target, '--memorix', '--yes', '--skip-install', '--force', '--quiet'], home);
+    assert.equal(inst.status, 0, `${target}: ${inst.stderr || inst.stdout}`);
+  }
+  assert.equal(fs.existsSync(ompMisplaced), false);
+  assert.equal(fs.existsSync(ocMisplaced), false);
+  assert.equal(fs.existsSync(path.join(home, '.omp', 'agent', 'hooks', 'memorix-recall.mjs')), true);
+  assert.equal(fs.existsSync(path.join(home, '.config', 'opencode', 'hooks', 'memorix-recall.mjs')), true);
+  for (const target of ['omp', 'opencode']) {
+    const cleanDoc = runEngine(['--doctor', '--target', target], home);
+    assert.doesNotMatch(cleanDoc.stdout, /FAIL\s+forbidden:memorix-recall\.mjs/);
+  }
+
+  // Introducing misplaced legacy copies causes --doctor to FAIL via verify.forbiddenAbsent
+  // and causes P8 install to invoke forbiddenFiles cleanup (code omp-/opencode-misplaced-memorix-recall)
+  fs.mkdirSync(path.dirname(ompMisplaced), { recursive: true });
+  fs.mkdirSync(path.dirname(ocMisplaced), { recursive: true });
+  fs.writeFileSync(ompMisplaced, '// stale misplaced omp recall\n');
+  fs.writeFileSync(ocMisplaced, '// stale misplaced opencode recall\n');
+  for (const target of ['omp', 'opencode']) {
+    const doc = runEngine(['--doctor', '--target', target], home);
+    assert.notEqual(doc.status, 0, `${target} --doctor must fail when misplaced memorix-recall.mjs exists`);
+    assert.match(doc.stdout, /FAIL\s+forbidden:memorix-recall\.mjs/);
+
+    const cleanup = runEngine(['--target', target, '--memorix', '--yes', '--skip-install', '--force'], home);
+    const code = target === 'omp' ? 'omp-misplaced-memorix-recall' : 'opencode-misplaced-memorix-recall';
+    assert.match(cleanup.stdout + cleanup.stderr, new RegExp(code));
+    if (!U.isWin) {
+      assert.equal(cleanup.status, 0, `${target}: ${cleanup.stderr || cleanup.stdout}`);
+      assert.equal(fs.existsSync(target === 'omp' ? ompMisplaced : ocMisplaced), false);
+    }
+  }
+});
+

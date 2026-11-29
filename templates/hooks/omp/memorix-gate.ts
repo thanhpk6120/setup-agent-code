@@ -22,7 +22,7 @@ let recallModPromise: Promise<any> | null = null;
 function loadRecallMod() {
   if (!recallModPromise) {
     recallModPromise = (async () => {
-      for (const rel of ['./memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+      for (const rel of ['../agent/hooks/memorix-recall.mjs', './memorix-recall.mjs', '../common/memorix-recall.mjs']) {
         try {
           return await import(new URL(rel, import.meta.url).href);
         } catch {}
@@ -37,6 +37,7 @@ const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch'
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
+const SYNTHETIC_PROMPT_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function extractText(raw: unknown): string {
   if (typeof raw === 'string') return raw;
@@ -60,14 +61,12 @@ function summarizeToolResult(raw: unknown): string {
 export default function (pi: PiInstance) {
   let seenStart = false;
   let pendingCompact = false;
-  let lastGapPrompt = '';
   let dirty = false;
   let blockedOnce = false;
 
   pi.on('session_start', () => {
     seenStart = false;
     pendingCompact = false;
-    lastGapPrompt = '';
     dirty = false;
     blockedOnce = false;
   });
@@ -81,6 +80,9 @@ export default function (pi: PiInstance) {
     const obj = (event && typeof event === 'object' ? event : {}) as Record<string, unknown>;
     const prompt = typeof obj.prompt === 'string' ? obj.prompt : extractText(obj.message ?? obj.input);
     const recallMod = await loadRecallMod();
+    if (prompt && (recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(prompt) : SYNTHETIC_PROMPT_RE.test(prompt.trim()))) {
+      return;
+    }
     const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(prompt) : false;
     const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(prompt) : false;
 
@@ -91,8 +93,7 @@ export default function (pi: PiInstance) {
     } else if (!seenStart) {
       if (isTrivial) return;
       reason = 'session-start';
-    } else if (isContextGap && prompt && prompt !== lastGapPrompt) {
-      lastGapPrompt = prompt;
+    } else if (isContextGap && prompt) {
       reason = 'context-gap';
     } else {
       return;
@@ -110,7 +111,7 @@ export default function (pi: PiInstance) {
     if (!content) {
       content = recallMod?.buildFallbackReminder
         ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
-        : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần) để nạp ngữ cảnh dự án.';
+        : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
     }
     return {
       message: {

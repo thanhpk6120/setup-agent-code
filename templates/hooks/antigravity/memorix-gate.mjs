@@ -31,6 +31,7 @@ const EDIT_TOOLS = new Set([
 
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
+const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function getEventArg() {
   const idx = process.argv.indexOf('--event');
@@ -60,11 +61,25 @@ function readSteps(transcriptPath) {
   return steps;
 }
 
+function extractUserText(step) {
+  const c = step?.content;
+  if (typeof c === 'string') return c.trim();
+  if (Array.isArray(c)) {
+    return c
+      .map((part) => (typeof part === 'string' ? part : part?.text || part?.content || ''))
+      .filter(Boolean)
+      .join('\n')
+      .trim();
+  }
+  return '';
+}
+
 function isRealUserTurnStart(step) {
   if (!step || step.type !== 'USER_INPUT') return false;
   if (step.source && step.source !== 'USER_EXPLICIT') return false;
-  const text = typeof step.content === 'string' ? step.content.trim() : '';
-  if (text.startsWith('<SYSTEM_MESSAGE>')) return false;
+  const text = extractUserText(step);
+  if (!text) return false;
+  if (recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(text) : SYNTHETIC_USER_PREFIX_RE.test(text)) return false;
   return true;
 }
 
@@ -132,7 +147,15 @@ function getSessionHash(payload, transcriptPath) {
 }
 
 function readGateState(hash) {
-  if (!hash) return { seenStart: false, lastCompactIdx: -1, lastContextGapTurn: -1 };
+  if (!hash) {
+    return {
+      seenStart: false,
+      lastCompactIdx: -1,
+      lastContextGapUserIdx: -2,
+      lastContextGapPromptHash: '',
+      lastContextGapPendingFlush: false
+    };
+  }
   const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
   const legacyMarker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
   try {
@@ -141,14 +164,18 @@ function readGateState(hash) {
       return {
         seenStart: Boolean(parsed?.seenStart),
         lastCompactIdx: Number.isInteger(parsed?.lastCompactIdx) ? parsed.lastCompactIdx : -1,
-        lastContextGapTurn: Number.isInteger(parsed?.lastContextGapTurn) ? parsed.lastContextGapTurn : -1
+        lastContextGapUserIdx: Number.isInteger(parsed?.lastContextGapUserIdx) ? parsed.lastContextGapUserIdx : -2,
+        lastContextGapPromptHash: typeof parsed?.lastContextGapPromptHash === 'string' ? parsed.lastContextGapPromptHash : '',
+        lastContextGapPendingFlush: Boolean(parsed?.lastContextGapPendingFlush)
       };
     }
   } catch {}
   return {
     seenStart: fs.existsSync(legacyMarker),
     lastCompactIdx: -1,
-    lastContextGapTurn: -1
+    lastContextGapUserIdx: -2,
+    lastContextGapPromptHash: '',
+    lastContextGapPendingFlush: false
   };
 }
 
@@ -235,7 +262,17 @@ function getFallbackStartText(reason) {
   if (recallMod?.buildFallbackReminder) {
     return recallMod.buildFallbackReminder({ reason, includeAppBindHint: true });
   }
-  return '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần tóm tắt repo; nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` trước).';
+  return '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh; nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` trước).';
+}
+
+function resolvePayloadCwd(payload) {
+  if (typeof payload.cwd === 'string' && payload.cwd.trim()) return payload.cwd.trim();
+  if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.trim()) return payload.workspaceRoot.trim();
+  if (typeof payload.projectRoot === 'string' && payload.projectRoot.trim()) return payload.projectRoot.trim();
+  if (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' && payload.workspacePaths[0].trim()) {
+    return payload.workspacePaths[0].trim();
+  }
+  return process.cwd();
 }
 
 async function handleStart(payload) {
@@ -243,7 +280,8 @@ async function handleStart(payload) {
   const steps = readSteps(transcriptPath);
 
   let lastUserIdx = -1;
-  let lastUserText = typeof payload.prompt === 'string' ? payload.prompt : '';
+  const realUserTurnIndices = [];
+  let transcriptLastUserText = '';
   let lastCompactIdx = -1;
   let lastLoadIdx = -1;
 
@@ -251,7 +289,8 @@ async function handleStart(payload) {
     const st = steps[i];
     if (isRealUserTurnStart(st)) {
       lastUserIdx = i;
-      if (typeof st.content === 'string') lastUserText = st.content;
+      realUserTurnIndices.push(i);
+      transcriptLastUserText = extractUserText(st);
     }
     if (isCompactionStep(st)) {
       lastCompactIdx = i;
@@ -261,10 +300,46 @@ async function handleStart(payload) {
     }
   }
 
+  const cleanText = (raw) => (recallMod?.cleanUserPromptText ? recallMod.cleanUserPromptText(raw) : String(raw || '').trim());
+  const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
+  const cleanPayloadPrompt = cleanText(payloadPrompt);
+  const cleanTranscriptPrompt = cleanText(transcriptLastUserText);
+  const hasFreshPayloadPrompt = Boolean(cleanPayloadPrompt && cleanPayloadPrompt !== cleanTranscriptPrompt);
+  const lastUserText = payloadPrompt || transcriptLastUserText;
+  const cleanCurrentPrompt = hasFreshPayloadPrompt ? cleanPayloadPrompt : (cleanTranscriptPrompt || cleanPayloadPrompt);
+
+  const isSynthetic = recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(lastUserText) : SYNTHETIC_USER_PREFIX_RE.test(lastUserText);
+  if (isSynthetic) return {};
+
   const hash = getSessionHash(payload, transcriptPath);
   const state = readGateState(hash);
   const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
   const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false;
+
+  const promptHash = cleanCurrentPrompt
+    ? crypto.createHash('sha1').update(cleanCurrentPrompt).digest('hex').slice(0, 12)
+    : '';
+
+  const alreadyLoadedThisTurn = !hasFreshPayloadPrompt && lastUserIdx >= 0 && lastLoadIdx > lastUserIdx;
+  const realUserTurnsAfterLastGap = state.lastContextGapUserIdx >= -1
+    ? realUserTurnIndices.filter((idx) => idx > state.lastContextGapUserIdx).length
+    : 0;
+  const samePendingGap = Boolean(
+    isContextGap
+    && state.lastContextGapPendingFlush
+    && promptHash
+    && promptHash === state.lastContextGapPromptHash
+    && realUserTurnsAfterLastGap <= 1
+  );
+  const sameFlushedGap = Boolean(
+    isContextGap
+    && !hasFreshPayloadPrompt
+    && lastUserIdx >= 0
+    && state.lastContextGapUserIdx === lastUserIdx
+    && promptHash
+    && promptHash === state.lastContextGapPromptHash
+  );
+  const alreadyHandledGap = samePendingGap || sameFlushedGap;
 
   let reason = '';
   if (lastCompactIdx >= 0 && lastCompactIdx > state.lastCompactIdx && lastLoadIdx < lastCompactIdx) {
@@ -272,20 +347,37 @@ async function handleStart(payload) {
   } else if (!state.seenStart && lastLoadIdx === -1) {
     if (isTrivial) return {};
     reason = 'session-start';
-  } else if (isContextGap && lastUserIdx !== state.lastContextGapTurn && lastLoadIdx < lastUserIdx) {
+  } else if (isContextGap && promptHash && !alreadyHandledGap && !alreadyLoadedThisTurn) {
     reason = 'context-gap';
   } else {
+    if (samePendingGap && !hasFreshPayloadPrompt && lastUserIdx >= 0) {
+      // Transition pre-flush payload dedup lock to the flushed USER_INPUT transcript index
+      writeGateState(hash, {
+        ...state,
+        lastContextGapUserIdx: lastUserIdx,
+        lastContextGapPendingFlush: false
+      });
+    } else if (!isContextGap && (state.lastContextGapPromptHash || state.lastContextGapPendingFlush)) {
+      writeGateState(hash, {
+        ...state,
+        lastContextGapUserIdx: -2,
+        lastContextGapPromptHash: '',
+        lastContextGapPendingFlush: false
+      });
+    }
     return {};
   }
 
   const nextState = {
     seenStart: true,
     lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
-    lastContextGapTurn: reason === 'context-gap' ? lastUserIdx : state.lastContextGapTurn
+    lastContextGapUserIdx: isContextGap ? lastUserIdx : -2,
+    lastContextGapPromptHash: isContextGap ? promptHash : '',
+    lastContextGapPendingFlush: Boolean(isContextGap && hasFreshPayloadPrompt)
   };
   writeGateState(hash, nextState);
 
-  const cwd = payload.cwd || payload.workspaceRoot || payload.projectRoot || process.cwd();
+  const cwd = resolvePayloadCwd(payload);
   let messageText = '';
   let recalled = null;
   if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
@@ -302,8 +394,9 @@ async function handleStart(payload) {
   }
 
   const useLegacyUserMarkdown = process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === '1' || process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === 'true';
+  const count = recalled?.totalCount ?? ((recalled?.matchedCount || 0) + (recalled?.recentCount || 0) + (recalled?.profileCount || 0));
   const legacyBanner = recalled?.ok
-    ? `> **Memorix** \`${reason}\` — đã tự động nạp ${recalled.matchedCount + recalled.recentCount} ký ức (${recalled.elapsedMs}ms)`
+    ? `> **Memorix** \`${reason}\` — đã tự động nạp ${count} ký ức (${recalled.elapsedMs}ms)`
     : `> **Memorix** \`${reason}\` — đã nhắc nạp ngữ cảnh dự án (\`memorix_search\` / \`memorix_project_context\`)`;
 
   return {

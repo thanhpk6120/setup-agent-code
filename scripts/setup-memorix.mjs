@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
  * Full Memorix setup helper for a new machine (Windows / macOS / Linux):
- * - Installs `memorix` (--allow-scripts=better-sqlite3) and optional `fastembed` only when `--with-fastembed`
+ * - Installs `memorix` (--allow-scripts=better-sqlite3) and `fastembed@^3.0.0` (--allow-scripts=onnxruntime-node)
+ *   for fast local 384d hybrid search (LanceDB vector + SQLite FTS5 RRF); pass `--skip-fastembed` to opt out
+ * - Applies idempotent hybrid/cacheDir compatibility patch to `memorix` dist files when needed
  * - Installs `memorix-mcp-wrapper.mjs`, `ensure-serve-http.mjs`, `prune-snapshots.mjs`
  * - Initializes `~/.memorix/config.toml` from `templates/memorix/config.toml.example` (never overwrites existing unless --force-config)
  * - Installs OS auto-start for `memorix serve-http` (port 3211) and starts it immediately
@@ -11,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnAdapter } from '../core/lib/util.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -19,8 +22,9 @@ function parseArgs(argv) {
     apiKey: process.env.OPENROUTER_API_KEY || '',
     model: 'baidu/ernie-5.5-flash-preview:free',
     home: os.homedir(),
-    withFastembed: false,
-    skipFastembed: true,
+    withFastembed: true,
+    skipFastembed: false,
+    skipInstall: false,
     noAutostart: false,
     forceConfig: false,
     prune: false,
@@ -33,6 +37,7 @@ function parseArgs(argv) {
     else if (a === '--home' && argv[i + 1]) opts.home = path.resolve(argv[++i]);
     else if (a === '--with-fastembed') { opts.withFastembed = true; opts.skipFastembed = false; }
     else if (a === '--skip-fastembed') { opts.withFastembed = false; opts.skipFastembed = true; }
+    else if (a === '--skip-install') opts.skipInstall = true;
     else if (a === '--no-autostart') opts.noAutostart = true;
     else if (a === '--force-config') opts.forceConfig = true;
     else if (a === '--prune') opts.prune = true;
@@ -49,8 +54,9 @@ Options:
   --api-key <key>     OpenRouter API key for ~/.memorix/config.toml (or set OPENROUTER_API_KEY)
   --model <slug>      LLM model slug (default: baidu/ernie-5.5-flash-preview:free)
   --home <dir>        Target home directory (default: os.homedir())
-  --with-fastembed    Install optional fastembed package (disabled by default; SQLite FTS5/BM25 is recommended)
-  --skip-fastembed    Skip installing optional fastembed package (default, kept for compatibility)
+  --with-fastembed    Install/upgrade fastembed@^3.0.0 for local hybrid vector + FTS5 search (default)
+  --skip-fastembed    Skip installing fastembed@^3.0.0 (pure SQLite FTS5/BM25 only)
+  --skip-install      Skip global npm package installation (memorix / fastembed)
   --no-autostart      Skip OS auto-start registration and starting serve-http
   --force-config      Overwrite existing ~/.memorix/config.toml
   --prune             Run prune-snapshots.mjs after setup
@@ -66,13 +72,132 @@ function stableNodeExe() {
   }
 }
 
-function findGlobalModule(pkgName) {
-  const nodeDir = path.dirname(stableNodeExe());
-  const candidates = [
-    path.join(nodeDir, 'node_modules', pkgName, 'package.json'),
-    path.resolve(nodeDir, '..', 'lib', 'node_modules', pkgName, 'package.json')
-  ];
-  return candidates.some((p) => fs.existsSync(p));
+function getGlobalNodeModulesDirs() {
+  const dirs = new Set();
+  const rawNodeDir = path.dirname(process.execPath);
+  const realNodeDir = path.dirname(stableNodeExe());
+  for (const d of [rawNodeDir, realNodeDir]) {
+    dirs.add(path.join(d, 'node_modules'));
+    dirs.add(path.resolve(d, '..', 'lib', 'node_modules'));
+  }
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    dirs.add(path.join(appData, 'npm', 'node_modules'));
+  } else {
+    dirs.add('/opt/homebrew/lib/node_modules');
+    dirs.add('/usr/local/lib/node_modules');
+  }
+  return [...dirs];
+}
+
+let cachedNpmRootG;
+function getNpmRootG() {
+  if (cachedNpmRootG !== undefined) return cachedNpmRootG;
+  try {
+    const cmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+    const { file, argv, windowsVerbatimArguments } = spawnAdapter(cmd, ['root', '-g']);
+    const res = spawnSync(file, argv, {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+      ...(windowsVerbatimArguments ? { windowsVerbatimArguments } : {})
+    });
+    const out = (res.stdout || '').trim();
+    cachedNpmRootG = res.status === 0 && out ? out : '';
+  } catch {
+    cachedNpmRootG = '';
+  }
+  return cachedNpmRootG;
+}
+
+function findGlobalModuleDir(pkgName) {
+  const npmRoot = getNpmRootG();
+  if (npmRoot) {
+    const dir = path.join(npmRoot, pkgName);
+    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+  }
+  for (const root of getGlobalNodeModulesDirs()) {
+    const dir = path.join(root, pkgName);
+    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+  }
+  return '';
+}
+
+function getPackageMajorVersion(pkgDir) {
+  if (!pkgDir) return 0;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    const m = String(pkg?.version || '').match(/^(\d+)/);
+    return m ? Number.parseInt(m[1], 10) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+const MEMORIX_DIST_REL_FILES = [
+  'dist/index.js',
+  'dist/cli/index.js',
+  'dist/maintenance-runner.js',
+  'dist/vector-backfill-runner.js',
+  'dist/sdk.js',
+  'dist/media-audio-runner.js',
+  'dist/media-video-runner.js'
+];
+
+/**
+ * Idempotent compatibility patch for memorix (e.g. v1.10.5) so fastembed@^3.0.0 + persistent hybrid search
+ * work reliably with MEMORIX_ORAMA_HYDRATION_THRESHOLD=1:
+ *  1. Centralizes fastembed cacheDir to MEMORIX_FASTEMBED_CACHE_DIR || ~/.memorix/models (never ./local_cache in repos).
+ *  2. Allows searchObservationsDetailed to lazily initialize fastembed when startup used allowNetworkProbe: false.
+ *  3. Fixes upgradeVectorSchemaAfterFirstEmbedding under largeCorpusLazyMode (observations.length === 0) so new
+ *     observations persist 384d vectors into LanceDB.
+ *  4. Allows getEmbeddingProvider({ allowNetworkProbe: false }) to load already-cached local fastembed ONNX without network.
+ */
+export function patchMemorixHybridSupport(memorixPkgDir, { dryRun = false } = {}) {
+  const result = { checked: 0, patched: 0, files: [] };
+  if (!memorixPkgDir || !fs.existsSync(memorixPkgDir)) return result;
+
+  for (const rel of MEMORIX_DIST_REL_FILES) {
+    const full = path.join(memorixPkgDir, rel);
+    if (!fs.existsSync(full)) continue;
+    result.checked++;
+    const orig = fs.readFileSync(full, 'utf8');
+    let next = orig;
+
+    next = next.replace(
+      /FlagEmbedding\.init\(\{\s*model: EmbeddingModel\.BGESmallENV15\s*\}\)/g,
+      'FlagEmbedding.init({\n          model: EmbeddingModel.BGESmallENV15,\n          cacheDir: process.env.MEMORIX_FASTEMBED_CACHE_DIR || (await import("node:path")).default.join((await import("node:os")).default.homedir(), ".memorix", "models")\n        })'
+    );
+    next = next.replace(
+      /if \(quality !== "fast" && embeddingEnabled && hasQuery && tier !== "fast"\)/g,
+      'if (quality !== "fast" && (embeddingEnabled || !isEmbeddingExplicitlyDisabled()) && hasQuery && tier !== "fast")'
+    );
+    next = next.replace(
+      /if \(getVectorDimensions\(\) === null && observations\.length > 0\) await reindexObservations\(\);/g,
+      'if (getVectorDimensions() === null) { if (observations.length > 0) await reindexObservations(); else { await resetDb(); await getDb(); } }'
+    );
+    next = next.replace(
+      /if \(options\.allowNetworkProbe === false\) \{\s*const mode = (getEmbeddingMode\d*)\(\);\s*if \(mode !== "api" && !\(mode === "auto" && hasAPIEmbeddingConfig\(\)\)\) \{\s*return null;\s*\}/g,
+      'if (options.allowNetworkProbe === false) {\n    const mode = $1();\n    if (mode !== "api" && !(mode === "auto" && hasAPIEmbeddingConfig())) {\n      if (mode === "fastembed" || mode === "auto") {\n        const _fs = (await import("node:fs")).default;\n        const _path = (await import("node:path")).default;\n        const _os = (await import("node:os")).default;\n        const _cacheDir = process.env.MEMORIX_FASTEMBED_CACHE_DIR || _path.join(_os.homedir(), ".memorix", "models");\n        if (_fs.existsSync(_path.join(_cacheDir, "Qdrant_bge-small-en-v1.5-onnx-Q", "model_optimized.onnx"))) {\n          const _init = await createFastEmbedProvider();\n          if (_init) {\n            provider = markProviderReady(_init);\n            warnOnce(`[memorix] Embedding provider: ${provider.name} (${provider.dimensions}d)`);\n            return provider;\n          }\n        }\n      }\n      return null;\n    }'
+    );
+
+    if (next !== orig) {
+      result.patched++;
+      result.files.push(rel);
+      if (!dryRun) {
+        fs.writeFileSync(full, next, 'utf8');
+      }
+    }
+  }
+  return result;
+}
+
+function escapeTomlStringValue(val, label) {
+  const str = String(val ?? '');
+  if (/[\r\n]/.test(str)) {
+    throw new Error(`Invalid multiline value for ${label}`);
+  }
+  return JSON.stringify(str).slice(1, -1);
 }
 
 function runNpm(args, dryRun) {
@@ -81,8 +206,12 @@ function runNpm(args, dryRun) {
     console.log(`[dry-run] ${cmd} ${args.join(' ')}`);
     return true;
   }
-  const res = spawnSync(cmd, args, { stdio: 'inherit', shell: process.platform === 'win32' });
-  return res.status === 0;
+  const { file, argv, windowsVerbatimArguments } = spawnAdapter(cmd, args);
+  const res = spawnSync(file, argv, {
+    stdio: 'inherit',
+    ...(windowsVerbatimArguments ? { windowsVerbatimArguments } : {})
+  });
+  return !res.error && res.status === 0;
 }
 
 function copyFileSynced(src, dest, dryRun) {
@@ -179,25 +308,53 @@ function main() {
   console.log(`[info] Node: ${nodeExe}`);
   console.log(`[info] Home: ${opts.home}`);
 
-  if (!findGlobalModule('memorix')) {
-    console.log('[step] Installing memorix globally...');
-    if (!runNpm(['install', '-g', 'memorix', '--allow-scripts=better-sqlite3'], opts.dryRun)) {
-      console.error('[error] Failed to install memorix.');
-      process.exit(1);
+  let fastembedReady = opts.withFastembed && !opts.skipFastembed;
+
+  if (!opts.skipInstall) {
+    let memorixPkgDir = findGlobalModuleDir('memorix');
+    if (!memorixPkgDir) {
+      console.log('[step] Installing memorix globally...');
+      if (!runNpm(['install', '-g', 'memorix', '--allow-scripts=better-sqlite3'], opts.dryRun)) {
+        console.error('[error] Failed to install memorix.');
+        process.exit(1);
+      }
+      memorixPkgDir = findGlobalModuleDir('memorix');
+    } else {
+      console.log('[ok] memorix already installed.');
+    }
+
+    if (fastembedReady) {
+      const fastembedDir = findGlobalModuleDir('fastembed');
+      const fastembedMajor = getPackageMajorVersion(fastembedDir);
+      if (!fastembedDir || fastembedMajor < 3) {
+        console.log(
+          fastembedDir
+            ? `[step] Upgrading fastembed (v${fastembedMajor || '?'} -> v3, HuggingFace Hub)...`
+            : '[step] Installing fastembed@3 globally (with onnxruntime-node script)...'
+        );
+        if (!runNpm(['install', '-g', 'fastembed@3', '--allow-scripts=onnxruntime-node'], opts.dryRun)) {
+          fastembedReady = false;
+          console.warn('[warn] fastembed installation failed; continuing with SQLite FTS5 fallback (provider = "off").');
+        }
+      } else {
+        console.log(`[ok] fastembed v${fastembedMajor}.x already installed.`);
+      }
+
+      if (fastembedReady && memorixPkgDir) {
+        const patchRes = patchMemorixHybridSupport(memorixPkgDir, { dryRun: opts.dryRun });
+        if (patchRes.patched > 0) {
+          console.log(
+            opts.dryRun
+              ? `[dry-run] patch memorix hybrid/fastembed support in ${patchRes.patched} dist file(s)`
+              : `[ok] patched memorix hybrid/fastembed support in ${patchRes.patched} dist file(s)`
+          );
+        } else {
+          console.log('[ok] memorix hybrid/fastembed support already up to date.');
+        }
+      }
     }
   } else {
-    console.log('[ok] memorix already installed.');
-  }
-
-  if (opts.withFastembed && !opts.skipFastembed) {
-    if (!findGlobalModule('fastembed')) {
-      console.log('[step] Installing fastembed globally (with onnxruntime-node script)...');
-      if (!runNpm(['install', '-g', 'fastembed', '--allow-scripts=onnxruntime-node'], opts.dryRun)) {
-        console.warn('[warn] fastembed installation failed; continuing without local vector embedding.');
-      }
-    } else {
-      console.log('[ok] fastembed already installed.');
-    }
+    console.log('[ok] skipping global npm installation (--skip-install).');
   }
 
   const memorixDir = path.join(opts.home, '.memorix');
@@ -212,8 +369,17 @@ function main() {
   const configDest = path.join(memorixDir, 'config.toml');
   if (!fs.existsSync(configDest) || opts.forceConfig) {
     let tpl = fs.readFileSync(path.join(ROOT, 'templates', 'memorix', 'config.toml.example'), 'utf8');
-    if (opts.apiKey) tpl = tpl.replace(/<OPENROUTER_API_KEY>/g, opts.apiKey);
-    if (opts.model) tpl = tpl.replace(/baidu\/ernie-5\.5-flash-preview:free/g, opts.model);
+    if (opts.apiKey) {
+      const escapedKey = escapeTomlStringValue(opts.apiKey, '--api-key');
+      tpl = tpl.replace(/<OPENROUTER_API_KEY>/g, () => escapedKey);
+    }
+    if (opts.model) {
+      const escapedModel = escapeTomlStringValue(opts.model, '--model');
+      tpl = tpl.replace(/baidu\/ernie-5\.5-flash-preview:free/g, () => escapedModel);
+    }
+    if (!fastembedReady) {
+      tpl = tpl.replace(/^provider\s*=\s*"fastembed"/m, 'provider = "off"');
+    }
     if (opts.dryRun) {
       console.log(`[dry-run] write ${configDest}`);
     } else {
@@ -225,10 +391,20 @@ function main() {
     console.log(`[ok] keeping existing ${configDest}`);
   }
 
+  const childEnv = {
+    ...process.env,
+    HOME: opts.home,
+    USERPROFILE: opts.home
+  };
+
   if (!opts.noAutostart) {
     installAutostart(opts.home, nodeExe, ensureDest, opts.dryRun);
     if (!opts.dryRun) {
-      spawnSync(nodeExe, [ensureDest], { stdio: 'inherit' });
+      const res = spawnSync(nodeExe, [ensureDest], { stdio: 'inherit', env: childEnv });
+      if (res.error || res.status !== 0) {
+        console.error(`[error] ensure-serve-http failed (exit=${res.status ?? 1})${res.error ? `: ${res.error.message}` : ''}`);
+        process.exit(res.status || 1);
+      }
     } else {
       console.log(`[dry-run] ${nodeExe} ${ensureDest}`);
     }
@@ -238,11 +414,27 @@ function main() {
     if (opts.dryRun) {
       console.log(`[dry-run] ${nodeExe} ${pruneDest}`);
     } else {
-      spawnSync(nodeExe, [pruneDest], { stdio: 'inherit' });
+      const res = spawnSync(nodeExe, [pruneDest], { stdio: 'inherit', env: childEnv });
+      if (res.error || res.status !== 0) {
+        console.error(`[error] prune-snapshots failed (exit=${res.status ?? 1})${res.error ? `: ${res.error.message}` : ''}`);
+        process.exit(res.status || 1);
+      }
     }
   }
 
   console.log('\nDone. Next: run `memorix doctor` (or `.\\install.ps1 -EnableMemorix` / `./install.sh --memorix` to attach MCP & hooks to all coding agents).');
 }
 
-main();
+function normalizeExecPath(p) {
+  if (!p) return '';
+  let resolved = path.resolve(p);
+  try { resolved = fs.realpathSync(resolved); } catch {}
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+const isDirectExec = Boolean(
+  process.argv[1] && normalizeExecPath(process.argv[1]) === normalizeExecPath(fileURLToPath(import.meta.url))
+);
+if (isDirectExec) {
+  main();
+}

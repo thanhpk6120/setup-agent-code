@@ -11,38 +11,28 @@ Use Memorix as the shared memory layer for the active workspace when Memorix too
 
 | Situation | Prefer | CLI fallback |
 |---|---|---|
-| Starting a coding task and needing the best task-lensed project map | `memorix_project_context` with the user's task | `memorix context "<task>" --fallback --brief-json` |
-| Continuing prior project work | `memorix_project_context` with the user's task | `memorix resume "<task>" --fallback --brief-json` |
+| Recall decisions, fixes, gotchas, or post-compaction context | `memorix_search({ query: "<keywords>" })` (hybrid vector + FTS5; add `quality: "fast"` for instant pure FTS5) | `memorix memory search --query "<topic>"` |
+| Need the full source for a recalled `obs:<id>` hit | `memorix_detail({ typedRefs: ["obs:<id>"] })` | `memorix memory detail --id <id>` |
+| Quick current repo facts / worktree state | `memorix_project_context` (pair with `memorix_search` if `Project knowledge` is truncated) | `memorix context "<task>" --fallback --brief-json` |
+| Continuing prior project work | `memorix_search({ query: "<keywords>" })` | `memorix resume "<task>" --fallback --brief-json` |
 | Need structured refs/freshness for code-bound memories | `memorix_context_pack` | `memorix codegraph context-pack --task "<topic>"` |
 | Explicit memory graph question | `memorix_graph_context` | `memorix memory graph-context --query "<topic>"` |
-| Specific past decision, bug, file, or change | `memorix_search` | `memorix memory search --query "<topic>"` |
-| Need the full source for a search hit | `memorix_detail` | `memorix memory detail --id <id>` |
 | Need the sequence around one memory | `memorix_timeline` | `memorix memory timeline --id <id>` |
-| Check source and freshness for a memory | `memorix_evidence` | `memorix evidence list|get|events` |
-| Record whether a memory helped, conflicted, or was corrected | `memorix_feedback` | `memorix feedback record|show|audit` |
-| Inspect or import controlled media | `memorix_media` | `memorix media import|attach|list|show|status` |
+| Check source and freshness for a memory | `memorix_evidence` | `memorix evidence list\|get\|events` |
+| Record whether a memory helped, conflicted, or was corrected | `memorix_feedback` | `memorix feedback record\|show\|audit` |
+| Inspect or import controlled media | `memorix_media` | `memorix media import\|attach\|list\|show\|status` |
 | Learned reusable project knowledge | `memorix_store` | `memorix memory store --type <type> --entity <name> --title "<title>" "<text>"` |
 | Task or bug is complete/outdated | `memorix_resolve` | `memorix memory resolve --ids <ids>` |
 
 ## Search Rules
 
-- Default first step for non-trivial coding work: call `memorix_project_context` before progress files, dev-log reads, ad-hoc file reads, or git archaeology. Pass the user's actual task so Memorix can choose a bugfix, feature, release, onboarding, refactor, docs, test, or general brief. Start by reading its suggested files.
-- In Claude Code headless/print-mode, an initial MCP `pending` status is not a failure by itself. Prefer MCP first: use the client's tool discovery/dynamic loading to find `memorix_project_context` when it is not in the first visible tool list.
-- Continuation fallback is mandatory: when the user asks to continue, resume, take over, or explain prior work and MCP cannot be called in this turn, run `memorix resume "<task>" --fallback --brief-json` exactly once before inspecting files, Git history, progress notes, or guessing. The absence of `.memorix` or visible memory files never proves project memory is empty. For a new task, use `memorix context "<task>" --fallback --brief-json` instead. Use `--json` only when a diagnostic needs the detailed legacy payload. If that one command fails, report it and proceed normally; do not probe help, enumerate commands, or chain broad searches.
-- After a successful `memorix_project_context`, the brief is the default retrieval boundary. Do not call more Memorix retrieval tools after a complete brief. Use Context Pack, search, or detail only when the brief lacks a specific reference, freshness field, or fact needed for the task, or when the user explicitly asks for deeper history. In MCP, name that missing fact in `purpose` when intentionally expanding beyond the brief. Do not retrieve the same decision twice just to confirm an already-complete brief.
-- If the user asks for read-only work or says not to modify files, do not call `memorix_store` just to record an assessment. Store only when the user explicitly asks to preserve it.
-- Use `memorix_search` for a specific decision, bug, file, or prior change that the project context did not answer. Fetch detail only for a result you still need after the brief.
-- Treat current code-bound memory as a map. Treat stale, suspect, or unbound memory as a lead that must be verified against the current code.
-- Skip memory lookup for greetings, tiny one-off edits, or questions fully answered by the current file.
-- If a fresh project has no memories, proceed normally and do not repeat the same empty search in the same turn.
-
-## Autopilot Loop
-
-1. Get the project context with the user's current task when it helps.
-2. Read the suggested files/symbols before editing.
-3. Use stale or unbound memory only as a warning or search lead.
-4. Store durable decisions, fixes, and gotchas after the project state changes.
-5. Resolve completed or obsolete memories so future briefs stay small.
+- **Event-driven auto-recall first:** On hook-managed agents (Antigravity, Claude Code, Codex, OpenCode, OMP), `memorix-gate` automatically injects `[Memorix Recall]` (SQLite FTS5 read-only, ~50–100ms) on session start, post-compaction, and context-gap prompts with 0ms overhead on normal turns. Treat those `obs:<id>` entries as your starting context.
+- **Actively query when missing or switching topics:** On agents without hooks (DSH, Goose, Roo Code), after compaction if `[Memorix Recall]` was not injected, when switching to a different module/subsystem, or when `memorix_project_context` truncates `Project knowledge` / `Start here` (its default prompt budget is 180 tokens), call `memorix_search({ query: "<keywords>" })` (default persistent hybrid search: `fastembed` 384d LanceDB vector + SQLite FTS5; add `quality: "fast"` for pure lexical lookup) and `memorix_detail({ typedRefs: ["obs:<id>"] })`.
+- **Subagent handoff:** When delegating to Worker/Explorer subagents, pass relevant recalled decisions and `obs:<id>` summaries in the subagent prompt. Skip Memorix entirely for `advisor-readonly` / `review-gate`.
+- **CLI fallback (when MCP is unavailable):** Run `memorix resume "<task>" --fallback --brief-json` (continuing) or `memorix context "<task>" --fallback --brief-json` (new task) once before broad git/file archaeology.
+- **Read-only tasks:** If the user asks for read-only work or says not to modify files, do not call `memorix_store` just to record an assessment unless explicitly asked.
+- **Verify past claims:** Treat recalled memory as a lead about the past — verify referenced files/symbols still exist in the current checkout before relying on them.
+- Skip memory lookup for pure greetings, tiny one-off edits, or questions fully answered by the current file.
 
 ## Store Rules
 
@@ -57,3 +47,4 @@ Use Memorix as the shared memory layer for the active workspace when Memorix too
 
 - Use concise titles, stable entity names, relevant `filesModified`, and `topicKey` for evolving topics.
 - Do not store secrets, credentials, raw private transcripts, trivial commands, or routine file reads.
+- Resolve completed or obsolete memories with `memorix_resolve` so future recalls stay focused.

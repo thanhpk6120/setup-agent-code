@@ -11,8 +11,8 @@ Use Memorix via **MCP** (legacy per-tool CLI hooks are disabled to keep chat fas
      - **Context-gap prompt** (when the user reports lost context, asks about prior decisions/history, or resumes earlier work)
    - Treat `[Memorix Recall]` items (`obs:<id>`) as your starting context before re-reading the codebase from scratch.
 2. **When to Actively Call Memorix Read Tools:**
-   - **No hook / missing recall (e.g., DSH, Goose, Roo Code, or fallback reminder):** On your first non-trivial turn, after compaction, or when resuming prior work, call `memorix_search({ query: "<task keywords>", quality: "fast" })` (uses persistent SQLite FTS5 directly — fast and reliable).
-   - **Deepening or switching topics:** Whenever you switch to a different module/subsystem not covered by `[Memorix Recall]`, suspect missing history, or find `memorix_project_context` truncated `Project knowledge` / `Start here` (its default prompt budget is 180 tokens), call `memorix_search({ query: "<keywords>", quality: "fast" })` and `memorix_detail({ ids: ["obs:<id>"] })` for relevant records.
+   - **No hook / missing recall (e.g., DSH, Goose, Roo Code, or fallback reminder):** On your first non-trivial turn, after compaction, or when resuming prior work, call `memorix_search({ query: "<task keywords>" })` (default persistent **hybrid** search: `fastembed` 384d LanceDB vector + SQLite FTS5 RRF, ~200–300ms; use `quality: "fast"` for instant pure lexical FTS5 ~100ms).
+   - **Deepening or switching topics:** Whenever you switch to a different module/subsystem not covered by `[Memorix Recall]`, suspect missing history, or find `memorix_project_context` truncated `Project knowledge` / `Start here` (its default prompt budget is 180 tokens), call `memorix_search({ query: "<keywords>" })` (hybrid) and `memorix_detail({ typedRefs: ["obs:<id>"] })` for relevant records.
    - **Subagent handoff:** When delegating to a Worker/Explorer subagent (`invoke_subagent`), include relevant recalled decisions / `obs:<id>` summaries in the subagent prompt so it does not re-analyze the repo from scratch. Subagents may call `memorix_search` read-only if needed (skip Memorix entirely for `advisor-readonly` / `review-gate`).
    - **CLI fallback (only if MCP is unavailable in this turn):** Run one command: `memorix resume "<task>" --fallback --brief-json` (continuing) or `memorix context "<task>" --fallback --brief-json` (new task).
 3. **During work (save immediately, don't wait for the end):** Whenever you reach a technical decision, fix a bug, change config/dependencies, or hit a non-obvious pitfall, call `memorix_store` (or `memorix_store_reasoning` for "why" decisions) right away—do not defer until session end in case the chat stops early.
@@ -21,7 +21,7 @@ Use Memorix via **MCP** (legacy per-tool CLI hooks are disabled to keep chat fas
 
 ## When to Search Memory
 
-Call `memorix_search({ query: "<keywords>", quality: "fast" })` (and `memorix_detail` on matching `obs:<id>` refs) when:
+Call `memorix_search({ query: "<keywords>" })` (persistent **hybrid** vector + FTS5; add `quality: "fast"` for pure lexical instant lookup) and `memorix_detail({ typedRefs: ["obs:<id>"] })` on matching hits when:
 - You are starting a non-trivial task without a `[Memorix Recall]` block or after context compaction
 - You switch to another area of the repo not yet covered by `[Memorix Recall]`
 - The user asks about a past decision, bug, architecture rationale, or prior session
@@ -54,8 +54,8 @@ Use `memorix_store` when you learn something a future session should not have to
 
 | Tool | Use when |
 |---|---|
-| `memorix_search` | Primary fast recall (`quality: "fast"` for persistent SQLite FTS5) when missing context, post-compaction, or switching topics |
-| `memorix_detail` | Fetch full content of specific `obs:<id>` refs surfaced by `[Memorix Recall]` or `memorix_search` |
+| `memorix_search` | Primary recall (default persistent **hybrid** LanceDB vector + SQLite FTS5; `quality: "fast"` for instant pure FTS5) when missing context, post-compaction, or switching topics |
+| `memorix_detail` | Fetch full content of specific `obs:<id>` refs via `typedRefs: ["obs:<id>"]` surfaced by `[Memorix Recall]` or `memorix_search` |
 | `memorix_project_context` | Quick current repo facts / worktree state (note: default prompt truncates at 180 tokens; pair with `memorix_search` if knowledge is empty) |
 | `memorix_graph_context` | Broad memory graph packet (entities, relations, risks) |
 | `memorix_store` / `memorix_store_reasoning` | Persist decisions, fixes, gotchas, config changes, and rationale |

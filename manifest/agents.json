@@ -71,6 +71,10 @@
         {
           "dest": "<ompExt>/9remote.ts",
           "code": "omp-retired-9remote-ext"
+        },
+        {
+          "dest": "<ompExt>/memorix-recall.mjs",
+          "code": "omp-misplaced-memorix-recall"
         }
       ],
       "skillsDir": "<dir>/skills",
@@ -133,7 +137,7 @@
         {
           "whenMcp": "memorix",
           "template": "hooks/common/memorix-recall.mjs",
-          "dest": "<ompExt>/memorix-recall.mjs",
+          "dest": "<dir>/hooks/memorix-recall.mjs",
           "register": null
         }
       ],
@@ -150,7 +154,8 @@
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
-          "<dir>/SYSTEM.md"
+          "<dir>/SYSTEM.md",
+          "<ompExt>/memorix-recall.mjs"
         ]
       }
     },
@@ -445,7 +450,12 @@
           }
         }
       ],
-      "forbiddenFiles": [],
+      "forbiddenFiles": [
+        {
+          "dest": "<dir>/plugins/memorix-recall.mjs",
+          "code": "opencode-misplaced-memorix-recall"
+        }
+      ],
       "skillsDir": "<dir>/skills",
       "agentSkills": [
         "opencode/skills/advisor"
@@ -517,7 +527,7 @@
         {
           "whenMcp": "memorix",
           "template": "hooks/common/memorix-recall.mjs",
-          "dest": "<dir>/plugins/memorix-recall.mjs"
+          "dest": "<dir>/hooks/memorix-recall.mjs"
         }
       ],
       "verify": {
@@ -533,6 +543,9 @@
           "<dir>/hooks/review-gate-run.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/skills/advisor/SKILL.md"
+        ],
+        "forbiddenAbsent": [
+          "<dir>/plugins/memorix-recall.mjs"
         ]
       },
       "npmDeps": [
