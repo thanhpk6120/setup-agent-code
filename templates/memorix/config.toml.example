@@ -11,7 +11,10 @@ base_url = "https://openrouter.ai/api/v1"
 api_key = "<OPENROUTER_API_KEY>"
 
 [embedding]
-provider = "fastembed"
+# Default "off" uses persistent SQLite FTS5/BM25 (fast, reliable, zero model download).
+# Avoid "fastembed" while the upstream qdrant-fastembed GCS bucket returns AccessDenied.
+# Optional alternatives: "api" (with base_url/api_key/model) or "transformers".
+provider = "off"
 
 [git]
 auto_hook = true

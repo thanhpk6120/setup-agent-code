@@ -1,10 +1,12 @@
 // @orca-managed-pi-extension
-// Lightweight Memorix gate extension for OMP (Oh My Pi):
-// - before_agent_start: once per session, injects a hidden reminder to call MCP `memorix_project_context`.
+// Event-driven Memorix gate extension for OMP (Oh My Pi):
+// - before_agent_start: 0ms no-op on normal turns; auto-recalls SQLite FTS5 memories ONLY on
+//   session start, post-compaction (`session_compact`), or context-gap prompts.
 // - tool_result: displays a compact UI/chat notification whenever a Memorix MCP tool completes.
 // - agent_end: if files were edited without a subsequent Memorix save call, sends one followUp reminder.
 interface PiContext {
   agent?: { name?: string };
+  cwd?: string;
   ui?: { notify?(message: string, level?: 'info' | 'warning' | 'error'): void };
 }
 function isReadOnlyAgent(ctx?: PiContext): boolean {
@@ -16,9 +18,24 @@ interface PiInstance {
   sendUserMessage?(content: string, options?: { deliverAs?: 'steer' | 'followUp' }): void | Promise<void>;
 }
 
+let recallModPromise: Promise<any> | null = null;
+function loadRecallMod() {
+  if (!recallModPromise) {
+    recallModPromise = (async () => {
+      for (const rel of ['./memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+        try {
+          return await import(new URL(rel, import.meta.url).href);
+        } catch {}
+      }
+      return null;
+    })();
+  }
+  return recallModPromise;
+}
+
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch', 'write_file', 'edit_file']);
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
-const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start)$/;
+const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 
 function extractText(raw: unknown): string {
@@ -42,22 +59,63 @@ function summarizeToolResult(raw: unknown): string {
 
 export default function (pi: PiInstance) {
   let seenStart = false;
+  let pendingCompact = false;
+  let lastGapPrompt = '';
   let dirty = false;
   let blockedOnce = false;
 
   pi.on('session_start', () => {
     seenStart = false;
+    pendingCompact = false;
+    lastGapPrompt = '';
     dirty = false;
     blockedOnce = false;
   });
 
-  pi.on('before_agent_start', (_event: unknown, ctx?: PiContext) => {
-    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true' || seenStart) return;
+  pi.on('session_compact', () => {
+    pendingCompact = true;
+  });
+
+  pi.on('before_agent_start', async (event: unknown, ctx?: PiContext) => {
+    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') return;
+    const obj = (event && typeof event === 'object' ? event : {}) as Record<string, unknown>;
+    const prompt = typeof obj.prompt === 'string' ? obj.prompt : extractText(obj.message ?? obj.input);
+    const recallMod = await loadRecallMod();
+    const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(prompt) : false;
+    const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(prompt) : false;
+
+    let reason = '';
+    if (pendingCompact) {
+      pendingCompact = false;
+      reason = 'post-compact';
+    } else if (!seenStart) {
+      if (isTrivial) return;
+      reason = 'session-start';
+    } else if (isContextGap && prompt && prompt !== lastGapPrompt) {
+      lastGapPrompt = prompt;
+      reason = 'context-gap';
+    } else {
+      return;
+    }
+
     seenStart = true;
+    const cwd = ctx?.cwd || (typeof obj.cwd === 'string' ? obj.cwd : '') || process.cwd();
+    let content = '';
+    if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
+      try {
+        const recalled = await recallMod.recallProjectMemories({ cwd, prompt, reason });
+        if (recalled?.ok && recalled.text) content = recalled.text;
+      } catch {}
+    }
+    if (!content) {
+      content = recallMod?.buildFallbackReminder
+        ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
+        : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần) để nạp ngữ cảnh dự án.';
+    }
     return {
       message: {
         customType: 'memorix-gate',
-        content: '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_project_context` (với mô tả task) ngay trong lượt đầu tiên trước khi đọc sâu codebase hoặc git log (chỉ bỏ qua nếu là chào hỏi/hỏi đáp thuần túy không liên quan workspace).',
+        content,
         display: false
       }
     };
@@ -70,6 +128,7 @@ export default function (pi: PiInstance) {
     if (!tool) return;
     if (MEMORIX_LOAD_RE.test(tool)) {
       seenStart = true;
+      pendingCompact = false;
       return;
     }
     if (MEMORIX_SAVE_RE.test(tool)) {

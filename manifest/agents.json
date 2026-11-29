@@ -129,6 +129,12 @@
           "template": "hooks/omp/memorix-gate.ts",
           "dest": "<ompExt>/memorix-gate.ts",
           "register": null
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/common/memorix-recall.mjs",
+          "dest": "<ompExt>/memorix-recall.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -335,6 +341,25 @@
           }
         },
         {
+          "whenMcp": "memorix",
+          "template": "hooks/claude/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "SessionStart",
+            "matcher": "compact",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event compact",
+            "timeout": 5
+          }
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/common/memorix-recall.mjs",
+          "dest": "<dir>/hooks/memorix-recall.mjs",
+          "register": null
+        },
+        {
           "template": "hooks/claude/hud.mjs",
           "dest": "<dir>/hud/hud.mjs",
           "register": null
@@ -488,6 +513,11 @@
           "whenMcp": "memorix",
           "template": "hooks/opencode/memorix-gate.js",
           "dest": "<dir>/plugins/memorix-gate.js"
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/common/memorix-recall.mjs",
+          "dest": "<dir>/plugins/memorix-recall.mjs"
         }
       ],
       "verify": {
@@ -689,6 +719,12 @@
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
             "timeout": 5
           }
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/common/memorix-recall.mjs",
+          "dest": "<dir>/hooks/memorix-recall.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -1145,6 +1181,12 @@
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
             "timeout": 5
           }
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/common/memorix-recall.mjs",
+          "dest": "<dir>/hooks/memorix-recall.mjs",
+          "register": null
         },
         {
           "template": "hooks/antigravity/hud.mjs",

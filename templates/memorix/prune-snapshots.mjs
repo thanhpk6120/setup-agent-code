@@ -41,6 +41,21 @@ const obsBefore = db.prepare('SELECT COUNT(*) AS n FROM observations').get().n;
 const snapsBefore = db.prepare('SELECT COUNT(*) AS n FROM code_state_snapshots').get().n;
 const filesBefore = db.prepare('SELECT COUNT(*) AS n FROM code_state_snapshot_files').get().n;
 
+const hasTable = (name) => Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+const hasCodeFiles = hasTable('code_files');
+const hasCodeSymbols = hasTable('code_symbols');
+const hasCodeEdges = hasTable('code_edges');
+const hasMaintenanceJobs = hasTable('maintenance_jobs');
+
+const configPath = path.join(os.homedir(), '.memorix', 'config.toml');
+let embeddingOff = false;
+try {
+  if (fs.existsSync(configPath)) {
+    const cfgRaw = fs.readFileSync(configPath, 'utf8');
+    embeddingOff = /\[embedding\][\s\S]*?provider\s*=\s*"off"/i.test(cfgRaw);
+  }
+} catch {}
+
 const toDelete = db.prepare(`
   WITH ranked AS (
     SELECT id, projectId,
@@ -50,21 +65,67 @@ const toDelete = db.prepare(`
   SELECT id FROM ranked WHERE rn > ?
 `).all(KEEP_PER_PROJECT).map((r) => r.id);
 
+const staleTempPathsCount = hasCodeFiles
+  ? db.prepare("SELECT COUNT(*) AS n FROM code_files WHERE path LIKE '%/.tmp-engine/%' OR path LIKE '%\\.tmp-engine\\%' OR path LIKE 'tests/.tmp-engine/%'").get().n
+  : 0;
+const staleJobsCount = hasMaintenanceJobs
+  ? db.prepare(`
+      SELECT COUNT(*) AS n FROM maintenance_jobs
+      WHERE status IN ('failed', 'running')
+        OR (status = 'completed' AND updated_at < ?)
+        ${embeddingOff ? "OR (kind = 'vector-backfill' AND status IN ('pending', 'retry'))" : ''}
+    `).get(Date.now() - 7 * 24 * 60 * 60 * 1000).n
+  : 0;
+
 console.log(`Observations: ${obsBefore} (untouched)`);
 console.log(`Snapshots: ${snapsBefore} | Snapshot files: ${filesBefore}`);
 console.log(`Old snapshots to prune (keep latest ${KEEP_PER_PROJECT}/project): ${toDelete.length}`);
+if (staleTempPathsCount > 0) console.log(`Stale temp code_files to prune (.tmp-engine): ${staleTempPathsCount}`);
+if (staleJobsCount > 0) console.log(`Stale maintenance_jobs to prune: ${staleJobsCount}`);
 console.log(`Size before: db=${beforeDbMB} MB, wal=${beforeWalMB} MB`);
 
 try {
-  if (!DRY_RUN && toDelete.length > 0) {
-    const tx = db.transaction((ids) => {
-      const delSet = new Set(ids);
-      const clearStmt = db.prepare('UPDATE code_state_snapshots SET previousSnapshotId = NULL WHERE previousSnapshotId = ?');
-      for (const id of delSet) clearStmt.run(id);
-      const delStmt = db.prepare('DELETE FROM code_state_snapshots WHERE id = ?');
-      for (const id of ids) delStmt.run(id);
+  if (!DRY_RUN) {
+    const tx = db.transaction(() => {
+      if (toDelete.length > 0) {
+        const delSet = new Set(toDelete);
+        const clearStmt = db.prepare('UPDATE code_state_snapshots SET previousSnapshotId = NULL WHERE previousSnapshotId = ?');
+        for (const id of delSet) clearStmt.run(id);
+        const delStmt = db.prepare('DELETE FROM code_state_snapshots WHERE id = ?');
+        for (const id of toDelete) delStmt.run(id);
+      }
+      if (hasCodeFiles && staleTempPathsCount > 0) {
+        db.exec('CREATE TEMP TABLE IF NOT EXISTS _prune_tmp_fids (id TEXT PRIMARY KEY)');
+        db.exec('DELETE FROM _prune_tmp_fids');
+        db.exec("INSERT OR IGNORE INTO _prune_tmp_fids (id) SELECT id FROM code_files WHERE path LIKE '%/.tmp-engine/%' OR path LIKE '%\\.tmp-engine\\%' OR path LIKE 'tests/.tmp-engine/%'");
+        if (hasCodeEdges) {
+          db.exec('DELETE FROM code_edges WHERE fromFileId IN (SELECT id FROM _prune_tmp_fids) OR toFileId IN (SELECT id FROM _prune_tmp_fids)');
+        }
+        if (hasCodeSymbols) {
+          db.exec('DELETE FROM code_symbols WHERE fileId IN (SELECT id FROM _prune_tmp_fids)');
+        }
+        db.exec('DELETE FROM code_files WHERE id IN (SELECT id FROM _prune_tmp_fids)');
+        db.exec('DROP TABLE IF EXISTS _prune_tmp_fids');
+      }
+      if (hasCodeSymbols) {
+        db.prepare('DELETE FROM code_symbols WHERE snapshotId IS NOT NULL AND snapshotId NOT IN (SELECT id FROM code_state_snapshots)').run();
+      }
+      if (hasCodeEdges) {
+        db.prepare('DELETE FROM code_edges WHERE snapshotId IS NOT NULL AND snapshotId NOT IN (SELECT id FROM code_state_snapshots)').run();
+      }
+      if (hasCodeFiles) {
+        db.prepare('DELETE FROM code_files WHERE snapshotId IS NOT NULL AND snapshotId NOT IN (SELECT id FROM code_state_snapshots)').run();
+      }
+      if (hasMaintenanceJobs && staleJobsCount > 0) {
+        db.prepare(`
+          DELETE FROM maintenance_jobs
+          WHERE status IN ('failed', 'running')
+            OR (status = 'completed' AND updated_at < ?)
+            ${embeddingOff ? "OR (kind = 'vector-backfill' AND status IN ('pending', 'retry'))" : ''}
+        `).run(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      }
     });
-    tx(toDelete);
+    tx();
   }
 
   const obsAfter = db.prepare('SELECT COUNT(*) AS n FROM observations').get().n;

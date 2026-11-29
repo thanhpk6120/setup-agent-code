@@ -1,37 +1,35 @@
 # Memorix — Memory Tools for Active Workspaces
 
-Use Memorix via **MCP** (CLI hooks are disabled to keep chat and tool calls fast). Because no background hook auto-captures turns, **you must explicitly load and persist context via MCP tools** so nothing is forgotten across sessions.
+Use Memorix via **MCP** (legacy per-tool CLI hooks are disabled to keep chat fast). Context loading is **event-driven** (zero overhead on steady turns, automatic when needed) and writes are explicit via MCP tools.
 
-## Mandatory Session Lifecycle (MCP-only)
+## Event-Driven Auto-Recall & Mandatory Lifecycle
 
-1. **Start of chat / task:** For any non-trivial task, investigation, or continuation of prior work, call `memorix_project_context` (with the user's actual task) on your **first turn** before broad file reads, dev-log reads, or git archaeology.
-2. **During work (save immediately, don't wait for the end):** Whenever you reach a technical decision, fix a bug, change config/dependencies, or hit a non-obvious pitfall, call `memorix_store` (or `memorix_store_reasoning` for "why" decisions) right away—do not defer until session end in case the chat stops early.
-3. **End of task / session:** Before finishing a task that produced changes, findings, or decisions, call `memorix_session_end` with a concise structured summary (`Goal`, `Discoveries`, `Accomplished` + `Pending`, `Relevant Files`).
-4. **Exceptions:** Skip `memorix_store` / `memorix_session_end` for trivial greetings, simple one-off Q&A, or when the user explicitly requests read-only work with no memory writes.
+1. **Auto-Recall (Hook-Managed Agents — Antigravity, Claude Code, Codex, OpenCode, OMP):**
+   - `memorix-gate` runs with **0ms overhead on normal turns** and automatically injects a `[Memorix Recall]` block (read-only SQLite FTS5, ~50–100ms, fail-open) ONLY when needed:
+     - **Session start** (first non-trivial prompt)
+     - **Post-compaction** (immediately after context compaction / `CHECKPOINT` / `compact_boundary`)
+     - **Context-gap prompt** (when the user reports lost context, asks about prior decisions/history, or resumes earlier work)
+   - Treat `[Memorix Recall]` items (`obs:<id>`) as your starting context before re-reading the codebase from scratch.
+2. **When to Actively Call Memorix Read Tools:**
+   - **No hook / missing recall (e.g., DSH, Goose, Roo Code, or fallback reminder):** On your first non-trivial turn, after compaction, or when resuming prior work, call `memorix_search({ query: "<task keywords>", quality: "fast" })` (uses persistent SQLite FTS5 directly — fast and reliable).
+   - **Deepening or switching topics:** Whenever you switch to a different module/subsystem not covered by `[Memorix Recall]`, suspect missing history, or find `memorix_project_context` truncated `Project knowledge` / `Start here` (its default prompt budget is 180 tokens), call `memorix_search({ query: "<keywords>", quality: "fast" })` and `memorix_detail({ ids: ["obs:<id>"] })` for relevant records.
+   - **Subagent handoff:** When delegating to a Worker/Explorer subagent (`invoke_subagent`), include relevant recalled decisions / `obs:<id>` summaries in the subagent prompt so it does not re-analyze the repo from scratch. Subagents may call `memorix_search` read-only if needed (skip Memorix entirely for `advisor-readonly` / `review-gate`).
+   - **CLI fallback (only if MCP is unavailable in this turn):** Run one command: `memorix resume "<task>" --fallback --brief-json` (continuing) or `memorix context "<task>" --fallback --brief-json` (new task).
+3. **During work (save immediately, don't wait for the end):** Whenever you reach a technical decision, fix a bug, change config/dependencies, or hit a non-obvious pitfall, call `memorix_store` (or `memorix_store_reasoning` for "why" decisions) right away—do not defer until session end in case the chat stops early.
+4. **End of task / session:** Before finishing a task that produced changes, findings, or decisions, call `memorix_session_end` with a concise structured summary (`Goal`, `Discoveries`, `Accomplished` + `Pending`, `Relevant Files`).
+5. **Exceptions:** Skip `memorix_store` / `memorix_session_end` for trivial greetings, pure Q&A, or read-only tasks (never write memory just to record an audit/assessment unless asked).
 
-## Start with Memory Autopilot
+## When to Search Memory
 
-Default first step for non-trivial coding work: call `memorix_project_context` with the user's actual task before progress files, dev-log reads, ad-hoc file reads, or git archaeology. Memorix will choose a task-lensed brief (bugfix, feature, release, onboarding, refactor, docs, test, or general). When the task is continuing prior work, the same brief also includes a bounded prior-work projection. Treat its "Start here" files as the first workspace files to inspect.
+Call `memorix_search({ query: "<keywords>", quality: "fast" })` (and `memorix_detail` on matching `obs:<id>` refs) when:
+- You are starting a non-trivial task without a `[Memorix Recall]` block or after context compaction
+- You switch to another area of the repo not yet covered by `[Memorix Recall]`
+- The user asks about a past decision, bug, architecture rationale, or prior session
+- You need to verify why something was designed a certain way before refactoring
 
-If the MCP tool is not visible yet but the client supports tool discovery or dynamic loading, search/select `memorix_project_context` first. Continuation fallback is mandatory: when the user asks to continue, resume, take over, or explain prior work and MCP cannot be called in this turn, run exactly one CLI brief with the user's real task before inspecting files, Git history, progress notes, or guessing: `memorix resume "<task>" --fallback --brief-json`. For a new task, use `memorix context "<task>" --fallback --brief-json` instead. The absence of `.memorix` or visible memory files never proves project memory is empty. Use `--json` only when a diagnostic needs the detailed legacy payload. If that one command fails, report it and proceed normally. Do not probe help, enumerate commands, chain broad searches, wait indefinitely on MCP startup, or hand-write tool-call syntax.
+Use `memorix_graph_context` for broad project memory graph overview questions. You do **not** need to search memory for trivial self-contained edits (e.g., "fix this typo").
 
-After a successful `memorix_project_context` result, the brief is the default retrieval boundary. Do not call more Memorix retrieval tools after a complete brief. Use `memorix_context_pack`, `memorix_search`, or `memorix_detail` only when the brief lacks a specific reference, freshness field, or fact needed for the task, or when the user explicitly asks for deeper history. In MCP, name that missing fact in `purpose` when intentionally expanding beyond the brief. Do not retrieve the same decision twice just to confirm an already-complete brief.
-If the user asks for read-only work or says not to modify files, do not call `memorix_store` just to record an assessment. Store only when the user explicitly asks to preserve it.
-
-## When to search memory
-
-Use `memorix_graph_context` for explicit memory graph questions or broad graph overview after the autopilot brief is not enough.
-
-Use `memorix_search` when prior workspace context would help and the Autopilot brief did not already answer the question — for example:
-- The user asks about a past decision, bug, or change
-- You need to understand why something was designed a certain way
-- You're continuing work that started in a previous session
-
-You do **not** need to search memory for simple, self-contained tasks (e.g., "fix this typo", "what does this function do").
-
-If no memories exist yet, that’s fine — just proceed normally.
-
-## When to store memory
+## When to Store Memory
 
 Use `memorix_store` when you learn something a future session should not have to rediscover:
 
@@ -44,39 +42,23 @@ Use `memorix_store` when you learn something a future session should not have to
 | Trade-off discussed with conclusion | `trade-off` |
 
 **Tips for good memories:**
-- Use concise titles (~5-10 words)
-- Include `filesModified` when relevant
-- Use `topicKey` for topics that evolve over time (prevents duplicates)
-- For "why" decisions, use `memorix_store_reasoning`
-- For a stable fact, reusable procedure, or completed episode that merits deliberate long-term review, include `longTerm` in `memorix_store` with the appropriate kind and normally `scope: "project"`. It creates a candidate only: do not use it for routine updates, do not make project-derived evidence portable user memory, and do not assume it enters context until an operator qualifies and approves it through `memorix memory long-term`.
-- A `user` + `portable` durable memory delivered in a task brief is intentionally available across projects. When it matches the task, use it as reusable background even if its origin differs; do not treat it as a current-project fact. Expand it only when needed with `memorix_detail` using its `durable:<id>` reference and a specific purpose.
-- Record the user profile: the user’s role, expertise, preferences, and goals. Save these with `entityName: "user-profile"` and `visibility: "personal"` so they stay private and appear in every brief as the "who you are" context.
+- Use concise titles (~5-10 words), include `filesModified`, and use `topicKey` for evolving topics to avoid duplicates.
+- For "why" decisions, use `memorix_store_reasoning`.
+- Record user preferences/role with `entityName: "user-profile"` and `visibility: "personal"`.
+- **Don't store:** greetings, simple file reads, trivial commands, or facts already obvious from the current checkout/git diff alone.
+- **Record what worked, not only what failed.** Store validated approaches and explicit user confirmations alongside corrections.
+- **Verify recalled claims:** A memory describes the past at write time — check that referenced files/symbols still exist before relying on them. If the user says to ignore memory, treat memory as empty.
+- Use `memorix_resolve` when a tracked bug/task is completed so active recall stays sharp.
 
-**Don't store:** greetings, simple file reads, trivial commands (ls, pwd, git status).
-
-**Only store what a future session cannot re-derive.** Code structure, file contents, and Git history are live in the checkout — do not store facts already visible there. A memory earns its place by capturing the why, the context, or a conclusion the checkout alone cannot show.
-
-**Record what worked, not only what failed.** Store validated approaches and explicit user confirmations alongside corrections. Saving only failures drifts behavior away from what the user already accepted; a clear "yes, that's right" is feedback worth keeping too.
-
-**Recalled memory is a claim about the past.** A memory naming a specific file, function, or flag describes the past at write time — check the file exists or grep the symbol before recommending it. If the user says to ignore or not use memory, proceed as if memory were empty: do not apply, cite, compare, or mention stored content.
-
-## When to resolve memory
-
-Use `memorix_resolve` when a task is done or a bug is fixed. This keeps future searches focused on active work instead of surfacing completed items.
-
-## Tools quick reference
+## Tools Quick Reference
 
 | Tool | Use when |
 |---|---|
-| `memorix_project_context` | Start or continue coding work with the task-lensed Memory Autopilot brief |
-| `memorix_context_pack` | Get structured refs/freshness for code-bound memories |
-| `memorix_graph_context` | Build a compact memory graph packet for graph-specific questions |
-| `memorix_search` | Find relevant past context |
-| `memorix_detail` | Read full content of a specific memory |
-| `memorix_store` | Save something worth persisting |
-| `memorix_store_reasoning` | Save the "why" behind a decision |
+| `memorix_search` | Primary fast recall (`quality: "fast"` for persistent SQLite FTS5) when missing context, post-compaction, or switching topics |
+| `memorix_detail` | Fetch full content of specific `obs:<id>` refs surfaced by `[Memorix Recall]` or `memorix_search` |
+| `memorix_project_context` | Quick current repo facts / worktree state (note: default prompt truncates at 180 tokens; pair with `memorix_search` if knowledge is empty) |
+| `memorix_graph_context` | Broad memory graph packet (entities, relations, risks) |
+| `memorix_store` / `memorix_store_reasoning` | Persist decisions, fixes, gotchas, config changes, and rationale |
 | `memorix_resolve` | Mark completed/outdated memories |
-| `memorix_session_start` | Load session context (handoff, orchestration coordination) |
-| `memorix_evidence` | Check a memory source, freshness, and verification state |
-| `memorix_feedback` | Record whether a memory helped, conflicted, or was corrected |
-| `memorix_media` | Inspect or import controlled local media |
+| `memorix_session_start` / `memorix_session_end` | Bind workspace root (when needed) or save session handoff summary |
+| `memorix_evidence` / `memorix_feedback` | Inspect provenance/freshness or record memory usefulness |

@@ -37,11 +37,16 @@ async function main() {
     process.exit(1);
   }
 
+  const childEnv = {
+    ...process.env,
+    MEMORIX_ORAMA_HYDRATION_THRESHOLD: process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD || '1'
+  };
   const child = spawn(nodeBin, [cliJs, 'serve-http', '--port', String(PORT)], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    cwd: process.env.USERPROFILE || process.env.HOME || nodeDir
+    cwd: process.env.USERPROFILE || process.env.HOME || nodeDir,
+    env: childEnv
   });
   child.unref();
 }

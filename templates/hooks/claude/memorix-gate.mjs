@@ -1,12 +1,24 @@
 #!/usr/bin/env node
-// Lightweight Memorix gate hook for Claude Code:
-// - start (UserPromptSubmit): once per session, reminds the agent to load repo context via MCP `memorix_project_context`.
+// Event-driven Memorix gate hook for Claude Code:
+// - start (UserPromptSubmit): 0ms no-op on normal turns; auto-recalls compact SQLite FTS5 memories ONLY on:
+//     (1) session start (skipping pure greetings so real turn 2 still recalls),
+//     (2) post-compaction (new compact_boundary / isCompactSummary in transcript), or
+//     (3) context-gap prompt (user reports lost context / asks about prior decisions).
+// - compact (SessionStart matcher "compact"): immediately auto-recalls memories after Claude Code compaction.
 // - post (PostToolUse): emits `systemMessage` with a compact summary whenever a Memorix MCP tool runs.
 // - stop (Stop): if the current turn edited files without calling a Memorix save tool, blocks Stop once.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+let recallMod = null;
+for (const rel of ['./memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+  try {
+    recallMod = await import(new URL(rel, import.meta.url).href);
+    break;
+  } catch {}
+}
 
 const EDIT_TOOLS = new Set([
   'Edit',
@@ -16,7 +28,7 @@ const EDIT_TOOLS = new Set([
 ]);
 
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
-const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start)$/;
+const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 
 function getEventArg() {
@@ -47,14 +59,30 @@ function readSteps(transcriptPath) {
   return steps;
 }
 
+function extractUserText(step) {
+  const content = step?.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .filter((item) => item && item.type === 'text' && typeof item.text === 'string')
+      .map((item) => item.text.trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
 function isRealUserTurnStart(step) {
   if (!step || step.type !== 'user') return false;
-  if (step.isMeta === true) return false;
-  const content = step.message?.content;
-  if (typeof content === 'string') return content.trim().length > 0;
-  if (Array.isArray(content)) {
-    return content.some((item) => item && item.type === 'text' && String(item.text || '').trim().length > 0);
-  }
+  if (step.isMeta === true || step.isCompactSummary === true) return false;
+  return extractUserText(step).length > 0;
+}
+
+function isCompactionStep(step) {
+  if (!step) return false;
+  if (step.isCompactSummary === true) return true;
+  if (step.type === 'system' && (step.subtype === 'compact_boundary' || step.subtype === 'microcompact_boundary')) return true;
+  if (step.type === 'summary') return true;
   return false;
 }
 
@@ -84,32 +112,152 @@ function extractToolCalls(step) {
   return out;
 }
 
-function handleStart(payload) {
-  const transcriptPath = payload.transcript_path || payload.transcriptPath;
-  const steps = readSteps(transcriptPath);
-  for (const step of steps) {
-    for (const call of extractToolCalls(step)) {
-      if (MEMORIX_LOAD_RE.test(call.name)) return {};
-    }
-  }
+function getSessionHash(payload, transcriptPath) {
+  const sessionKey = String(payload.session_id || payload.sessionId || transcriptPath || '');
+  if (!sessionKey) return '';
+  return crypto.createHash('sha1').update(`claude:${sessionKey}`).digest('hex').slice(0, 16);
+}
 
-  const sessionKey = String(
-    payload.session_id || payload.sessionId || transcriptPath || ''
-  );
-  if (sessionKey) {
-    const hash = crypto.createHash('sha1').update(`claude:${sessionKey}`).digest('hex').slice(0, 16);
-    const marker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
-    if (fs.existsSync(marker)) return {};
-    try { fs.writeFileSync(marker, String(Date.now()), 'utf8'); } catch {}
+function readGateState(hash) {
+  if (!hash) return { seenStart: false, lastCompactIdx: -1, lastContextGapTurn: -1 };
+  const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
+  const legacyMarker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
+  try {
+    if (fs.existsSync(statePath)) {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      return {
+        seenStart: Boolean(parsed?.seenStart),
+        lastCompactIdx: Number.isInteger(parsed?.lastCompactIdx) ? parsed.lastCompactIdx : -1,
+        lastContextGapTurn: Number.isInteger(parsed?.lastContextGapTurn) ? parsed.lastContextGapTurn : -1
+      };
+    }
+  } catch {}
+  return {
+    seenStart: fs.existsSync(legacyMarker),
+    lastCompactIdx: -1,
+    lastContextGapTurn: -1
+  };
+}
+
+function writeGateState(hash, state) {
+  if (!hash) return;
+  const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
+  try { fs.writeFileSync(statePath, JSON.stringify(state), 'utf8'); } catch {}
+}
+
+async function buildRecallOutput(payload, { reason, prompt, hookEventName }) {
+  const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+  let additionalContext = '';
+  let recalled = null;
+  if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
+    try {
+      recalled = await recallMod.recallProjectMemories({ cwd, prompt, reason });
+      if (recalled?.ok && recalled.text) {
+        additionalContext = recalled.text;
+      }
+    } catch {}
   }
+  if (!additionalContext) {
+    additionalContext = recallMod?.buildFallbackReminder
+      ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
+      : '[Memorix] Hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần) để nạp ngữ cảnh dự án.';
+  }
+  const sysMsg = recalled?.ok
+    ? `[Memorix] ${reason} — đã tự động nạp ${recalled.matchedCount + recalled.recentCount} ký ức (${recalled.elapsedMs}ms)`
+    : `[Memorix] ${reason} — đã nhắc nạp ngữ cảnh dự án (memorix_search / memorix_project_context)`;
 
   return {
-    systemMessage: '[Memorix] Đầu session mới — đã nhắc nạp ngữ cảnh dự án (memorix_project_context)',
+    systemMessage: sysMsg,
     hookSpecificOutput: {
-      hookEventName: 'UserPromptSubmit',
-      additionalContext: '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_project_context` (với mô tả task) ngay trong lượt đầu tiên trước khi đọc sâu codebase hoặc git log (chỉ bỏ qua nếu là chào hỏi/hỏi đáp thuần túy không liên quan workspace).'
+      hookEventName,
+      additionalContext
     }
   };
+}
+
+async function handleCompact(payload) {
+  const transcriptPath = payload.transcript_path || payload.transcriptPath;
+  const steps = readSteps(transcriptPath);
+  let lastUserText = typeof payload.prompt === 'string' ? payload.prompt : '';
+  let lastCompactIdx = -1;
+  for (let i = 0; i < steps.length; i++) {
+    if (isCompactionStep(steps[i])) lastCompactIdx = i;
+  }
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (isRealUserTurnStart(steps[i])) {
+      lastUserText = lastUserText || extractUserText(steps[i]);
+      break;
+    }
+  }
+  const hash = getSessionHash(payload, transcriptPath);
+  const state = readGateState(hash);
+  writeGateState(hash, {
+    seenStart: true,
+    lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
+    lastContextGapTurn: state.lastContextGapTurn
+  });
+  return buildRecallOutput(payload, {
+    reason: 'post-compact',
+    prompt: lastUserText,
+    hookEventName: 'SessionStart'
+  });
+}
+
+async function handleStart(payload) {
+  const transcriptPath = payload.transcript_path || payload.transcriptPath;
+  const steps = readSteps(transcriptPath);
+
+  let lastUserIdx = -1;
+  let lastUserText = typeof payload.prompt === 'string' ? payload.prompt : '';
+  let lastCompactIdx = -1;
+  let lastLoadIdx = -1;
+
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    if (isRealUserTurnStart(st)) {
+      lastUserIdx = i;
+      if (!lastUserText) lastUserText = extractUserText(st);
+    }
+    if (isCompactionStep(st)) {
+      lastCompactIdx = i;
+    }
+    for (const call of extractToolCalls(st)) {
+      if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
+    }
+  }
+  if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
+    lastUserText = payload.prompt;
+  }
+
+  const hash = getSessionHash(payload, transcriptPath);
+  const state = readGateState(hash);
+  const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
+  const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false;
+
+  const turnMarker = lastUserIdx >= 0 ? lastUserIdx : steps.length;
+  let reason = '';
+  if (lastCompactIdx >= 0 && lastCompactIdx > state.lastCompactIdx && lastLoadIdx < lastCompactIdx) {
+    reason = 'post-compact';
+  } else if (!state.seenStart && lastLoadIdx === -1) {
+    if (isTrivial) return {};
+    reason = 'session-start';
+  } else if (isContextGap && turnMarker !== state.lastContextGapTurn) {
+    reason = 'context-gap';
+  } else {
+    return {};
+  }
+
+  writeGateState(hash, {
+    seenStart: true,
+    lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
+    lastContextGapTurn: reason === 'context-gap' ? turnMarker : state.lastContextGapTurn
+  });
+
+  return buildRecallOutput(payload, {
+    reason,
+    prompt: lastUserText,
+    hookEventName: 'UserPromptSubmit'
+  });
 }
 
 function extractToolResponseText(resp) {
@@ -167,9 +315,8 @@ function handleStop(payload) {
 
   if (lastEditSeq === -1 || lastSaveSeq >= lastEditSeq) return {};
 
-  const sessionKey = String(payload.session_id || payload.sessionId || transcriptPath || '');
-  if (sessionKey) {
-    const hash = crypto.createHash('sha1').update(`claude:${sessionKey}`).digest('hex').slice(0, 16);
+  const hash = getSessionHash(payload, transcriptPath);
+  if (hash) {
     const blockKey = `${turnStartIdx}:${lastEditSeq}`;
     const marker = path.join(os.tmpdir(), `memorix-gate-stop-${hash}.seen`);
     try {
@@ -205,10 +352,12 @@ async function main() {
   try {
     const event = getEventArg();
     const out = event === 'start'
-      ? handleStart(payload)
-      : event === 'post'
-        ? handlePost(payload)
-        : handleStop(payload);
+      ? await handleStart(payload)
+      : event === 'compact'
+        ? await handleCompact(payload)
+        : event === 'post'
+          ? handlePost(payload)
+          : handleStop(payload);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch {
     process.stdout.write('{}\n');

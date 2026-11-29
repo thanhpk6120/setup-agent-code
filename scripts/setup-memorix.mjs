@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Full Memorix setup helper for a new machine (Windows / macOS / Linux):
- * - Installs `memorix` + `fastembed` (--allow-scripts=onnxruntime-node)
+ * - Installs `memorix` (--allow-scripts=better-sqlite3) and optional `fastembed` only when `--with-fastembed`
  * - Installs `memorix-mcp-wrapper.mjs`, `ensure-serve-http.mjs`, `prune-snapshots.mjs`
  * - Initializes `~/.memorix/config.toml` from `templates/memorix/config.toml.example` (never overwrites existing unless --force-config)
  * - Installs OS auto-start for `memorix serve-http` (port 3211) and starts it immediately
@@ -19,7 +19,8 @@ function parseArgs(argv) {
     apiKey: process.env.OPENROUTER_API_KEY || '',
     model: 'baidu/ernie-5.5-flash-preview:free',
     home: os.homedir(),
-    skipFastembed: false,
+    withFastembed: false,
+    skipFastembed: true,
     noAutostart: false,
     forceConfig: false,
     prune: false,
@@ -30,7 +31,8 @@ function parseArgs(argv) {
     if (a === '--api-key' && argv[i + 1]) opts.apiKey = argv[++i];
     else if (a === '--model' && argv[i + 1]) opts.model = argv[++i];
     else if (a === '--home' && argv[i + 1]) opts.home = path.resolve(argv[++i]);
-    else if (a === '--skip-fastembed') opts.skipFastembed = true;
+    else if (a === '--with-fastembed') { opts.withFastembed = true; opts.skipFastembed = false; }
+    else if (a === '--skip-fastembed') { opts.withFastembed = false; opts.skipFastembed = true; }
     else if (a === '--no-autostart') opts.noAutostart = true;
     else if (a === '--force-config') opts.forceConfig = true;
     else if (a === '--prune') opts.prune = true;
@@ -47,7 +49,8 @@ Options:
   --api-key <key>     OpenRouter API key for ~/.memorix/config.toml (or set OPENROUTER_API_KEY)
   --model <slug>      LLM model slug (default: baidu/ernie-5.5-flash-preview:free)
   --home <dir>        Target home directory (default: os.homedir())
-  --skip-fastembed    Skip installing optional fastembed package
+  --with-fastembed    Install optional fastembed package (disabled by default; SQLite FTS5/BM25 is recommended)
+  --skip-fastembed    Skip installing optional fastembed package (default, kept for compatibility)
   --no-autostart      Skip OS auto-start registration and starting serve-http
   --force-config      Overwrite existing ~/.memorix/config.toml
   --prune             Run prune-snapshots.mjs after setup
@@ -178,7 +181,7 @@ function main() {
 
   if (!findGlobalModule('memorix')) {
     console.log('[step] Installing memorix globally...');
-    if (!runNpm(['install', '-g', 'memorix'], opts.dryRun)) {
+    if (!runNpm(['install', '-g', 'memorix', '--allow-scripts=better-sqlite3'], opts.dryRun)) {
       console.error('[error] Failed to install memorix.');
       process.exit(1);
     }
@@ -186,7 +189,7 @@ function main() {
     console.log('[ok] memorix already installed.');
   }
 
-  if (!opts.skipFastembed) {
+  if (opts.withFastembed && !opts.skipFastembed) {
     if (!findGlobalModule('fastembed')) {
       console.log('[step] Installing fastembed globally (with onnxruntime-node script)...');
       if (!runNpm(['install', '-g', 'fastembed', '--allow-scripts=onnxruntime-node'], opts.dryRun)) {
@@ -239,7 +242,7 @@ function main() {
     }
   }
 
-  console.log('\nDone. Next: run `memorix doctor` (or `.\install.ps1 -EnableMemorix` / `./install.sh --memorix` to attach MCP & hooks to all coding agents).');
+  console.log('\nDone. Next: run `memorix doctor` (or `.\\install.ps1 -EnableMemorix` / `./install.sh --memorix` to attach MCP & hooks to all coding agents).');
 }
 
 main();

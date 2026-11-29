@@ -1,12 +1,28 @@
 // @opencode-plugin: memorix-gate
-// OpenCode v2 plugin:
-// - context: once per session, appends a reminder to call MCP `memorix_project_context`.
+// OpenCode v2 plugin (event-driven Memorix auto-recall & save gate):
+// - context: 0ms no-op on normal turns; auto-recalls SQLite FTS5 memories ONLY on
+//   session start, post-compaction (`session.compacted`), or context-gap prompts.
 // - experimental.idle: if the session edited files without a subsequent Memorix save call, sends one synthetic reminder.
 import { Plugin } from '@opencode/plugin';
 
+let recallModPromise = null;
+function loadRecallMod() {
+  if (!recallModPromise) {
+    recallModPromise = (async () => {
+      for (const rel of ['./memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+        try {
+          return await import(new URL(rel, import.meta.url).href);
+        } catch {}
+      }
+      return null;
+    })();
+  }
+  return recallModPromise;
+}
+
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch']);
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
-const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start)$/;
+const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 
 function extractText(raw) {
@@ -33,22 +49,76 @@ function isReadOnlyAgent(event) {
   return String(name).trim().toLowerCase() === 'advisor-readonly';
 }
 
+function extractPromptFromEvent(event) {
+  if (typeof event?.prompt === 'string') return event.prompt;
+  if (typeof event?.userMessage === 'string') return event.userMessage;
+  if (Array.isArray(event?.messages)) {
+    for (let i = event.messages.length - 1; i >= 0; i--) {
+      const m = event.messages[i];
+      if (m && m.role === 'user') return extractText(m.content ?? m.text ?? m.parts);
+    }
+  }
+  return '';
+}
+
 export default Plugin.define({
   id: 'memorix-gate',
   async setup(ctx) {
     const loadedSessions = new Set();
     const remindedStart = new Set();
+    const pendingCompact = new Set();
+    const lastGapPrompt = new Map();
     const editState = new Map();
 
-    await ctx.session.hook('context', (event) => {
+    // Listen to compaction events when exposed by OpenCode runtime
+    try {
+      await ctx.session.hook('compacted', (event) => {
+        if (event?.sessionID) {
+          pendingCompact.add(event.sessionID);
+          loadedSessions.delete(event.sessionID);
+        }
+      });
+    } catch {}
+
+    await ctx.session.hook('context', async (event) => {
       if (isReadOnlyAgent(event) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') return;
       if (!event?.sessionID) return;
-      if (loadedSessions.has(event.sessionID) || remindedStart.has(event.sessionID)) return;
+
+      const recallMod = await loadRecallMod();
+      const prompt = extractPromptFromEvent(event);
+      const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(prompt) : false;
+      const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(prompt) : false;
+
+      let reason = '';
+      if (pendingCompact.has(event.sessionID)) {
+        pendingCompact.delete(event.sessionID);
+        reason = 'post-compact';
+      } else if (!loadedSessions.has(event.sessionID) && !remindedStart.has(event.sessionID)) {
+        if (isTrivial) return;
+        reason = 'session-start';
+      } else if (isContextGap && prompt && lastGapPrompt.get(event.sessionID) !== prompt) {
+        lastGapPrompt.set(event.sessionID, prompt);
+        reason = 'context-gap';
+      } else {
+        return;
+      }
+
       remindedStart.add(event.sessionID);
+      const cwd = event.cwd || event.directory || event.workspaceRoot || process.cwd();
+      let text = '';
+      if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
+        try {
+          const recalled = await recallMod.recallProjectMemories({ cwd, prompt, reason });
+          if (recalled?.ok && recalled.text) text = recalled.text;
+        } catch {}
+      }
+      if (!text) {
+        text = recallMod?.buildFallbackReminder
+          ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
+          : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần) để nạp ngữ cảnh dự án.';
+      }
       if (Array.isArray(event.system)) {
-        event.system.push({
-          text: '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_project_context` (với mô tả task) ngay trong lượt đầu tiên trước khi đọc sâu codebase hoặc git log (chỉ bỏ qua nếu là chào hỏi/hỏi đáp thuần túy không liên quan workspace).'
-        });
+        event.system.push({ text });
       }
     });
 
@@ -71,6 +141,7 @@ export default Plugin.define({
       }
       if (MEMORIX_LOAD_RE.test(tool)) {
         loadedSessions.add(event.sessionID);
+        pendingCompact.delete(event.sessionID);
         return;
       }
       if (MEMORIX_SAVE_RE.test(tool)) {

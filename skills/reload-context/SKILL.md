@@ -45,7 +45,12 @@ When reloading context, the agent must adhere to the document precedence order:
 
 ## 2. Reload Procedure
 
-Execute sequentially through 6 mandatory steps:
+Execute sequentially through 7 mandatory steps:
+
+### Step 0: Restore Project Memory (Memorix)
+- Check whether `[Memorix Recall — post-compact]` was already auto-injected by `memorix-gate`.
+- If not present (or if you need deeper details on the active task), call MCP `memorix_search({ query: "<active task or module keywords>", quality: "fast" })` and `memorix_detail({ ids: ["obs:<id>"] })` on the most relevant decisions/fixes/gotchas so you do not re-analyze prior decisions from scratch.
+- If Memorix MCP is unavailable, skip gracefully and note it in the checklist.
 
 ### Step 1: Load Core Instructions (`AGENTS.md`)
 - Read `AGENTS.md` at workspace root.
@@ -105,6 +110,7 @@ After completing the procedure, output a concise status confirmation:
 
 ```markdown
 ### [Context Reloaded]
+- [x] Memorix Memory: Loaded (`[Memorix Recall]` auto-injected / `memorix_search` fast)
 - [x] AGENTS.md: Loaded (Delegation, Service Registry, Read Order)
 - [x] RULES.md: Loaded (Global Invariants, MCP Routing, Trash rule)
 - [x] SYSTEM.md: Checked (Loaded / Absent / Template form)

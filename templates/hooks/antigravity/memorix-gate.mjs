@@ -1,12 +1,23 @@
 #!/usr/bin/env node
-// Lightweight Memorix gate hook for Antigravity CLI:
-// - start (PreInvocation): once per session, reminds the agent to load repo context via MCP `memorix_project_context`.
-// - post (PostInvocation): emits inline `user_markdown` log/response summary whenever a Memorix MCP tool ran.
+// Event-driven Memorix gate hook for Antigravity CLI:
+// - start (PreInvocation): 0ms no-op on normal turns; auto-recalls compact SQLite FTS5 memories ONLY on:
+//     (1) session start (skipping pure greetings so real turn 2 still recalls),
+//     (2) post-compaction (new CHECKPOINT step in transcript), or
+//     (3) context-gap prompt (user reports lost context / asks about prior decisions).
+// - post (PostInvocation): emits inline summary whenever a Memorix MCP tool ran.
 // - stop (Stop): if the current turn edited files without calling a Memorix save tool, blocks Stop once.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+let recallMod = null;
+for (const rel of ['./memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+  try {
+    recallMod = await import(new URL(rel, import.meta.url).href);
+    break;
+  } catch {}
+}
 
 const EDIT_TOOLS = new Set([
   'write_file',
@@ -18,7 +29,7 @@ const EDIT_TOOLS = new Set([
   'notebook_edit'
 ]);
 
-const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start)$/;
+const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 
 function getEventArg() {
@@ -55,6 +66,13 @@ function isRealUserTurnStart(step) {
   const text = typeof step.content === 'string' ? step.content.trim() : '';
   if (text.startsWith('<SYSTEM_MESSAGE>')) return false;
   return true;
+}
+
+function isCompactionStep(step) {
+  if (!step) return false;
+  if (step.type === 'CHECKPOINT') return true;
+  if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string' && /# Resuming from a compaction/i.test(step.content)) return true;
+  return false;
 }
 
 function getCurrentTurn(steps) {
@@ -111,6 +129,33 @@ function getSessionHash(payload, transcriptPath) {
   );
   if (!sessionKey) return '';
   return crypto.createHash('sha1').update(`antigravity:${sessionKey}`).digest('hex').slice(0, 16);
+}
+
+function readGateState(hash) {
+  if (!hash) return { seenStart: false, lastCompactIdx: -1, lastContextGapTurn: -1 };
+  const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
+  const legacyMarker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
+  try {
+    if (fs.existsSync(statePath)) {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      return {
+        seenStart: Boolean(parsed?.seenStart),
+        lastCompactIdx: Number.isInteger(parsed?.lastCompactIdx) ? parsed.lastCompactIdx : -1,
+        lastContextGapTurn: Number.isInteger(parsed?.lastContextGapTurn) ? parsed.lastContextGapTurn : -1
+      };
+    }
+  } catch {}
+  return {
+    seenStart: fs.existsSync(legacyMarker),
+    lastCompactIdx: -1,
+    lastContextGapTurn: -1
+  };
+}
+
+function writeGateState(hash, state) {
+  if (!hash) return;
+  const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
+  try { fs.writeFileSync(statePath, JSON.stringify(state), 'utf8'); } catch {}
 }
 
 function cleanToolResponse(content) {
@@ -186,34 +231,86 @@ function handlePost(payload) {
   };
 }
 
-function handleStart(payload) {
+function getFallbackStartText(reason) {
+  if (recallMod?.buildFallbackReminder) {
+    return recallMod.buildFallbackReminder({ reason, includeAppBindHint: true });
+  }
+  return '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>", quality: "fast" })` (và `memorix_project_context` nếu cần tóm tắt repo; nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` trước).';
+}
+
+async function handleStart(payload) {
   const transcriptPath = payload.transcriptPath || payload.transcript_path;
   const steps = readSteps(transcriptPath);
-  for (const step of steps) {
-    for (const call of extractToolCalls(step)) {
-      if (MEMORIX_LOAD_RE.test(call.name)) return {};
+
+  let lastUserIdx = -1;
+  let lastUserText = typeof payload.prompt === 'string' ? payload.prompt : '';
+  let lastCompactIdx = -1;
+  let lastLoadIdx = -1;
+
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    if (isRealUserTurnStart(st)) {
+      lastUserIdx = i;
+      if (typeof st.content === 'string') lastUserText = st.content;
+    }
+    if (isCompactionStep(st)) {
+      lastCompactIdx = i;
+    }
+    for (const call of extractToolCalls(st)) {
+      if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
     }
   }
 
   const hash = getSessionHash(payload, transcriptPath);
-  if (hash) {
-    const marker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
-    if (fs.existsSync(marker)) return {};
-    try { fs.writeFileSync(marker, String(Date.now()), 'utf8'); } catch {}
+  const state = readGateState(hash);
+  const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
+  const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false;
+
+  let reason = '';
+  if (lastCompactIdx >= 0 && lastCompactIdx > state.lastCompactIdx && lastLoadIdx < lastCompactIdx) {
+    reason = 'post-compact';
+  } else if (!state.seenStart && lastLoadIdx === -1) {
+    if (isTrivial) return {};
+    reason = 'session-start';
+  } else if (isContextGap && lastUserIdx !== state.lastContextGapTurn && lastLoadIdx < lastUserIdx) {
+    reason = 'context-gap';
+  } else {
+    return {};
   }
 
-  const startText = '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_project_context` (với mô tả task) ngay trong lượt đầu tiên trước khi đọc sâu codebase hoặc git log (nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` để bind workspace trước rồi gọi lại `memorix_project_context`; chỉ bỏ qua nếu là chào hỏi/hỏi đáp thuần túy không liên quan workspace).';
+  const nextState = {
+    seenStart: true,
+    lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
+    lastContextGapTurn: reason === 'context-gap' ? lastUserIdx : state.lastContextGapTurn
+  };
+  writeGateState(hash, nextState);
+
+  const cwd = payload.cwd || payload.workspaceRoot || payload.projectRoot || process.cwd();
+  let messageText = '';
+  let recalled = null;
+  if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
+    try {
+      recalled = await recallMod.recallProjectMemories({ cwd, prompt: lastUserText, reason });
+      if (recalled?.ok && recalled.text) {
+        messageText = recalled.text;
+      }
+    } catch {}
+  }
+
+  if (!messageText) {
+    messageText = getFallbackStartText(reason);
+  }
+
   const useLegacyUserMarkdown = process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === '1' || process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === 'true';
+  const legacyBanner = recalled?.ok
+    ? `> **Memorix** \`${reason}\` — đã tự động nạp ${recalled.matchedCount + recalled.recentCount} ký ức (${recalled.elapsedMs}ms)`
+    : `> **Memorix** \`${reason}\` — đã nhắc nạp ngữ cảnh dự án (\`memorix_search\` / \`memorix_project_context\`)`;
+
   return {
     injectSteps: [{
       systemMessage: useLegacyUserMarkdown
-        ? {
-            systemMessage: startText,
-            metadata: {
-              user_markdown: '> **Memorix** `session-start` — đã nhắc nạp ngữ cảnh dự án (`memorix_project_context`)'
-            }
-          }
-        : { systemMessage: startText }
+        ? { systemMessage: messageText, metadata: { user_markdown: legacyBanner } }
+        : { systemMessage: messageText }
     }]
   };
 }
@@ -281,7 +378,7 @@ async function main() {
   try {
     const event = getEventArg();
     const out = event === 'start'
-      ? handleStart(payload)
+      ? await handleStart(payload)
       : event === 'post'
         ? handlePost(payload)
         : handleStop(payload);

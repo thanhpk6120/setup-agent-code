@@ -180,7 +180,7 @@ Ghi chú quan trọng:
 
 - `mostlogin`, `agency`, `9remote` và `glab` **không còn trong setup**: không cài, không kiểm tra, không hỏi; riêng `mostlogin`, `agency`, `9remote` được đưa vào `retired` trong `manifest/mcp.json` để installer tự động dọn sạch (kể cả hook `9remote`) khi chạy lại, tránh lỗi kết nối/hook trên máy. Entry MCP người dùng tự thêm khác vẫn được giữ nguyên.
 
-- Cài đặt theo `manifest/mcp.json` (pin `mcp-atlassian==0.23.1`; `gitnexus`/`context7`/`memorix` qua npm).
+- Cài đặt theo `manifest/mcp.json` (pin `mcp-atlassian==0.23.1`; `gitnexus`/`context7`/`memorix` qua npm). Riêng `memorix` dùng `memorix-mcp-wrapper.mjs` + `memorix-gate` + `memorix-recall.mjs` (tự động nạp ký ức SQLite FTS5 read-only ~50–100ms khi đầu session, sau compaction, hoặc khi phát hiện thiếu context — 0ms ở lượt bình thường; xem [docs/memorix-config.md](docs/memorix-config.md)).
 - Cấu hình được **sinh theo lựa chọn** cho cả 4 định dạng: JSON (`mcpServers`/`mcp`), TOML (`[mcp_servers.*]`), YAML (`- id: mcp-*`), settings Antigravity.
 - Server do installer quản lý sẽ bị gỡ khi bạn bỏ chọn; server bạn tự thêm **được giữ nguyên**.
 - **Skills**: installer bổ sung skill chuẩn còn thiếu; skill đã tồn tại và skill riêng được giữ nguyên, kể cả khi trùng tên. Vì chưa theo dõi quyền sở hữu, skill cũ không được tự động cập nhật hoặc dọn khi tắt Memorix.

@@ -100,9 +100,13 @@ function resolveFallbackBin(bin) {
 function runFallbackStdio(rawBin, args) {
   const bin = resolveFallbackBin(rawBin);
   const isWinCmd = process.platform === 'win32' && (/\.(cmd|bat)$/i.test(bin) || !/[\\/]/.test(bin));
+  const childEnv = {
+    ...process.env,
+    MEMORIX_ORAMA_HYDRATION_THRESHOLD: process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD || '1'
+  };
   const child = isWinCmd
-    ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', bin, ...args], { stdio: 'inherit' })
-    : spawn(bin, args, { stdio: 'inherit' });
+    ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/c', bin, ...args], { stdio: 'inherit', env: childEnv })
+    : spawn(bin, args, { stdio: 'inherit', env: childEnv });
 
   child.on('error', (err) => {
     process.stderr.write(`[memorix-wrapper] Failed to start fallback (${bin}): ${err.message}\n`);

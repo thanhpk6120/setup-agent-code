@@ -8,11 +8,18 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('memorix templates contain no real OpenRouter secrets', () => {
+test('memorix templates contain no real OpenRouter secrets and use resilient defaults', () => {
   const example = fs.readFileSync(path.join(ROOT, 'templates/memorix/config.toml.example'), 'utf8');
   assert.doesNotMatch(example, /sk-or-v1-[a-zA-Z0-9]{20,}/);
   assert.match(example, /<OPENROUTER_API_KEY>/);
   assert.match(example, /baidu\/ernie-5\.5-flash-preview:free/);
+  assert.match(example, /provider\s*=\s*"off"/);
+
+  const ensureSrc = fs.readFileSync(path.join(ROOT, 'templates/memorix/ensure-serve-http.mjs'), 'utf8');
+  assert.match(ensureSrc, /MEMORIX_ORAMA_HYDRATION_THRESHOLD/);
+
+  const wrapperSrc = fs.readFileSync(path.join(ROOT, 'templates/hooks/memorix-mcp-wrapper.mjs'), 'utf8');
+  assert.match(wrapperSrc, /MEMORIX_ORAMA_HYDRATION_THRESHOLD/);
 });
 
 test('setup-memorix.mjs populates isolated home without overwriting existing config.toml', () => {
