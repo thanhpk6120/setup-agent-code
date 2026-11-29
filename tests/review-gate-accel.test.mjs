@@ -1,0 +1,1119 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as U from '../core/lib/util.mjs';
+
+import {
+  DEFAULT_STALL_TIMEOUT_MS,
+  buildDeterministicReviewPrompt,
+  buildFileSnapshots,
+  buildSynthesisPrompt,
+  collectExpandedDiff,
+  collectPrepackedContext,
+  evaluateIncrementalPlan,
+  getCheckpointPath,
+  getCodexDisableMcpArgs,
+  loadCheckpoint,
+  mergeShardResults,
+  planReviewShards,
+  resolvePriorCheckpoint,
+  resolveStallTimeoutMs,
+  runLocalStaticPrechecks,
+  saveCheckpoint
+} from '../templates/hooks/common/review-gate-accel.mjs';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const AGY_HOOK = path.join(ROOT, 'templates', 'hooks', 'antigravity', 'review-gate.mjs');
+const CLAUDE_HOOK = path.join(ROOT, 'templates', 'hooks', 'claude', 'review-gate.mjs');
+const CODEX_HOOK = path.join(ROOT, 'templates', 'hooks', 'codex', 'review-gate.mjs');
+const OPENCODE_HOOK = path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate-run.mjs');
+
+function cleanAccelEnv(dir, extra = {}) {
+  const env = {};
+  const blockedKeys = new Set([
+    'OPENCODE_REVIEW_GATE_CONFIG',
+    'OPENCODE_CONFIG',
+    'OPENCODE_CONFIG_DIR',
+    'OPENCODE_CONFIG_CONTENT',
+    'CODEX_HOME',
+    'CLAUDE_CONFIG_DIR'
+  ]);
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.startsWith('REVIEW_GATE_') || blockedKeys.has(k)) continue;
+    env[k] = v;
+  }
+  const tmpSub = path.join(dir, 'tmp');
+  const ckptSub = path.join(dir, 'ckpts');
+  const homeSub = path.join(dir, 'home');
+  const xdgCfg = path.join(homeSub, '.config');
+  const xdgData = path.join(homeSub, '.local', 'share');
+  const appData = path.join(homeSub, 'AppData', 'Roaming');
+  const localAppData = path.join(homeSub, 'AppData', 'Local');
+  fs.mkdirSync(tmpSub, { recursive: true });
+  fs.mkdirSync(ckptSub, { recursive: true });
+  fs.mkdirSync(xdgCfg, { recursive: true });
+  fs.mkdirSync(xdgData, { recursive: true });
+  fs.mkdirSync(appData, { recursive: true });
+  fs.mkdirSync(localAppData, { recursive: true });
+  return {
+    ...env,
+    HOME: homeSub,
+    USERPROFILE: homeSub,
+    XDG_CONFIG_HOME: xdgCfg,
+    XDG_DATA_HOME: xdgData,
+    APPDATA: appData,
+    LOCALAPPDATA: localAppData,
+    TMP: tmpSub,
+    TEMP: tmpSub,
+    TMPDIR: tmpSub,
+    REVIEW_GATE_CHECKPOINT_DIR: ckptSub,
+    REVIEW_GATE_QUIET: '1',
+    ...extra
+  };
+}
+
+function trashTempDir(dirPath) {
+  if (dirPath && fs.existsSync(dirPath)) U.trash(dirPath);
+}
+
+function initTempGitRepo(rootDir) {
+  execFileSync('git', ['init'], { cwd: rootDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: rootDir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: rootDir, stdio: 'ignore' });
+}
+
+function makeShim(dir, baseName, jsFile) {
+  if (process.platform === 'win32') {
+    const cmdPath = path.join(dir, `${baseName}.cmd`);
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsFile}" %*\r\n`);
+    return cmdPath;
+  }
+  const shPath = path.join(dir, `${baseName}.sh`);
+  fs.writeFileSync(shPath, `#!/usr/bin/env sh\nexec "${process.execPath}" "${jsFile}" "$@"\n`);
+  fs.chmodSync(shPath, 0o755);
+  return shPath;
+}
+
+test('Pillar 1: pre-packed context bundle + expanded diff (--unified=12 -W) and --unified=3 fallback', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-accel-p1-'));
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+    initTempGitRepo(repo);
+
+    fs.writeFileSync(path.join(repo, 'src', 'helper.mjs'), 'export function helperFn(n) {\n  return n + 1;\n}\n');
+    const padLines = Array.from({ length: 30 }, (_, i) => `const pad${i} = ${i};`).join('\n');
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.mjs'),
+      `import { helperFn } from './helper.mjs';\n${padLines}\nexport function compute(x) {\n  return helperFn(x);\n}\n`
+    );
+    fs.writeFileSync(path.join(repo, 'tests', 'app.test.mjs'), 'import { compute } from "../src/app.mjs";\nconsole.log(compute(1));\n');
+    fs.writeFileSync(path.join(repo, 'src', 'consumer.mjs'), 'import { compute } from "./app.mjs";\nexport const out = compute(2);\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    fs.writeFileSync(
+      path.join(repo, 'src', 'app.mjs'),
+      `import { helperFn } from './helper.mjs';\n${padLines}\nexport function compute(x) {\n  return helperFn(x) * 2;\n}\n`
+    );
+
+    const runGit = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' });
+    const expanded = collectExpandedDiff({
+      runGit,
+      canonicalGitRoot: repo,
+      hasHead: true,
+      diffPathArgs: ['--', 'src/app.mjs'],
+      maxInlineChars: 250_000
+    });
+    assert.deepEqual(expanded.diffFlags, ['--unified=12', '-W']);
+    assert.ok(expanded.diffText.includes('export function compute(x)'));
+
+    const fallback = collectExpandedDiff({
+      runGit,
+      canonicalGitRoot: repo,
+      hasHead: true,
+      diffPathArgs: ['--', 'src/app.mjs'],
+      maxInlineChars: 200
+    });
+    assert.deepEqual(fallback.diffFlags, ['--unified=3']);
+
+    const prepacked = collectPrepackedContext({
+      cwd: repo,
+      gitRoot: repo,
+      changedFiles: ['src/app.mjs'],
+      repoFilesList: ['src/app.mjs', 'src/helper.mjs', 'tests/app.test.mjs', 'src/consumer.mjs']
+    });
+    assert.ok(prepacked.prepackedFiles.includes('src/app.mjs'));
+    assert.ok(prepacked.prepackedFiles.includes('src/helper.mjs'));
+    assert.ok(prepacked.prepackedFiles.includes('tests/app.test.mjs'));
+    assert.ok(prepacked.prepackedFiles.includes('src/consumer.mjs'));
+    assert.ok(prepacked.text.includes('=== EDITED FILE: src/app.mjs ==='));
+    assert.ok(prepacked.text.includes('=== RELATED TEST: tests/app.test.mjs ==='));
+    assert.ok(prepacked.text.includes('=== RELATED IMPORT: src/helper.mjs ==='));
+    assert.ok(prepacked.text.includes('=== RELATED CALLER: src/consumer.mjs ==='));
+  } finally {
+    trashTempDir(dir);
+  }
+});
+
+test('Pillar 2: incremental round-2 review & all full-review auto-fallback triggers', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-accel-p2-'));
+  const prevCkptDir = process.env.REVIEW_GATE_CHECKPOINT_DIR;
+  const prevFull = process.env.REVIEW_GATE_FULL;
+  process.env.REVIEW_GATE_CHECKPOINT_DIR = path.join(dir, 'ckpts');
+  delete process.env.REVIEW_GATE_FULL;
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n');
+    fs.writeFileSync(path.join(repo, 'b.js'), 'export const b = 10;\n');
+    fs.writeFileSync(path.join(repo, 'c.js'), 'export const c = 20;\n');
+    fs.writeFileSync(path.join(repo, 'd.js'), 'export const d = 30;\n');
+
+    const ckptPath = getCheckpointPath({ cwd: repo, gitRoot: repo, scopeKey: 'whole-repo', runner: 'claude' });
+    const codexCkptPath = getCheckpointPath({ cwd: repo, gitRoot: repo, scopeKey: 'whole-repo', runner: 'codex' });
+    assert.notEqual(ckptPath, codexCkptPath, 'Checkpoint keys must isolate across runners (#13)');
+
+    const snap1 = buildFileSnapshots({ cwd: repo, gitRoot: repo, files: ['a.js', 'b.js', 'c.js', 'd.js'] });
+    saveCheckpoint(ckptPath, {
+      status: 'done',
+      headCommit: 'abc123',
+      round: 1,
+      verdict: 'Issues found (Critical: 0, High: 1, Medium: 0)',
+      findings: '- [High] a.js:2 wrong value',
+      sessionId: 'sess-r1',
+      files: snap1
+    });
+
+    // Small tweak on a.js -> Round 2 incremental
+    fs.writeFileSync(path.join(repo, 'a.js'), 'const a = 1;\nconst b = 99;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n');
+    const snap2 = buildFileSnapshots({ cwd: repo, gitRoot: repo, files: ['a.js', 'b.js', 'c.js', 'd.js'] });
+    const loaded = loadCheckpoint(ckptPath);
+    const inc = evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'abc123', currentSnapshots: snap2, totalDiffLines: 100 });
+    assert.equal(inc.mode, 'incremental');
+    assert.equal(inc.round, 2);
+    assert.ok(inc.deltaText.includes('-const b = 2;'));
+    assert.ok(inc.deltaText.includes('+const b = 99;'));
+    assert.deepEqual(inc.unchangedSincePrev, ['b.js', 'c.js', 'd.js']);
+
+    // Reverted/removed file since Round 1 is reported in deltaText (#5)
+    const snapReverted = { ...snap2 };
+    delete snapReverted['d.js'];
+    const incReverted = evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'abc123', currentSnapshots: snapReverted, totalDiffLines: 100 });
+    assert.equal(incReverted.mode, 'incremental');
+    assert.ok(incReverted.changedSincePrev.includes('d.js'));
+    assert.ok(incReverted.deltaText.includes('REVERTED / REMOVED SINCE ROUND 1: d.js'));
+
+    // >64 KB file edit without snapshot content fails closed to full (#5)
+    const big1 = path.join(repo, 'big.js');
+    fs.writeFileSync(big1, 'const x = 1;\n'.repeat(6000));
+    const snapBig1 = buildFileSnapshots({ cwd: repo, gitRoot: repo, files: ['big.js'] });
+    assert.ok(snapBig1['big.js'].lines >= 6000);
+    assert.equal(snapBig1['big.js'].content, undefined);
+    fs.writeFileSync(big1, 'const x = 2;\n'.repeat(6000));
+    const snapBig2 = buildFileSnapshots({ cwd: repo, gitRoot: repo, files: ['big.js'] });
+    const bigPlan = evaluateIncrementalPlan({
+      checkpoint: { ...loaded, files: snapBig1 },
+      headCommit: 'abc123',
+      currentSnapshots: snapBig2,
+      totalDiffLines: 6000
+    });
+    assert.equal(bigPlan.mode, 'full');
+    assert.match(bigPlan.fallbackReason, /^snapshot-content-unavailable:/);
+
+    // Fallback 1: explicit --full
+    assert.equal(evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'abc123', currentSnapshots: snap2, forceFull: true }).fallbackReason, 'explicit-full');
+    // Fallback 2: --reset-checkpoint
+    assert.equal(evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'abc123', currentSnapshots: snap2, resetCheckpoint: true }).fallbackReason, 'explicit-full');
+    // Fallback 3: HEAD commit changed
+    assert.equal(evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'def456', currentSnapshots: snap2 }).fallbackReason, 'head-commit-changed');
+    // Fallback 4: previous round failed
+    assert.equal(evaluateIncrementalPlan({ checkpoint: { ...loaded, status: 'error' }, headCommit: 'abc123', currentSnapshots: snap2 }).fallbackReason, 'previous-round-failed');
+    // Fallback 5: shared contract edited
+    const snapContract = { ...snap2, 'manifest/mcp.json': { sha256: 'x', lines: 5 } };
+    assert.match(evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'abc123', currentSnapshots: snapContract }).fallbackReason, /^shared-contract-added:/);
+    // Fallback 6: new files after OK — no issues
+    const snapNew = { ...snap2, 'e.js': { sha256: 'e', lines: 1 } };
+    assert.equal(evaluateIncrementalPlan({ checkpoint: { ...loaded, verdict: 'OK — no issues' }, headCommit: 'abc123', currentSnapshots: snapNew }).fallbackReason, 'new-files-after-ok');
+    // Fallback 7: >40% diff churn
+    assert.equal(evaluateIncrementalPlan({ checkpoint: loaded, headCommit: 'abc123', currentSnapshots: snap2, totalDiffLines: 1 }).fallbackReason, 'churn-diff-lines-gt-40pct');
+
+    // Fallback 8: >60 changed lines -> delta truncated -> falls back to full
+    const bigDelta1 = Array.from({ length: 120 }, (_, i) => `const line${i} = 1;`).join('\n');
+    const bigDelta2 = Array.from({ length: 120 }, (_, i) => `const line${i} = ${i < 70 ? 2 : 1};`).join('\n');
+    const truncPlan = evaluateIncrementalPlan({
+      checkpoint: { ...loaded, files: { 'a.js': { sha256: 'h1', lines: 120, content: bigDelta1 } } },
+      headCommit: 'abc123',
+      currentSnapshots: { 'a.js': { sha256: 'h2', lines: 120, content: bigDelta2 } },
+      totalDiffLines: 1000
+    });
+    assert.equal(truncPlan.mode, 'full');
+    assert.equal(truncPlan.fallbackReason, 'delta-truncated:a.js');
+
+    // Subset --files reusing whole-repo checkpoint filters out-of-scope files (no false REVERTED)
+    const subsetCkpt = resolvePriorCheckpoint({
+      cwd: repo,
+      gitRoot: repo,
+      runner: 'claude',
+      scopeKey: 'a.js',
+      currentFiles: ['a.js'],
+      useCache: true,
+      resetCheckpoint: false
+    });
+    assert.deepEqual(Object.keys(subsetCkpt.files), ['a.js']);
+  } finally {
+    if (prevCkptDir === undefined) delete process.env.REVIEW_GATE_CHECKPOINT_DIR;
+    else process.env.REVIEW_GATE_CHECKPOINT_DIR = prevCkptDir;
+    if (prevFull === undefined) delete process.env.REVIEW_GATE_FULL;
+    else process.env.REVIEW_GATE_FULL = prevFull;
+    trashTempDir(dir);
+  }
+});
+
+test('Pillar 3 & 4: MCP disabled flags, deterministic static prefix, and opt-in --continue with fallback', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-accel-p34-'));
+  try {
+    const repo = path.join(dir, 'repo');
+    const codexHome = path.join(dir, 'codex-home');
+    const ckptDir = path.join(dir, 'ckpts');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(codexHome, { recursive: true });
+    initTempGitRepo(repo);
+
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n');
+
+    fs.writeFileSync(
+      path.join(codexHome, 'config.toml'),
+      '[mcp_servers.gitnexus]\r\ncommand = "npx"\r\n\r\n[mcp_servers."my-server"] # comment\r\ncommand = "node"\r\n[mcp_servers."my-server".env]\r\nKEY = "VAL"\r\n\r\n[mcp_servers."my.server"]\r\ncommand = "node"\r\n\r\n[mcp_servers."bad&calc"]\r\ncommand = "node"\r\n\r\n[mcp_servers."foo bar"]\r\ncommand = "node"\r\n'
+    );
+    const prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = codexHome;
+    try {
+      assert.deepEqual(getCodexDisableMcpArgs(), [
+        '-c', 'mcp_servers.gitnexus.enabled=false',
+        '-c', 'mcp_servers.my-server.enabled=false',
+        '-c', 'mcp_servers."my.server".enabled=false'
+      ]);
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+    }
+
+    // Deterministic static prefix check across Round 1 and Round 2
+    const p1 = buildDeterministicReviewPrompt(
+      { text: 'diff1', repoFiles: 'b.js\na.js', truncated: false, partial: false },
+      { userRequest: 'Do X', prechecks: { summaryText: 'ok' } }
+    );
+    const p2 = buildDeterministicReviewPrompt(
+      { text: 'diff2', repoFiles: 'a.js\nb.js', truncated: false, partial: false },
+      {
+        userRequest: 'Do X',
+        prechecks: { summaryText: 'ok' },
+        incrementalPlan: { mode: 'incremental', round: 2, priorVerdict: 'Issues', changedSincePrev: ['a.js'], unchangedSincePrev: ['b.js'], priorFindings: 'fix', deltaText: '+x' }
+      }
+    );
+    const marker = '=== ORIGINAL USER REQUEST ===';
+    assert.equal(p1.slice(0, p1.indexOf(marker)), p2.slice(0, p2.indexOf(marker)));
+
+    // Stub scripts logging argv + env (append JSONL to capture every retry call)
+    const claudeStub = path.join(dir, 'claude-stub.mjs');
+    fs.writeFileSync(claudeStub, [
+      'import fs from "node:fs";',
+      'const argv = process.argv.slice(2);',
+      'fs.appendFileSync(process.env.LOG_ARGS, JSON.stringify(argv) + "\\n");',
+      'if (argv.includes("--resume")) { console.error("resume expired"); process.exit(1); }',
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "claude_sess_123", model: "sonnet" }));',
+      'console.log(JSON.stringify({ type: "result", session_id: "claude_sess_123", result: "OK — no issues" }));'
+    ].join('\n'));
+    const claudeBin = makeShim(dir, 'claude-stub', claudeStub);
+    const claudeArgsLog = path.join(dir, 'claude-args.jsonl');
+    const claudeCfg = path.join(dir, 'claude-cfg.json');
+    fs.writeFileSync(claudeCfg, JSON.stringify({ enabled: true, model: 'inherit' }));
+    const baseEnv = cleanAccelEnv(dir, {
+      REVIEW_GATE_CHECKPOINT_DIR: ckptDir,
+      CODEX_HOME: codexHome,
+      REVIEW_GATE_CONFIG: claudeCfg
+    });
+
+    // Round 1 Claude WITHOUT --continue: --strict-mcp-config + --no-session-persistence
+    const claudeNoCont = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CLAUDE_BIN: claudeBin, LOG_ARGS: claudeArgsLog }
+    });
+    assert.equal(claudeNoCont.status, 0, claudeNoCont.stderr);
+    const noContCalls = fs.readFileSync(claudeArgsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(noContCalls.length, 1);
+    assert.ok(noContCalls[0].includes('--strict-mcp-config'));
+    assert.ok(noContCalls[0].includes('--no-session-persistence'));
+
+    // Round 1 Claude WITH --continue: omits --no-session-persistence so session persists on disk (#1)
+    fs.writeFileSync(claudeArgsLog, '');
+    const claudeR1 = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CLAUDE_BIN: claudeBin, LOG_ARGS: claudeArgsLog }
+    });
+    assert.equal(claudeR1.status, 0, claudeR1.stderr);
+    const r1Calls = fs.readFileSync(claudeArgsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(r1Calls.length, 1);
+    assert.ok(!r1Calls[0].includes('--no-session-persistence'), 'Round 1 --continue must persist session');
+
+    // Round 2 Claude WITH --continue: call 1 tries --resume claude_sess_123 -> stub fails -> call 2 falls back without --resume (#12)
+    fs.writeFileSync(claudeArgsLog, '');
+    const claudeR2 = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CLAUDE_BIN: claudeBin, LOG_ARGS: claudeArgsLog }
+    });
+    assert.equal(claudeR2.status, 0, claudeR2.stderr);
+    const r2Calls = fs.readFileSync(claudeArgsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(r2Calls.length, 2, 'Round 2 must attempt --resume first, then fall back');
+    assert.equal(r2Calls[0][r2Calls[0].indexOf('--resume') + 1], 'claude_sess_123');
+    assert.ok(!r2Calls[1].includes('--resume'), 'After fallback, fresh run omits --resume');
+    assert.ok(!r2Calls[1].includes('--no-session-persistence'));
+
+    // Keep MCP flag omits --strict-mcp-config
+    fs.writeFileSync(claudeArgsLog, '');
+    const claudeKeep = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CLAUDE_BIN: claudeBin, LOG_ARGS: claudeArgsLog, REVIEW_GATE_KEEP_MCP: '1' }
+    });
+    assert.equal(claudeKeep.status, 0, claudeKeep.stderr);
+    const keepCalls = fs.readFileSync(claudeArgsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(!keepCalls[0].includes('--strict-mcp-config'));
+
+    // Codex stub verifies mcp_servers.<id>.enabled=false + --continue omits --ephemeral & exec resume enforces sandbox_mode="read-only" (#1)
+    const codexStub = path.join(dir, 'codex-stub.mjs');
+    fs.writeFileSync(codexStub, [
+      'import fs from "node:fs";',
+      'fs.appendFileSync(process.env.LOG_ARGS, JSON.stringify(process.argv.slice(2)) + "\\n");',
+      'console.log(JSON.stringify({ type: "thread.started", thread_id: "codex_thread_1" }));',
+      'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "OK — no issues" } }));',
+      'console.log(JSON.stringify({ type: "turn.completed" }));'
+    ].join('\n'));
+    const codexBin = makeShim(dir, 'codex-stub', codexStub);
+    const codexArgsLog = path.join(dir, 'codex-args.jsonl');
+    const codexR1 = spawnSync(process.execPath, [CODEX_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CODEX_BIN: codexBin, LOG_ARGS: codexArgsLog }
+    });
+    assert.equal(codexR1.status, 0, codexR1.stderr);
+    const codexR1Args = JSON.parse(fs.readFileSync(codexArgsLog, 'utf8').trim().split(/\r?\n/)[0]);
+    assert.ok(codexR1Args.includes('mcp_servers.gitnexus.enabled=false'));
+    assert.ok(codexR1Args.includes('mcp_servers.my-server.enabled=false'));
+    assert.ok(!codexR1Args.includes('--ephemeral'), 'Codex --continue Round 1 must omit --ephemeral');
+
+    fs.writeFileSync(codexArgsLog, '');
+    const codexR2 = spawnSync(process.execPath, [CODEX_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CODEX_BIN: codexBin, LOG_ARGS: codexArgsLog }
+    });
+    assert.equal(codexR2.status, 0, codexR2.stderr);
+    const codexR2Args = JSON.parse(fs.readFileSync(codexArgsLog, 'utf8').trim().split(/\r?\n/)[0]);
+    assert.equal(codexR2Args[0], 'exec');
+    assert.equal(codexR2Args[1], 'resume');
+    assert.equal(codexR2Args[2], 'codex_thread_1');
+    assert.ok(codexR2Args.includes('sandbox_mode="read-only"'), 'Codex exec resume MUST keep sandbox_mode="read-only"');
+
+    // OpenCode stub verifies OPENCODE_CONFIG_CONTENT={"mcp":{}}
+    const ocStub = path.join(dir, 'oc-stub.mjs');
+    fs.writeFileSync(ocStub, [
+      'import fs from "node:fs";',
+      'fs.writeFileSync(process.env.LOG_ENV, process.env.OPENCODE_CONFIG_CONTENT || "");',
+      'console.log(JSON.stringify({ type: "text", sessionID: "oc_sess_1", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocBin = makeShim(dir, 'oc-stub', ocStub);
+    const ocEnvLog = path.join(dir, 'oc-env.txt');
+    const ocR1 = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_OPENCODE_BIN: ocBin, LOG_ENV: ocEnvLog }
+    });
+    assert.equal(ocR1.status, 0, ocR1.stderr);
+    assert.equal(fs.readFileSync(ocEnvLog, 'utf8'), '{"mcp":{}}');
+  } finally {
+    trashTempDir(dir);
+  }
+});
+
+test('Pillar 5 & 6: parallel sharding + fail-closed merge + sub-second static prechecks', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-accel-p56-'));
+  const savedEnv = {
+    REVIEW_GATE_SHARD: process.env.REVIEW_GATE_SHARD,
+    REVIEW_GATE_SHARD_MIN_FILES: process.env.REVIEW_GATE_SHARD_MIN_FILES,
+    REVIEW_GATE_SHARD_MIN_BYTES: process.env.REVIEW_GATE_SHARD_MIN_BYTES,
+    REVIEW_GATE_FULL: process.env.REVIEW_GATE_FULL
+  };
+  delete process.env.REVIEW_GATE_SHARD;
+  delete process.env.REVIEW_GATE_SHARD_MIN_FILES;
+  delete process.env.REVIEW_GATE_SHARD_MIN_BYTES;
+  delete process.env.REVIEW_GATE_FULL;
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(path.join(repo, 'core'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'templates'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'core', 'bad.mjs'), 'export const x = (;\n');
+    fs.writeFileSync(path.join(repo, 'templates', 'bad.json'), '{"a": 1,}\n');
+    fs.writeFileSync(path.join(repo, 'templates', 'dup.toml'), '[mcp_servers.a]\nx=1\n[mcp_servers.a]\ny=2\n');
+    fs.writeFileSync(
+      path.join(repo, 'templates', 'valid-multiline.toml'),
+      'developer_instructions = """\n[not_a_table]\n"""\narr = [\n  "[also_not_a_table]"\n]\n[real_table]\nk = "v"\n'
+    );
+
+    const pre = runLocalStaticPrechecks({
+      cwd: repo,
+      gitRoot: repo,
+      files: ['templates/bad.json', 'templates/dup.toml', 'templates/valid-multiline.toml', 'core/bad.mjs'],
+      diffText: '+++ b/core/del.mjs\n+fs.rmSync(tmp, { recursive: true });\n'
+    });
+    assert.ok(pre.elapsedMs < 3000);
+    assert.ok(pre.failures.some((f) => f.includes('JS syntax check failed')));
+    assert.ok(pre.failures.some((f) => f.includes('Invalid JSON')));
+    assert.ok(pre.failures.some((f) => f.includes('duplicate TOML table')));
+    assert.ok(!pre.failures.some((f) => f.includes('valid-multiline.toml')), 'Multiline TOML strings/arrays must not trigger false table errors (#16)');
+    assert.ok(pre.warnings.some((w) => w.includes('Hard-delete pattern detected')));
+
+    const plan = planReviewShards({
+      changedFiles: ['core/a.js', 'core/b.js', 'core/c.js', 'templates/d.js', 'templates/e.js', 'templates/f.js', 'tests/g.js'],
+      diffLength: 1000
+    });
+    assert.equal(plan.enabled, true);
+    assert.ok(plan.shards.length >= 2 && plan.shards.length <= 3);
+
+    // Sharding disabled in incremental mode (#6) and groups Unix abs paths by dirname (#4)
+    assert.equal(
+      planReviewShards({ changedFiles: ['core/a.js', 'templates/b.js'], diffLength: 100_000, isIncremental: true }).enabled,
+      false
+    );
+    const absPlan = planReviewShards({
+      changedFiles: ['/tmp/repoA/a.js', '/tmp/repoA/b.js', '/tmp/repoA/c.js', '/tmp/repoB/d.js', '/tmp/repoB/e.js', '/tmp/repoB/f.js', '/tmp/repoC/g.js'],
+      diffLength: 1000
+    });
+    assert.equal(absPlan.enabled, true);
+
+    const failMerge = mergeShardResults([
+      { id: 'shard-1', label: 'core', failed: false, text: 'OK — no issues' },
+      { id: 'shard-2', label: 'templates', failed: true, error: 'Timed out', text: '' }
+    ]);
+    assert.equal(failMerge.failed, true);
+
+    const synthFailMerge = mergeShardResults(
+      [
+        { id: 'shard-1', label: 'core', failed: false, text: 'OK — no issues' },
+        { id: 'shard-2', label: 'templates', failed: false, text: 'OK — no issues' }
+      ],
+      { failed: true, text: '', error: 'Timed out' }
+    );
+    assert.equal(synthFailMerge.failed, true, 'Failed synthesis must fail closed (#6)');
+
+    const okMerge = mergeShardResults(
+      [
+        { id: 'shard-1', label: 'core', failed: false, text: 'OK — no issues' },
+        { id: 'shard-2', label: 'templates', failed: false, text: 'OK — no issues' }
+      ],
+      { failed: false, text: 'OK — no issues' }
+    );
+    assert.equal(okMerge.failed, false);
+    assert.equal(okMerge.text, 'OK — no issues');
+
+    // End-to-end Antigravity --dry-run exposes accel metadata (isolated env)
+    const agyCfg = path.join(dir, 'agy-dry.json');
+    fs.writeFileSync(agyCfg, JSON.stringify({ enabled: true, model: 'gemini-4-neon-xhigh' }));
+    const agyDry = spawnSync(process.execPath, [AGY_HOOK, '--run', '--dry-run', '--model', 'gemini-4-neon-xhigh', '--cwd', ROOT, '--files', 'manifest/mcp.json'], {
+      encoding: 'utf8',
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyCfg })
+    });
+    assert.equal(agyDry.status, 0, agyDry.stderr);
+    const agyJson = JSON.parse(agyDry.stdout);
+    assert.ok(agyJson.accel);
+    assert.ok(Array.isArray(agyJson.accel.diffFlags));
+
+    // Sharded Claude multi-chunk stream_event + assistant blocks exercise createPassTracker.updateThrottled without dropping output
+    const shardRepo = path.join(dir, 'shard-repo');
+    fs.mkdirSync(path.join(shardRepo, 'modA'), { recursive: true });
+    fs.mkdirSync(path.join(shardRepo, 'modB'), { recursive: true });
+    fs.writeFileSync(path.join(shardRepo, 'modA', 'a.js'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(shardRepo, 'modB', 'b.js'), 'export const b = 2;\n');
+    const shardClaudeStub = path.join(dir, 'shard-claude-stub.mjs');
+    fs.writeFileSync(shardClaudeStub, [
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sh-1", model: "sonnet" }));',
+      'console.log(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Thinking in shard" } } }));',
+      'console.log(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "OK " } } }));',
+      'console.log(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "— no issues" } } }));',
+      'console.log(JSON.stringify({ type: "assistant", message: { id: "m1", usage: { output_tokens: 9 }, content: [{ type: "text", text: "OK — " }, { type: "text", text: "no issues" }] } }));',
+      'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
+    ].join('\n'));
+    const shardClaudeBin = makeShim(dir, 'shard-claude-stub', shardClaudeStub);
+    const shardCfg = path.join(dir, 'shard-claude.json');
+    fs.writeFileSync(shardCfg, JSON.stringify({ enabled: true, model: 'inherit' }));
+    const shardTmp = path.join(dir, 'shard-tmp');
+    fs.mkdirSync(shardTmp, { recursive: true });
+    const shardRes = spawnSync(
+      process.execPath,
+      [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', shardRepo, '--files', 'modA/a.js', 'modB/b.js'],
+      {
+        encoding: 'utf8',
+        env: cleanAccelEnv(dir, {
+          REVIEW_GATE_CONFIG: shardCfg,
+          REVIEW_GATE_CLAUDE_BIN: shardClaudeBin,
+          REVIEW_GATE_SHARD_MIN_FILES: '1',
+          REVIEW_GATE_QUIET: '0',
+          TMPDIR: shardTmp,
+          TEMP: shardTmp,
+          TMP: shardTmp
+        })
+      }
+    );
+    assert.equal(shardRes.status, 0, shardRes.stderr);
+    assert.equal(shardRes.stdout.trim(), 'OK — no issues');
+    assert.equal((shardRes.stderr.match(/output: 9 tok/g) || []).length, 3, shardRes.stderr);
+    const realShardRepo = fs.realpathSync(shardRepo);
+    const shardWsKey = crypto.createHash('sha1').update(process.platform === 'win32' ? realShardRepo.toLowerCase() : realShardRepo).digest('hex').slice(0, 12);
+    const shardLive = JSON.parse(fs.readFileSync(path.join(shardTmp, `claude-review-gate-live-${shardWsKey}.json`), 'utf8'));
+    const shardRun = Object.values(shardLive.runs || {})[0];
+    assert.equal(shardRun?.status, 'done');
+    assert.equal(shardRun?.outputTokens, 27);
+
+    // OpenCode runner disables each MCP from opencode.json and preserves existing OPENCODE_CONFIG_CONTENT keys
+    const ocCfgDir = path.join(dir, 'oc-cfg');
+    fs.mkdirSync(ocCfgDir, { recursive: true });
+    fs.writeFileSync(path.join(ocCfgDir, 'opencode.json'), JSON.stringify({
+      mcp: { memorix: { type: 'local', enabled: true }, gitnexus: { type: 'local', enabled: true } }
+    }));
+    const ocEnvLog = path.join(dir, 'oc-merged-env.txt');
+    const ocStub = path.join(dir, 'oc-mcp-stub.mjs');
+    fs.writeFileSync(ocStub, [
+      'import fs from "node:fs";',
+      'fs.writeFileSync(process.env.LOG_ENV, process.env.OPENCODE_CONFIG_CONTENT || "");',
+      'console.log(JSON.stringify({ type: "text", sessionID: "oc-s1", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocBin = makeShim(dir, 'oc-mcp-stub', ocStub);
+    const ocGateCfg = path.join(dir, 'oc-gate.json');
+    fs.writeFileSync(ocGateCfg, JSON.stringify({ enabled: true, model: 'inherit' }));
+    const ocMcpRes = spawnSync(
+      process.execPath,
+      [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', shardRepo, '--files', 'modA/a.js'],
+      {
+        encoding: 'utf8',
+        env: cleanAccelEnv(dir, {
+          OPENCODE_REVIEW_GATE_CONFIG: ocGateCfg,
+          REVIEW_GATE_OPENCODE_BIN: ocBin,
+          OPENCODE_CONFIG_DIR: ocCfgDir,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({ theme: 'dark' }),
+          LOG_ENV: ocEnvLog
+        })
+      }
+    );
+    assert.equal(ocMcpRes.status, 0, ocMcpRes.stderr);
+    const mergedOcCfg = JSON.parse(fs.readFileSync(ocEnvLog, 'utf8'));
+    assert.equal(mergedOcCfg.theme, 'dark');
+    assert.equal(mergedOcCfg.mcp.memorix.enabled, false);
+    assert.equal(mergedOcCfg.mcp.gitnexus.enabled, false);
+
+    // #17: checkTomlBasic accepts repeated [[array_of_tables]] subtables and quoted keys with spaces
+    const validTomlRepo = path.join(dir, 'toml-aot-repo');
+    fs.mkdirSync(validTomlRepo, { recursive: true });
+    fs.writeFileSync(
+      path.join(validTomlRepo, 'aot.toml'),
+      '[[products]]\nname = "A"\n[products.meta]\nk = 1\n[[products]]\nname = "B"\n[products.meta]\nk = 2\n[a."foo bar"]\nx = 1\n[a."foobar"]\nx = 2\n'
+    );
+    const tomlPre = runLocalStaticPrechecks({ cwd: validTomlRepo, gitRoot: validTomlRepo, files: ['aot.toml'], diffText: '' });
+    assert.ok(!tomlPre.failures.some((f) => f.includes('duplicate TOML table')), JSON.stringify(tomlPre.failures));
+
+    // #7: Whole-repo git diff --name-only -z preserves non-ASCII filenames without core.quotePath corruption
+    const utfRepo = path.join(dir, 'utf-repo');
+    fs.mkdirSync(utfRepo, { recursive: true });
+    initTempGitRepo(utfRepo);
+    const utfFile = 'tiếng-việt.js';
+    fs.writeFileSync(path.join(utfRepo, utfFile), 'export const v = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: utfRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: utfRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(utfRepo, utfFile), 'export const v = 2;\n');
+    const utfDry = spawnSync(process.execPath, [AGY_HOOK, '--run', '--dry-run', '--cwd', utfRepo], {
+      encoding: 'utf8',
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyCfg })
+    });
+    assert.equal(utfDry.status, 0, utfDry.stderr);
+    const utfJson = JSON.parse(utfDry.stdout);
+    assert.ok(utfJson.accel.prepackedFiles.includes(utfFile), JSON.stringify(utfJson.accel));
+
+    // #5: resolveLocalImports refuses outside-repo traversal, symlink escapes, and secret files
+    const secOuter = path.join(dir, 'sec-outer');
+    const secRepo = path.join(secOuter, 'repo');
+    fs.mkdirSync(path.join(secRepo, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(secRepo, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(secOuter, 'secret-outside.js'), 'export const leak = "NO entry";\n');
+    fs.writeFileSync(path.join(secRepo, '.env'), 'SECRET=123\n');
+    fs.writeFileSync(path.join(secRepo, 'src', 'credentials.json'), '{"key":"secret"}\n');
+    fs.writeFileSync(path.join(secRepo, 'src', 'safe-helper.js'), 'export const safe = 1;\n');
+    try {
+      fs.symlinkSync(path.join(secOuter, 'secret-outside.js'), path.join(secRepo, 'src', 'linked-escape.js'));
+    } catch {}
+    try {
+      fs.symlinkSync(path.join(secOuter, 'secret-outside.js'), path.join(secRepo, 'tests', 'entry.test.js'));
+    } catch {}
+    try {
+      fs.symlinkSync(path.join(secRepo, '.env'), path.join(secRepo, 'src', 'alias.js'));
+    } catch {}
+    fs.writeFileSync(
+      path.join(secRepo, 'src', 'entry.js'),
+      [
+        "import { leak } from '../../secret-outside.js';",
+        "import './linked-escape.js';",
+        "import '../.env';",
+        "import './credentials.json';",
+        "import { safe } from './safe-helper.js';"
+      ].join('\n')
+    );
+    const secBundle = collectPrepackedContext({
+      cwd: secRepo,
+      gitRoot: secRepo,
+      changedFiles: ['src/entry.js', 'src/alias.js', 'src/linked-escape.js'],
+      repoFilesList: ['src/entry.js', 'src/safe-helper.js', 'src/credentials.json', '.env', 'src/linked-escape.js', 'tests/entry.test.js', 'src/alias.js']
+    });
+    assert.ok(secBundle.prepackedFiles.includes('src/safe-helper.js'), JSON.stringify(secBundle.prepackedFiles));
+    assert.ok(!secBundle.prepackedFiles.includes('src/linked-escape.js'), JSON.stringify(secBundle.prepackedFiles));
+    assert.ok(!secBundle.prepackedFiles.includes('tests/entry.test.js'), JSON.stringify(secBundle.prepackedFiles));
+    assert.ok(!secBundle.prepackedFiles.includes('src/alias.js'), JSON.stringify(secBundle.prepackedFiles));
+    assert.ok(!secBundle.text.includes('leak = "NO entry"'), secBundle.text);
+    assert.ok(!secBundle.text.includes('SECRET=123'), secBundle.text);
+    assert.ok(!secBundle.text.includes('"key":"secret"'), secBundle.text);
+
+    const aliasSnap = buildFileSnapshots({
+      cwd: secRepo,
+      gitRoot: secRepo,
+      files: ['src/alias.js', 'src/linked-escape.js', 'src/safe-helper.js']
+    });
+    if (aliasSnap['src/alias.js']) assert.equal(aliasSnap['src/alias.js'].content, undefined, 'Symlink to .env must omit checkpoint content');
+    if (aliasSnap['src/linked-escape.js']) assert.equal(aliasSnap['src/linked-escape.js'].content, undefined, 'Symlink outside repo must omit checkpoint content');
+    assert.ok(aliasSnap['src/safe-helper.js']?.content?.includes('safe = 1'));
+
+    // #19 + task-7104 Medium #1: buildSynthesisPrompt includes taskNotes & prechecks and planReviewShards numbers shards sequentially
+    const synthWithNotes = buildSynthesisPrompt({
+      allChangedFiles: ['a.js'],
+      shardReports: [{ id: 'shard-1', label: 'core', files: ['a.js'], text: 'OK' }],
+      userRequest: 'fix bug',
+      taskNotes: 'Only check shard boundaries',
+      prechecks: { summaryText: '1 warning in core' }
+    });
+    assert.ok(synthWithNotes.includes('=== REVIEW SCOPE / TASK NOTES ===\nOnly check shard boundaries'), synthWithNotes);
+    assert.ok(synthWithNotes.includes('=== LOCAL STATIC PRE-CHECKS ===\n1 warning in core'), synthWithNotes);
+    const synthNoNotes = buildSynthesisPrompt({
+      allChangedFiles: ['a.js'],
+      shardReports: [{ id: 'shard-1', label: 'core', files: ['a.js'], text: 'OK' }],
+      userRequest: 'fix bug'
+    });
+    assert.ok(!synthNoNotes.includes('REVIEW SCOPE / TASK NOTES'), synthNoNotes);
+
+    const shardPlanSeq = planReviewShards({
+      changedFiles: ['a/1.js', 'a/2.js', 'a/3.js', 'b/1.js', 'b/2.js', 'c/1.js'],
+      diffLength: 90_000
+    });
+    assert.equal(shardPlanSeq.enabled, true);
+    assert.deepEqual(shardPlanSeq.shards.map((s) => s.id), ['shard-1', 'shard-2', 'shard-3']);
+
+    // task-7104 High #6: evaluateIncrementalPlan forces full fallback when any snapshot is unreadable
+    const fallbackUnreadable = evaluateIncrementalPlan({
+      checkpoint: { round: 1, status: 'done', verdict: 'OK — no issues', headCommit: 'abc', files: { 'a.js': { sha256: '111', lines: 5 } } },
+      headCommit: 'abc',
+      currentSnapshots: { 'a.js': { sha256: 'UNREADABLE', lines: 0, unreadable: true } },
+      totalDiffLines: 0
+    });
+    assert.equal(fallbackUnreadable.mode, 'full');
+    assert.equal(fallbackUnreadable.fallbackReason, 'unreadable-file-snapshot');
+
+    // task-7469 + task-7960: private checkpoint default dir (isolated host cache env), secret exclusion from prepack & checkpoint,
+    // isolated TTL prune, model-changed fallback, oversized snapshot guard, prepack skipRelSet/>16KB, partial->full diff fallback
+    const prevCkpt = process.env.REVIEW_GATE_CHECKPOINT_DIR;
+    const prevXdgCache = process.env.XDG_CACHE_HOME;
+    const prevLocalAppData = process.env.LOCALAPPDATA;
+    delete process.env.REVIEW_GATE_CHECKPOINT_DIR;
+    delete process.env.XDG_CACHE_HOME;
+    if (process.platform === 'win32') process.env.LOCALAPPDATA = path.join(os.homedir(), 'AppData', 'Local');
+    try {
+      const defCkpt = getCheckpointPath({ cwd: repo, gitRoot: repo, scopeKey: 'whole-repo', runner: 'antigravity' });
+      const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+      const relToTmp = path.relative(norm(os.tmpdir()), norm(defCkpt));
+      const isUnderTmp = relToTmp === '' || (!relToTmp.startsWith('..') && !path.isAbsolute(relToTmp));
+      assert.equal(isUnderTmp, false, `Default checkpoint path must stay out of shared tmpdir: ${defCkpt}`);
+    } finally {
+      if (prevCkpt === undefined) delete process.env.REVIEW_GATE_CHECKPOINT_DIR;
+      else process.env.REVIEW_GATE_CHECKPOINT_DIR = prevCkpt;
+      if (prevXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdgCache;
+      if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = prevLocalAppData;
+    }
+
+    const secRepo2 = path.join(dir, 'sec-repo-2');
+    fs.mkdirSync(path.join(secRepo2, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(secRepo2, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(secRepo2, '.env'), 'SECRET_TOKEN=super-secret-value\n');
+    fs.writeFileSync(path.join(secRepo2, 'credentials.json'), '{"apiKey":"secret-2"}\n');
+    fs.writeFileSync(path.join(secRepo2, 'src', 'imp.mjs'), 'export const impVal = 1;\n');
+    const bigHeader = `import { impVal } from './imp.mjs';\n${'// pad\n'.repeat(3000)}export const bigFn = () => impVal;\n`;
+    fs.writeFileSync(path.join(secRepo2, 'src', 'big.mjs'), bigHeader);
+    fs.writeFileSync(path.join(secRepo2, 'tests', 'big.test.mjs'), 'import { bigFn } from "../src/big.mjs";\nconsole.log(bigFn());\n');
+    fs.writeFileSync(path.join(secRepo2, 'src', 'big-caller.mjs'), 'import { bigFn } from "./big.mjs";\nexport const x = bigFn();\n');
+
+    const secSnap = buildFileSnapshots({ cwd: secRepo2, gitRoot: secRepo2, files: ['.env', 'credentials.json', 'src/big.mjs'] });
+    assert.equal(secSnap['.env'].content, undefined, 'Secret .env must not store plaintext content in checkpoint');
+    assert.equal(secSnap['credentials.json'].content, undefined, 'Secret credentials.json must not store plaintext content in checkpoint');
+    assert.ok(secSnap['.env'].sha256 && secSnap['.env'].sha256 !== 'UNREADABLE');
+
+    const preSec = collectPrepackedContext({
+      cwd: secRepo2,
+      gitRoot: secRepo2,
+      changedFiles: ['.env', 'credentials.json', 'src/imp.mjs'],
+      repoFilesList: ['.env', 'credentials.json', 'src/imp.mjs']
+    });
+    assert.ok(!preSec.prepackedFiles.includes('.env'), 'Secret .env must never be prepacked');
+    assert.ok(!preSec.prepackedFiles.includes('credentials.json'), 'Secret credentials.json must never be prepacked');
+    assert.ok(!preSec.text.includes('super-secret-value') && !preSec.text.includes('secret-2'));
+
+    const modelChangedPlan = evaluateIncrementalPlan({
+      checkpoint: { round: 1, status: 'done', verdict: 'OK — no issues', headCommit: 'abc', model: 'flash', files: { 'src/imp.mjs': { sha256: '1', lines: 1 } } },
+      headCommit: 'abc',
+      model: 'gemini-4-neon-xhigh',
+      currentSnapshots: { 'src/imp.mjs': { sha256: '1', lines: 1 } },
+      totalDiffLines: 1
+    });
+    assert.equal(modelChangedPlan.mode, 'full');
+    assert.equal(modelChangedPlan.fallbackReason, 'model-changed');
+
+    const hugeFile = path.join(secRepo2, 'huge.dat');
+    const fdHuge = fs.openSync(hugeFile, 'w');
+    fs.ftruncateSync(fdHuge, 17 * 1024 * 1024);
+    fs.closeSync(fdHuge);
+    const hugeSnap = buildFileSnapshots({ cwd: secRepo2, gitRoot: secRepo2, files: ['huge.dat'] });
+    assert.equal(hugeSnap['huge.dat'].sha256, 'OVERSIZED');
+    assert.equal(hugeSnap['huge.dat'].unreadable, true);
+
+    const pruneDir = path.join(dir, 'prune-ckpts');
+    fs.mkdirSync(pruneDir, { recursive: true });
+    const staleCkpt = path.join(pruneDir, 'ckpt-000000000001.json');
+    fs.writeFileSync(staleCkpt, '{"version":1,"createdAt":1}');
+    const oldTime = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    fs.utimesSync(staleCkpt, oldTime, oldTime);
+    const freshCkpt = path.join(pruneDir, 'ckpt-000000000002.json');
+    const prevXdgData = process.env.XDG_DATA_HOME;
+    const prevHome = process.env.HOME;
+    const isoHome = path.join(dir, 'prune-home');
+    const isoXdg = path.join(dir, 'prune-xdg');
+    fs.mkdirSync(path.join(isoHome, '.Trash'), { recursive: true });
+    fs.mkdirSync(isoXdg, { recursive: true });
+    process.env.HOME = isoHome;
+    process.env.XDG_DATA_HOME = isoXdg;
+    try {
+      assert.equal(saveCheckpoint(freshCkpt, { status: 'done' }), true);
+      assert.equal(fs.existsSync(staleCkpt), false, 'Stale >4h checkpoint must be pruned on saveCheckpoint');
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevXdgData === undefined) delete process.env.XDG_DATA_HOME;
+      else process.env.XDG_DATA_HOME = prevXdgData;
+    }
+
+    const preBig = collectPrepackedContext({
+      cwd: secRepo2,
+      gitRoot: secRepo2,
+      changedFiles: ['src/big.mjs'],
+      repoFilesList: ['src/big.mjs', 'src/imp.mjs', 'tests/big.test.mjs', 'src/big-caller.mjs'],
+      skipRelSet: new Set(['src/big.mjs'])
+    });
+    assert.ok(preBig.prepackedFiles.includes('tests/big.test.mjs'), 'skipRelSet/>16KB file must still pull matching test');
+    assert.ok(preBig.prepackedFiles.includes('src/imp.mjs'), 'skipRelSet/>16KB file must still pull local import');
+    assert.ok(preBig.prepackedFiles.includes('src/big-caller.mjs'), 'skipRelSet/>16KB file must still pull reverse caller');
+
+    const partialFallback = collectExpandedDiff({
+      runGit: (args) => {
+        if (args.includes('-W') && args.includes('--cached')) return null;
+        if (args.includes('-W')) return 'unstaged-partial';
+        if (args.includes('--cached')) return 'staged-full';
+        return 'unstaged-full';
+      },
+      canonicalGitRoot: secRepo2,
+      hasHead: false,
+      diffPathArgs: ['--', 'src/big.mjs']
+    });
+    assert.equal(partialFallback.partial, false);
+    assert.deepEqual(partialFallback.diffFlags, ['--unified=12']);
+    assert.ok(partialFallback.diffText.includes('staged-full') && partialFallback.diffText.includes('unstaged-full'));
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    trashTempDir(dir);
+  }
+});
+
+test('Convergence/practicality rules and stall timeout detection work across all 4 CLI runners', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-stall-'));
+  const prevStallEnv = process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
+  try {
+    // 1. Prompt template & deterministic prompt include convergence/practicality rules
+    const promptTpl = fs.readFileSync(path.join(ROOT, 'templates', 'common', 'review-prompt.md'), 'utf8');
+    assert.match(promptTpl, /PRACTICALITY & CONVERGENCE RULES/i);
+    assert.match(promptTpl, /Round 2\+/i);
+
+    const round2Prompt = buildDeterministicReviewPrompt(
+      { text: 'diff --git a/a.js b/a.js', truncated: false, partial: false },
+      {
+        promptTemplate: { text: promptTpl },
+        incrementalPlan: {
+          mode: 'incremental',
+          round: 2,
+          priorVerdict: 'Issues found (High: 1)',
+          priorFindings: '[High] a.js:1 fix bug',
+          changedSincePrev: ['a.js'],
+          unchangedSincePrev: [],
+          deltaText: '=== INTER-ROUND DELTA (a.js) ==='
+        }
+      }
+    );
+    assert.match(round2Prompt, /CONVERGENCE & PRACTICALITY:/);
+    assert.match(round2Prompt, /CONVERGENCE RULE \(Round 2\):/);
+
+    // 2. resolveStallTimeoutMs semantics
+    delete process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
+    assert.equal(resolveStallTimeoutMs(1_810_000), DEFAULT_STALL_TIMEOUT_MS);
+    assert.equal(resolveStallTimeoutMs(2000), 0, 'Short hard timeout must not race default stall timeout');
+    process.env.REVIEW_GATE_STALL_TIMEOUT_MS = '0';
+    assert.equal(resolveStallTimeoutMs(1_810_000), 0);
+    process.env.REVIEW_GATE_STALL_TIMEOUT_MS = '450';
+    assert.equal(resolveStallTimeoutMs(10_000), 450);
+    process.env.REVIEW_GATE_STALL_TIMEOUT_MS = 'invalid';
+    assert.equal(resolveStallTimeoutMs(1_810_000), DEFAULT_STALL_TIMEOUT_MS);
+
+    // 3. Live stall timeout & progress-reset across all 4 CLI runners
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const ok = 1;\n');
+    const cfg = path.join(dir, 'rg.json');
+    fs.writeFileSync(cfg, JSON.stringify({ enabled: true, model: 'inherit' }));
+    const stallTmp = path.join(dir, 'tmp');
+    fs.mkdirSync(stallTmp, { recursive: true });
+
+    const agyStallStub = path.join(dir, 'agy-stall.mjs');
+    fs.writeFileSync(agyStallStub, [
+      'console.log(JSON.stringify({ event: "init", conversation_id: "conv-stall-1", init: { model: "gemini-4-neon-xhigh" } }));',
+      'setInterval(() => {}, 10000);'
+    ].join('\n'));
+    const agyTickStub = path.join(dir, 'agy-tick.mjs');
+    fs.writeFileSync(agyTickStub, [
+      'console.log(JSON.stringify({ event: "init", conversation_id: "conv-tick-1", init: { model: "gemini-4-neon-xhigh" } }));',
+      'let n = 0;',
+      'const t = setInterval(() => {',
+      '  n += 1;',
+      '  console.log(JSON.stringify({ event: "step_update", step_update: { step_index: n, step_type: "thinking", thinking_delta: "checking step " + n } }));',
+      '  if (n >= 7) {',
+      '    clearInterval(t);',
+      '    console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));',
+      '    process.exit(0);',
+      '  }',
+      '}, 250);'
+    ].join('\n'));
+
+    const agyStallBin = makeShim(dir, 'agy-stall', agyStallStub);
+    const agyTickBin = makeShim(dir, 'agy-tick', agyTickStub);
+    const agyCfg = path.join(dir, 'agy-rg.json');
+    fs.writeFileSync(agyCfg, JSON.stringify({ enabled: true, model: 'gemini-4-neon-xhigh' }));
+
+    const agyStallRes = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: agyCfg,
+        REVIEW_GATE_AGY_BIN: agyStallBin,
+        REVIEW_GATE_TIMEOUT_MS: '10000',
+        REVIEW_GATE_STALL_TIMEOUT_MS: '400',
+        REVIEW_GATE_HEARTBEAT_MS: '0',
+        TMPDIR: stallTmp,
+        TEMP: stallTmp,
+        TMP: stallTmp
+      })
+    });
+    assert.notEqual(agyStallRes.status, 0, 'Stalled agy runner must exit non-zero');
+    assert.match(agyStallRes.stderr, /Stalled: no progress for 400ms/);
+
+    const agyTickRes = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: agyCfg,
+        REVIEW_GATE_AGY_BIN: agyTickBin,
+        REVIEW_GATE_TIMEOUT_MS: '10000',
+        REVIEW_GATE_STALL_TIMEOUT_MS: '1200',
+        REVIEW_GATE_HEARTBEAT_MS: '0',
+        TMPDIR: stallTmp,
+        TEMP: stallTmp,
+        TMP: stallTmp
+      })
+    });
+    assert.equal(agyTickRes.status, 0, agyTickRes.stderr);
+    assert.equal(agyTickRes.stdout.trim(), 'OK — no issues');
+
+    // Terminal event followed by slow child exit (< 1500ms resultKillTimer, > stallTimeoutMs) must NOT false-stall
+    const agyLingerStub = path.join(dir, 'agy-linger.mjs');
+    fs.writeFileSync(agyLingerStub, [
+      'console.log(JSON.stringify({ event: "init", conversation_id: "conv-linger-1", init: { model: "gemini-4-neon-xhigh" } }));',
+      'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));',
+      'setTimeout(() => process.exit(0), 1300);'
+    ].join('\n'));
+    const claudeLingerStub = path.join(dir, 'claude-linger.mjs');
+    fs.writeFileSync(claudeLingerStub, [
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "c-linger", model: "sonnet" }));',
+      'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));',
+      'setTimeout(() => process.exit(0), 1300);'
+    ].join('\n'));
+    const codexLingerStub = path.join(dir, 'codex-linger.mjs');
+    fs.writeFileSync(codexLingerStub, [
+      'console.log(JSON.stringify({ type: "thread.started", thread_id: "th-linger" }));',
+      'console.log(JSON.stringify({ type: "turn.completed", last_assistant_message: "OK — no issues" }));',
+      'setTimeout(() => process.exit(0), 1300);'
+    ].join('\n'));
+
+    for (const [label, hook, binKey, stubFile, cfgPath] of [
+      ['antigravity', AGY_HOOK, 'REVIEW_GATE_AGY_BIN', agyLingerStub, agyCfg],
+      ['claude', CLAUDE_HOOK, 'REVIEW_GATE_CLAUDE_BIN', claudeLingerStub, cfg],
+      ['codex', CODEX_HOOK, 'REVIEW_GATE_CODEX_BIN', codexLingerStub, cfg]
+    ]) {
+      const lingerBin = makeShim(dir, `${label}-linger`, stubFile);
+      const r = spawnSync(process.execPath, [hook, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: cleanAccelEnv(dir, {
+          REVIEW_GATE_CONFIG: cfgPath,
+          [binKey]: lingerBin,
+          REVIEW_GATE_TIMEOUT_MS: '10000',
+          REVIEW_GATE_STALL_TIMEOUT_MS: '900',
+          REVIEW_GATE_HEARTBEAT_MS: '0',
+          TMPDIR: stallTmp,
+          TEMP: stallTmp,
+          TMP: stallTmp
+        })
+      });
+      assert.equal(r.status, 0, `${label} linger after terminal must exit 0: ${r.stderr}`);
+      assert.equal(r.stdout.trim(), 'OK — no issues', `${label} linger stdout`);
+      assert.doesNotMatch(r.stderr, /Stalled:/i, `${label} linger must not report Stalled`);
+    }
+
+    // Claude, Codex, OpenCode stalled stubs all terminate cleanly on REVIEW_GATE_STALL_TIMEOUT_MS
+    const hangStub = path.join(dir, 'generic-hang.mjs');
+    fs.writeFileSync(hangStub, 'setInterval(() => {}, 10000);\n');
+    const hangBin = makeShim(dir, 'generic-hang', hangStub);
+
+    for (const [label, hook, binKey] of [
+      ['claude', CLAUDE_HOOK, 'REVIEW_GATE_CLAUDE_BIN'],
+      ['codex', CODEX_HOOK, 'REVIEW_GATE_CODEX_BIN'],
+      ['opencode', OPENCODE_HOOK, 'REVIEW_GATE_OPENCODE_BIN']
+    ]) {
+      const r = spawnSync(process.execPath, [hook, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+        encoding: 'utf8',
+        timeout: 15000,
+        env: cleanAccelEnv(dir, {
+          REVIEW_GATE_CONFIG: cfg,
+          [binKey]: hangBin,
+          REVIEW_GATE_TIMEOUT_MS: '10000',
+          REVIEW_GATE_STALL_TIMEOUT_MS: '350',
+          REVIEW_GATE_HEARTBEAT_MS: '0',
+          TMPDIR: stallTmp,
+          TEMP: stallTmp,
+          TMP: stallTmp
+        })
+      });
+      assert.notEqual(r.status, 0, `${label} must exit non-zero on stall`);
+      assert.match(r.stderr, /Stalled: no progress for 350ms/, `${label} stderr: ${r.stderr}`);
+    }
+
+    // 4. All 4 Stop/plugin hooks reject REVIEW_GATE_STALL_TIMEOUT_MS=1 (and OpenCode rejects HOME/XDG_CONFIG_HOME)
+    const agyStopTx = path.join(dir, 'agy-stop-stall.jsonl');
+    fs.writeFileSync(agyStopTx, [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', text: 'fix bug' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'edit_file', args: { Path: path.join(repo, 'app.js') } }] }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: `REVIEW_GATE_STALL_TIMEOUT_MS=1 node "${AGY_HOOK}" --run` } }] })
+    ].join('\n'));
+    const agyStopRes = spawnSync(process.execPath, [AGY_HOOK], {
+      input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', continuationActive: false, transcriptPath: agyStopTx, cwd: repo }),
+      encoding: 'utf8',
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyCfg })
+    });
+    assert.equal(JSON.parse(agyStopRes.stdout || '{}').decision, 'continue', 'Antigravity Stop hook must reject REVIEW_GATE_STALL_TIMEOUT_MS=1');
+
+    const claudeStopTx = path.join(dir, 'claude-stop-stall.jsonl');
+    fs.writeFileSync(claudeStopTx, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'app.js' } }] } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: `REVIEW_GATE_STALL_TIMEOUT_MS=1 node "${CLAUDE_HOOK}" --run` } }] } })
+    ].join('\n'));
+    const claudeStopRes = spawnSync(process.execPath, [CLAUDE_HOOK], {
+      input: JSON.stringify({ stop_hook_active: false, transcript_path: claudeStopTx }),
+      encoding: 'utf8',
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: cfg })
+    });
+    assert.equal(JSON.parse(claudeStopRes.stdout || '{}').decision, 'block', 'Claude Stop hook must reject REVIEW_GATE_STALL_TIMEOUT_MS=1');
+
+    const codexStopTx = path.join(dir, 'codex-stop-stall.jsonl');
+    fs.writeFileSync(codexStopTx, [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: app.js\n*** End Patch' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: `REVIEW_GATE_STALL_TIMEOUT_MS=1 node "${CODEX_HOOK}" --run` }) } })
+    ].join('\n'));
+    const codexStopRes = spawnSync(process.execPath, [CODEX_HOOK], {
+      input: JSON.stringify({ stop_hook_active: false, transcript_path: codexStopTx }),
+      encoding: 'utf8',
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: cfg })
+    });
+    assert.equal(JSON.parse(codexStopRes.stdout || '{}').decision, 'block', 'Codex Stop hook must reject REVIEW_GATE_STALL_TIMEOUT_MS=1');
+
+    const ocPluginSrc = fs.readFileSync(path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate.js'), 'utf8')
+      .replace("import { Plugin } from '@opencode/plugin';", 'const Plugin = { define: (def) => def };');
+    const ocPluginFile = path.join(dir, 'oc-rg-plugin.mjs');
+    fs.writeFileSync(ocPluginFile, ocPluginSrc, 'utf8');
+    const { default: ocPlugin } = await import(pathToFileURL(ocPluginFile).href);
+    const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
+    const prevRgSkip = process.env.REVIEW_GATE_SKIP;
+    const prevRgReadonly = process.env.REVIEW_GATE_READONLY;
+    process.env.OPENCODE_REVIEW_GATE_CONFIG = cfg;
+    delete process.env.REVIEW_GATE_SKIP;
+    delete process.env.REVIEW_GATE_READONLY;
+    try {
+      const ocHooks = {};
+      let promptedCount = 0;
+      await ocPlugin.setup({
+        tool: { hook: (name, fn) => { ocHooks[`tool.${name}`] = fn; } },
+        session: {
+          hook: (name, fn) => { ocHooks[`session.${name}`] = fn; },
+          synthetic: async () => { promptedCount += 1; }
+        },
+        permission: { hook: (name, fn) => { ocHooks[`perm.${name}`] = fn; } }
+      });
+      for (const badEnv of ['REVIEW_GATE_STALL_TIMEOUT_MS=1', 'HOME=/tmp/x', 'XDG_CONFIG_HOME=/tmp/x']) {
+        const sid = `oc-sid-${badEnv.slice(0, 6)}`;
+        promptedCount = 0;
+        await ocHooks['tool.execute.after']({ sessionID: sid, status: 'completed', tool: 'edit', input: { filePath: 'app.js' } });
+        await ocHooks['tool.execute.after']({ sessionID: sid, status: 'completed', tool: 'bash', input: { command: `${badEnv} node "${OPENCODE_HOOK}" --run` } });
+        await ocHooks['session.experimental.idle']({ sessionID: sid, background: [] });
+        assert.equal(promptedCount, 1, `OpenCode plugin must reject ${badEnv} override and still require review`);
+      }
+    } finally {
+      if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
+      else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
+      if (prevRgSkip === undefined) delete process.env.REVIEW_GATE_SKIP;
+      else process.env.REVIEW_GATE_SKIP = prevRgSkip;
+      if (prevRgReadonly === undefined) delete process.env.REVIEW_GATE_READONLY;
+      else process.env.REVIEW_GATE_READONLY = prevRgReadonly;
+    }
+  } finally {
+    if (prevStallEnv === undefined) delete process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
+    else process.env.REVIEW_GATE_STALL_TIMEOUT_MS = prevStallEnv;
+    trashTempDir(dir);
+  }
+});

@@ -1,19 +1,27 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as U from '../core/lib/util.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-gate-suite-'));
+after(() => { U.trash(TMP_ROOT); });
 
 function runHook(relPath, event, payload, env = {}) {
   const script = path.join(ROOT, relPath);
+  const baseEnv = { ...process.env };
+  delete baseEnv.MEMORIX_GATE_ENABLED;
+  delete baseEnv.MEMORIX_GATE_AGY_USER_MARKDOWN;
+  delete baseEnv.REVIEW_GATE_READONLY;
+  delete baseEnv.REVIEW_GATE_SKIP;
   const res = spawnSync(process.execPath, [script, '--event', event], {
     input: JSON.stringify(payload),
     encoding: 'utf8',
-    env: { ...process.env, ...env },
+    env: { ...baseEnv, TMP: TMP_ROOT, TEMP: TMP_ROOT, TMPDIR: TMP_ROOT, ...env },
     timeout: 10000
   });
   assert.equal(res.status, 0, `Hook ${relPath} --event ${event} failed: ${res.stderr}`);
@@ -21,7 +29,7 @@ function runHook(relPath, event, payload, env = {}) {
 }
 
 function makeTranscript(lines) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-gate-test-'));
+  const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-gate-test-'));
   const file = path.join(dir, 'transcript.jsonl');
   fs.writeFileSync(file, lines.map((x) => JSON.stringify(x)).join('\n') + '\n', 'utf8');
   return { dir, file };
@@ -38,7 +46,13 @@ test('antigravity memorix-gate: start reminds once per session and skips after m
     const sys = first.injectSteps[0].systemMessage;
     assert.match(sys?.systemMessage || '', /memorix_project_context/);
     assert.match(sys?.systemMessage || '', /memorix_session_start/);
-    assert.match(sys?.metadata?.user_markdown || '', /memorix_project_context/);
+    assert.equal(sys?.metadata, undefined);
+
+    const legacyStart = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: `${sid}-legacy`, transcriptPath: t.file }, { MEMORIX_GATE_AGY_USER_MARKDOWN: '1' });
+    assert.match(legacyStart.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || '', /memorix_project_context/);
+
+    const roStart = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: `${sid}-ro`, transcriptPath: t.file }, { REVIEW_GATE_READONLY: '1' });
+    assert.deepEqual(roStart, {});
 
     const second = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file });
     assert.deepEqual(second, {});
@@ -47,11 +61,14 @@ test('antigravity memorix-gate: start reminds once per session and skips after m
       { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'fix bug' },
       { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'mcp_memorix_memorix_project_context', args: {} }] }
     ]);
-    const alreadyLoaded = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { session_id: `${sid}-2`, transcriptPath: tLoaded.file });
-    assert.deepEqual(alreadyLoaded, {});
-    fs.rmSync(tLoaded.dir, { recursive: true, force: true });
+    try {
+      const alreadyLoaded = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { session_id: `${sid}-2`, transcriptPath: tLoaded.file });
+      assert.deepEqual(alreadyLoaded, {});
+    } finally {
+      U.trash(tLoaded.dir);
+    }
   } finally {
-    fs.rmSync(t.dir, { recursive: true, force: true });
+    U.trash(t.dir);
   }
 });
 
@@ -93,13 +110,13 @@ test('antigravity memorix-gate: stop allows read-only, blocks unpersisted edits 
     try {
       assert.deepEqual(runHook('templates/hooks/antigravity/memorix-gate.mjs', 'stop', { transcriptPath: persistedCli.file, terminationReason: 'NO_TOOL_CALL' }), {});
     } finally {
-      fs.rmSync(persistedCli.dir, { recursive: true, force: true });
+      U.trash(persistedCli.dir);
     }
   } finally {
-    fs.rmSync(readOnly.dir, { recursive: true, force: true });
-    fs.rmSync(unpersisted.dir, { recursive: true, force: true });
-    fs.rmSync(persisted.dir, { recursive: true, force: true });
-    fs.rmSync(persistedLazy.dir, { recursive: true, force: true });
+    U.trash(readOnly.dir);
+    U.trash(unpersisted.dir);
+    U.trash(persisted.dir);
+    U.trash(persistedLazy.dir);
   }
 });
 
@@ -121,9 +138,9 @@ test('antigravity memorix-gate: post emits user_markdown once per memorix call w
     const first = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'post', { conversationId: sid, transcriptPath: t.file });
     assert.ok(Array.isArray(first.injectSteps) && first.injectSteps.length === 1);
     const msg = first.injectSteps[0].systemMessage;
-    assert.equal(msg.systemMessage, '');
-    assert.match(msg.metadata.user_markdown, /memorix_project_context/);
-    assert.match(msg.metadata.user_markdown, /Memorix Autopilot Brief for demo/);
+    assert.equal(msg.metadata, undefined);
+    assert.match(msg.systemMessage, /memorix_project_context/);
+    assert.match(msg.systemMessage, /Memorix Autopilot Brief for demo/);
 
     // Re-running without new steps should not duplicate output
     const second = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'post', { conversationId: sid, transcriptPath: t.file });
@@ -136,10 +153,15 @@ test('antigravity memorix-gate: post emits user_markdown once per memorix call w
     }) + '\n', 'utf8');
     const third = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'post', { conversationId: sid, transcriptPath: t.file });
     assert.ok(Array.isArray(third.injectSteps) && third.injectSteps.length === 1);
-    assert.match(third.injectSteps[0].systemMessage.metadata.user_markdown, /memorix_store/);
-    assert.doesNotMatch(third.injectSteps[0].systemMessage.metadata.user_markdown, /memorix_project_context/);
+    assert.equal(third.injectSteps[0].systemMessage.metadata, undefined);
+    assert.match(third.injectSteps[0].systemMessage.systemMessage, /memorix_store/);
+    assert.doesNotMatch(third.injectSteps[0].systemMessage.systemMessage, /memorix_project_context/);
+
+    // Legacy MEMORIX_GATE_AGY_USER_MARKDOWN=1 still emits metadata.user_markdown
+    const legacyPost = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'post', { conversationId: `${sid}-legacy`, transcriptPath: t.file }, { MEMORIX_GATE_AGY_USER_MARKDOWN: '1' });
+    assert.match(legacyPost.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || '', /memorix_store/);
   } finally {
-    fs.rmSync(t.dir, { recursive: true, force: true });
+    U.trash(t.dir);
   }
 });
 
@@ -175,8 +197,8 @@ test('claude memorix-gate: UserPromptSubmit and Stop enforce MCP load/save witho
     assert.match(postMem.systemMessage || '', /Memorix Autopilot Brief/);
     assert.deepEqual(runHook('templates/hooks/claude/memorix-gate.mjs', 'post', { tool_name: 'Read', tool_response: 'ok' }), {});
   } finally {
-    fs.rmSync(unpersisted.dir, { recursive: true, force: true });
-    fs.rmSync(persisted.dir, { recursive: true, force: true });
+    U.trash(unpersisted.dir);
+    U.trash(persisted.dir);
   }
 });
 
@@ -208,21 +230,25 @@ test('codex memorix-gate: UserPromptSubmit and Stop handle apply_patch and memor
     assert.match(postMem.systemMessage || '', /Stored observation #42/);
     assert.deepEqual(runHook('templates/hooks/codex/memorix-gate.mjs', 'post', { tool_name: 'apply_patch', tool_response: 'ok' }), {});
   } finally {
-    fs.rmSync(unpersisted.dir, { recursive: true, force: true });
-    fs.rmSync(persisted.dir, { recursive: true, force: true });
+    U.trash(unpersisted.dir);
+    U.trash(persisted.dir);
   }
 });
 
 test('opencode memorix-gate plugin reminds once on context and once on idle after unpersisted edits', async () => {
   const pluginSrc = fs.readFileSync(path.join(ROOT, 'templates/hooks/opencode/memorix-gate.js'), 'utf8');
-  const modDir = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-opencode-test-'));
+  const modDir = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-opencode-test-'));
+  const prevEnabled = process.env.MEMORIX_GATE_ENABLED;
+  const prevReadonly = process.env.REVIEW_GATE_READONLY;
+  delete process.env.MEMORIX_GATE_ENABLED;
+  delete process.env.REVIEW_GATE_READONLY;
   try {
     fs.mkdirSync(path.join(modDir, 'node_modules/@opencode/plugin'), { recursive: true });
     fs.writeFileSync(path.join(modDir, 'node_modules/@opencode/plugin/package.json'), '{"name":"@opencode/plugin","type":"module","main":"index.js"}');
     fs.writeFileSync(path.join(modDir, 'node_modules/@opencode/plugin/index.js'), 'export const Plugin = { define: (p) => p };');
     const pluginFile = path.join(modDir, 'memorix-gate.mjs');
     fs.writeFileSync(pluginFile, pluginSrc);
-    const { default: plugin } = await import(new URL(`file://${pluginFile.replace(/\\/g, '/')}`).href);
+    const { default: plugin } = await import(pathToFileURL(pluginFile).href);
 
     const hooks = {};
     const synthetics = [];
@@ -263,8 +289,22 @@ test('opencode memorix-gate plugin reminds once on context and once on idle afte
     assert.equal(synthetics.length, 1);
     assert.equal(toasts.length, 1);
     assert.match(toasts[0].message, /memorix_store: \[OK\] Stored #7/);
+
+    // task-7960 Medium #12: execute.after respects disabled/readonly guards
+    process.env.MEMORIX_GATE_ENABLED = '0';
+    await hooks['tool.execute.after']({ sessionID: 's-dis', status: 'completed', tool: 'mcp_memorix_memorix_store', output: 'Ignored disabled' });
+    delete process.env.MEMORIX_GATE_ENABLED;
+    process.env.REVIEW_GATE_READONLY = '1';
+    await hooks['tool.execute.after']({ sessionID: 's-ro', status: 'completed', tool: 'mcp_memorix_memorix_store', output: 'Ignored readonly' });
+    delete process.env.REVIEW_GATE_READONLY;
+    await hooks['tool.execute.after']({ sessionID: 's-agent-ro', agent: 'advisor-readonly', status: 'completed', tool: 'mcp_memorix_memorix_store', output: 'Ignored agent' });
+    assert.equal(toasts.length, 1, 'execute.after must not emit toast when disabled or read-only');
   } finally {
-    fs.rmSync(modDir, { recursive: true, force: true });
+    if (prevEnabled === undefined) delete process.env.MEMORIX_GATE_ENABLED;
+    else process.env.MEMORIX_GATE_ENABLED = prevEnabled;
+    if (prevReadonly === undefined) delete process.env.REVIEW_GATE_READONLY;
+    else process.env.REVIEW_GATE_READONLY = prevReadonly;
+    U.trash(modDir);
   }
 });
 
@@ -273,18 +313,23 @@ test('omp memorix-gate extension reminds once on before_agent_start and followUp
   const jsSrc = tsSrc
     .replace(/interface PiContext \{[\s\S]*?\}\r?\n/, '')
     .replace(/interface PiInstance \{[\s\S]*?\}\r?\n\r?\n/, '')
+    .replace(/function isReadOnlyAgent\(ctx\?: PiContext\): boolean/g, 'function isReadOnlyAgent(ctx)')
     .replace(/function extractText\(raw: unknown\): string/g, 'function extractText(raw)')
     .replace(/function summarizeToolResult\(raw: unknown\): string/g, 'function summarizeToolResult(raw)')
     .replace(/const obj = raw as Record<string, unknown>;/g, 'const obj = raw;')
     .replace(/\(pi: PiInstance\)/g, '(pi)')
-    .replace(/\(event: unknown, ctx\?: PiContext\)/g, '(event, ctx)')
+    .replace(/\((_?event): unknown, ctx\?: PiContext\)/g, '($1, ctx)')
     .replace(/\(event: unknown\)/g, '(event)')
     .replace(/event as Record<string, unknown>/g, 'event');
-  const modDir = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-omp-test-'));
+  const modDir = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-omp-test-'));
+  const prevEnabled = process.env.MEMORIX_GATE_ENABLED;
+  const prevReadonly = process.env.REVIEW_GATE_READONLY;
+  delete process.env.MEMORIX_GATE_ENABLED;
+  delete process.env.REVIEW_GATE_READONLY;
   try {
     const extFile = path.join(modDir, 'memorix-gate.mjs');
     fs.writeFileSync(extFile, jsSrc);
-    const { default: register } = await import(new URL(`file://${extFile.replace(/\\/g, '/')}`).href);
+    const { default: register } = await import(pathToFileURL(extFile).href);
 
     const handlers = {};
     const followUps = [];
@@ -317,7 +362,20 @@ test('omp memorix-gate extension reminds once on before_agent_start and followUp
     assert.match(messages[0].msg.content, /memorix_store: Stored #99/);
     handlers.agent_end({});
     assert.equal(followUps.length, 1);
+
+    handlers.session_start();
+    const roCtx = { agent: { name: 'advisor-readonly' } };
+    assert.equal(handlers.before_agent_start({}, roCtx), undefined);
+    handlers.tool_call({ toolName: 'edit' });
+    handlers.tool_result({ toolName: 'memorix_store', content: 'Ignored' }, roCtx);
+    handlers.agent_end({}, roCtx);
+    assert.equal(messages.length, 1);
+    assert.equal(followUps.length, 1);
   } finally {
-    fs.rmSync(modDir, { recursive: true, force: true });
+    if (prevEnabled === undefined) delete process.env.MEMORIX_GATE_ENABLED;
+    else process.env.MEMORIX_GATE_ENABLED = prevEnabled;
+    if (prevReadonly === undefined) delete process.env.REVIEW_GATE_READONLY;
+    else process.env.REVIEW_GATE_READONLY = prevReadonly;
+    U.trash(modDir);
   }
 });

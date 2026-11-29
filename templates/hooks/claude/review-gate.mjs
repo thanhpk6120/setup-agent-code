@@ -1,31 +1,79 @@
 #!/usr/bin/env node
-// Stop hook for Claude Code: requires a fast independent subagent review
-// whenever the current turn modified non-trivial code/config files.
+// Stop hook, PreToolUse read-only guard, and `--run` CLI runner for Claude Code:
+// requires a thorough strictly read-only independent review whenever the current turn modified code/config files.
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const _SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
+const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
+const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
+let _accelPromise = null;
+async function getAccel() {
+  if (!_accelPromise) {
+    _accelPromise = import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
+  }
+  return _accelPromise;
+}
 
 const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
-const VALID_MODELS = new Set(['inherit', 'haiku', 'sonnet', 'opus']);
+const VALID_TIERS = new Set(['inherit', 'haiku', 'sonnet', 'opus']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
+const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
+const GENERATED_DIFF_EXCLUDES = [
+  ':(exclude)*package-lock.json', ':(exclude)*pnpm-lock.yaml', ':(exclude)*yarn.lock',
+  ':(exclude)*bun.lock', ':(exclude)*bun.lockb', ':(exclude)*composer.lock',
+  ':(exclude)*Cargo.lock', ':(exclude)*poetry.lock', ':(exclude)*Gemfile.lock',
+  ':(exclude)*go.sum', ':(exclude)*.min.js', ':(exclude)*.min.css',
+  ':(exclude)*.map', ':(exclude)*.snap', ':(exclude)*.svg'
+];
+const MAX_INLINE_CHARS = 250_000;
+const MAX_FILE_CHARS = 120_000;
+const MAX_PATCH_CHARS = 10_000_000;
+const MAX_USER_REQUEST_CHARS = 16_000;
+const MAX_PROMPT_TEMPLATE_CHARS = 32_000;
+const MAX_PACKET_BYTES = 2 * 1024 * 1024;
+const PACKET_STALE_MS = 24 * 60 * 60 * 1000;
+const PACKET_DIR_PREFIX = 'claude-review-gate-pkt-';
+const LIVE_STATUS_PREFIX = 'claude-review-gate-live';
+const REPORT_FILE_PREFIX = 'claude-review-gate-report';
+const REPORT_TTL_MS = 2 * 60_000;
+const MAX_REPORT_TEXT_CHARS = 6_000;
+const LIVE_TICK_MS = 2000;
+const LIVE_STALE_MS = 60_000;
+const LIVE_FINISHED_TTL_MS = 20_000;
+const MAX_REPO_FILES = 2_000;
+const MAX_INLINE_UNTRACKED_FILES = 50;
+const DEFAULT_TIMEOUT_SEC = 1800;
+const DEFAULT_TIMEOUT_MS = (DEFAULT_TIMEOUT_SEC + 10) * 1000;
+const DEFAULT_HEARTBEAT_MS = 15_000;
+const DEFAULT_READONLY_AGENT = 'advisor-readonly';
+const SELF_SCRIPT = fileURLToPath(import.meta.url);
+const RUN_KNOWN_FLAGS = new Set([
+  '--run', '--pre-tool', '--post-tool', '--dry-run', '--model', '--cwd', '--files',
+  '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
+  '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
+]);
 
-function getConfigPath() {
-  if (process.env.REVIEW_GATE_CONFIG) return process.env.REVIEW_GATE_CONFIG;
-  return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'review-gate.json');
-}
-
-function loadConfig() {
-  try {
-    const raw = fs.readFileSync(getConfigPath(), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
-    const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim().toLowerCase() : '';
-    const model = VALID_MODELS.has(rawModel) ? rawModel : DEFAULT_CONFIG.model;
-    return { enabled, model };
-  } catch {
-    return { ...DEFAULT_CONFIG };
-  }
-}
+const READONLY_ALLOWED_TOOLS = new Set([
+  'read',
+  'grep',
+  'glob',
+  'ls',
+  'view',
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'grep_search',
+  'find_by_name',
+  'list_dir'
+]);
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`Read`/`Grep`/`Glob`) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/PowerShell/test, gọi MCP/web hay tạo subagent.';
 
 const EDIT_TOOLS = new Set([
   'Edit',
@@ -43,6 +91,63 @@ const REVIEW_TOOLS = new Set([
   'Task'
 ]);
 
+const READONLY_SUBAGENT_TYPES = new Set([
+  'explore',
+  'plan',
+  'advisor-readonly',
+  'research'
+]);
+
+const SHELL_TOOLS = new Set([
+  'Bash',
+  'PowerShell',
+  'bash',
+  'powershell',
+  'run_command'
+]);
+
+const NODE_BINS = new Set(['node', 'node.exe']);
+const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CLAUDE_CONFIG_DIR|REVIEW_GATE_CLAUDE_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP';
+const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
+const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
+const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
+const SET_ENV_API_RE = /\bSetEnvironmentVariable\b|\[(?:System\.)?Environment\]::/i;
+const SET_ENV_CALL_RE = /(?:::)\s*SetEnvironmentVariable\b|\.\s*SetEnvironmentVariable\s*\(|\[(?:System\.)?Environment\]::/i;
+
+function getConfigPath() {
+  if (process.env.REVIEW_GATE_CONFIG) return process.env.REVIEW_GATE_CONFIG;
+  return path.join(path.dirname(SELF_SCRIPT), '..', 'review-gate.json');
+}
+
+function isValidConfiguredModel(rawModel) {
+  const val = String(rawModel || '').trim();
+  if (!val) return false;
+  const lower = val.toLowerCase();
+  if (VALID_TIERS.has(lower)) return true;
+  return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
+}
+
+function loadConfig() {
+  try {
+    const raw = fs.readFileSync(getConfigPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
+    const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
+    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
+    const lower = rawModel.toLowerCase();
+    let model = DEFAULT_CONFIG.model;
+    if (VALID_TIERS.has(lower)) {
+      model = lower;
+    } else if (isValidConfiguredModel(rawModel)) {
+      model = rawModel;
+    }
+    return { enabled, model };
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
+}
+
 function readStdin() {
   if (process.stdin.isTTY) return Promise.resolve('');
   return new Promise((resolve) => {
@@ -54,15 +159,48 @@ function readStdin() {
   });
 }
 
-function isRealUserTurnStart(step) {
-  if (!step) return false;
-  if (step.source === 'USER_EXPLICIT') return true;
-  if (step.type === 'user' && step.isMeta !== true) {
-    const content = step.message?.content;
-    if (Array.isArray(content) && content.length > 0 && content.every((c) => c && c.type === 'tool_result')) return false;
-    return true;
+function extractStepText(step) {
+  const raw = step?.message?.content ?? step?.content;
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((part) => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
+      .filter(Boolean)
+      .join('\n');
   }
-  return false;
+  return '';
+}
+
+function isSyntheticClaudeText(text) {
+  const t = String(text || '').trimStart();
+  if (!t) return true;
+  return (
+    t.startsWith('<local-command-')
+    || t.startsWith('<command-name>')
+    || t.startsWith('<SYSTEM_MESSAGE>')
+    || t.startsWith('<system-reminder>')
+    || t.startsWith('<task-notification>')
+    || t.startsWith('Stop hook blocked termination:')
+    || t.startsWith('[Review Gate]')
+  );
+}
+
+function isRealUserTurnStart(step) {
+  if (!step || step.isMeta === true || step.isSidechain === true) return false;
+  const isUserLike = step.source === 'USER_EXPLICIT' || step.type === 'user' || step.message?.role === 'user';
+  if (!isUserLike) return false;
+  const content = step.message?.content ?? step.content;
+  if (typeof content === 'string') {
+    return !isSyntheticClaudeText(content);
+  }
+  if (Array.isArray(content)) {
+    if (content.some((c) => c && c.type === 'tool_result')) return false;
+    return content.some((c) => {
+      if (typeof c === 'string') return !isSyntheticClaudeText(c);
+      return Boolean(c && typeof c.text === 'string' && (!c.type || c.type === 'text') && !isSyntheticClaudeText(c.text));
+    });
+  }
+  return step.source === 'USER_EXPLICIT' && content == null;
 }
 
 function getCurrentTurnSteps(transcriptPath) {
@@ -87,6 +225,71 @@ function getCurrentTurnSteps(transcriptPath) {
   return lastUserIdx >= 0 ? steps.slice(lastUserIdx + 1) : steps;
 }
 
+function extractUserContext(transcriptPath) {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return '';
+  try {
+    const raw = fs.readFileSync(transcriptPath, 'utf8');
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    const msgs = [];
+    for (const line of lines) {
+      let step;
+      try {
+        step = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isRealUserTurnStart(step)) continue;
+      let text = extractStepText(step).trim();
+      if (!text) continue;
+      const wrapped = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+      if (wrapped && wrapped[1]) text = wrapped[1].trim();
+      if (!text) continue;
+      if (msgs.length === 0 || msgs[msgs.length - 1] !== text) msgs.push(text);
+    }
+    if (msgs.length === 0) return '';
+    if (msgs.length === 1) {
+      return msgs[0].length > MAX_USER_REQUEST_CHARS
+        ? `${msgs[0].slice(0, MAX_USER_REQUEST_CHARS)}\n... [user request truncated]`
+        : msgs[0];
+    }
+    const pickedIdx = new Set([0]);
+    for (let i = Math.max(1, msgs.length - 4); i < msgs.length; i++) pickedIdx.add(i);
+    const ordered = [...pickedIdx].sort((a, b) => a - b);
+    const sections = ordered.map((idx, pos) => {
+      const label = idx === 0
+        ? '[Initial Request]'
+        : (pos === ordered.length - 1 ? '[Latest Request]' : '[Prior Clarification]');
+      return `${label}\n${msgs[idx]}`;
+    });
+    const full = sections.join('\n\n');
+    if (full.length <= MAX_USER_REQUEST_CHARS) return full;
+
+    const latestRaw = sections[sections.length - 1];
+    const latestCap = Math.min(latestRaw.length, Math.max(4000, Math.floor(MAX_USER_REQUEST_CHARS / 2)));
+    const latestPart = latestRaw.length > latestCap
+      ? `${latestRaw.slice(0, latestCap)}\n... [truncated]`
+      : latestRaw;
+    let remaining = Math.max(0, MAX_USER_REQUEST_CHARS - latestPart.length - 2);
+    const headParts = [];
+    for (let i = 0; i < sections.length - 1; i++) {
+      if (remaining <= 40) break;
+      const sec = sections[i];
+      if (sec.length + 2 <= remaining) {
+        headParts.push(sec);
+        remaining -= (sec.length + 2);
+      } else {
+        headParts.push(`${sec.slice(0, Math.max(0, remaining - 20))}\n... [truncated]`);
+        remaining = 0;
+        break;
+      }
+    }
+    return [...headParts, latestPart].join('\n\n');
+  } catch {
+    // Ignore transcript read errors.
+  }
+  return '';
+}
+
 function extractToolCalls(step) {
   const out = [];
   if (Array.isArray(step?.tool_calls)) {
@@ -109,14 +312,382 @@ function extractEditedPath(input) {
   return String(input?.file_path || input?.notebook_path || input?.path || input?.Path || '');
 }
 
-function analyzeTurn(steps) {
+function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
+  const raw = String(cmd || '');
+  if (raw.includes('\0')) return [];
+  if (strictQuotes && mode !== 'powershell' && /\r(?!\n)/.test(raw)) return [];
+  const statements = [];
+  let tokens = [];
+  let cur = '';
+  let startsQuoted = false;
+  let hasToken = false;
+  let hasSubexpr = false;
+  let quoteChar = '';
+  let prevUnquotedChar = '';
+  let prevDquoteChar = '';
+
+  const flushToken = () => {
+    prevUnquotedChar = '';
+    if (hasToken) {
+      tokens.push({ text: cur, startsQuoted, hasSubexpr });
+      cur = '';
+      startsQuoted = false;
+      hasToken = false;
+      hasSubexpr = false;
+    }
+  };
+  const flushStmt = () => {
+    flushToken();
+    if (tokens.length > 0) {
+      statements.push(tokens);
+      tokens = [];
+    }
+  };
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (quoteChar) {
+      if (quoteChar === "'") {
+        if (mode === 'powershell' && ch === "'" && next === "'") {
+          cur += "'";
+          i += 1;
+          continue;
+        }
+      } else if (quoteChar === '"') {
+        if (mode !== 'powershell' && ch === '\\' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+          i += next === '\r' ? 2 : 1;
+          continue;
+        }
+        if (mode === 'powershell' && ch === '`' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+          i += next === '\r' ? 2 : 1;
+          continue;
+        }
+        if (mode !== 'powershell' && ch === '\\' && (next === '\\' || next === '"' || next === '$' || next === '`')) {
+          cur += next;
+          prevDquoteChar = '';
+          i += 1;
+          continue;
+        }
+        if (mode !== 'posix' && ch === '`' && (next === '`' || next === '"' || next === '$')) {
+          cur += next;
+          prevDquoteChar = '';
+          i += 1;
+          continue;
+        }
+        if (mode === 'powershell' && ch === '"' && next === '"') {
+          cur += '"';
+          prevDquoteChar = '';
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === quoteChar) {
+        quoteChar = '';
+        prevDquoteChar = '';
+        prevUnquotedChar = '';
+      } else {
+        if (quoteChar === '"' && (ch === '$' || ch === '@') && next === '(') hasSubexpr = true;
+        if (quoteChar === '"' && (prevDquoteChar === '$' || prevDquoteChar === '@') && ch === '(') hasSubexpr = true;
+        if (quoteChar === '"' && mode !== 'powershell' && ch === '`') hasSubexpr = true;
+        if (quoteChar === '"') prevDquoteChar = ch;
+        cur += ch;
+      }
+      continue;
+    }
+    if (mode !== 'powershell' && ch === '\\' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+      i += next === '\r' ? 2 : 1;
+      continue;
+    }
+    if (mode === 'powershell' && ch === '`' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+      flushToken();
+      i += next === '\r' ? 2 : 1;
+      continue;
+    }
+    if (
+      (prevUnquotedChar === '$' && ch === "'") ||
+      (ch === '$' && next === "'") ||
+      (prevUnquotedChar === '@' && (ch === "'" || ch === '"')) ||
+      (ch === '@' && (next === "'" || next === '"')) ||
+      (prevUnquotedChar === '<' && ch === '<') ||
+      (ch === '<' && next === '<')
+    ) {
+      return [];
+    }
+    if (mode !== 'powershell' && ch === '\\' && next && ['"', "'", '\\', '`', ';', '&', '|', '(', ')', '{', '}', ' ', '\t', '#'].includes(next)) {
+      hasToken = true;
+      cur += next;
+      prevUnquotedChar = '';
+      i += 1;
+      continue;
+    }
+    if (mode !== 'posix' && ch === '`' && next && ['"', "'", '`', ';', '&', '|', '{', '}', '#', '(', ')', '<', '>', ' ', '\t'].includes(next)) {
+      hasToken = true;
+      cur += next;
+      prevUnquotedChar = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (!hasToken) startsQuoted = true;
+      hasToken = true;
+      prevUnquotedChar = '';
+      prevDquoteChar = '';
+      quoteChar = ch;
+    } else if (ch === '#' && !hasToken) {
+      prevUnquotedChar = '';
+      while (i + 1 < raw.length && raw[i + 1] !== '\n' && !(mode === 'powershell' && raw[i + 1] === '\r')) i += 1;
+    } else if (mode === 'powershell' && ch === '<' && next === '#') {
+      const endIdx = raw.indexOf('#>', i + 2);
+      if (endIdx === -1) {
+        if (strictQuotes) return [];
+        i = raw.length;
+      } else {
+        flushToken();
+        i = endIdx + 1;
+      }
+    } else if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || (mode === 'powershell' && ch === '\r') || ch === '{' || ch === '}') {
+      flushStmt();
+    } else if (/\s/.test(ch)) {
+      flushToken();
+    } else {
+      if (ch === '(' || ((ch === '$' || ch === '@') && next === '(') || ((prevUnquotedChar === '$' || prevUnquotedChar === '@') && ch === '(')) hasSubexpr = true;
+      prevUnquotedChar = ch;
+      hasToken = true;
+      cur += ch;
+    }
+  }
+  if (strictQuotes && quoteChar !== '') return [];
+  flushStmt();
+  return statements;
+}
+
+function stripIdentEscapes(str) {
+  return String(str || '').replace(/`(?=[A-Za-z0-9_:\\/=.-])|\\(?=[A-Za-z0-9_-])/g, '');
+}
+
+function matchesWithUnescapedIdent(text, re) {
+  return re.test(text) || re.test(stripIdentEscapes(text));
+}
+
+function parseReviewGateCliArgs(argv) {
+  const out = {
+    run: false,
+    preTool: false,
+    postTool: false,
+    dryRun: false,
+    hasUnknownFlag: false,
+    hasModelFlag: false,
+    hasCwdFlag: false,
+    hasPacketFlag: false,
+    hasInvalidPacketFlag: false,
+    hasTaskFileFlag: false,
+    hasInvalidTaskFileFlag: false,
+    model: '',
+    cwd: process.cwd(),
+    maxInlineChars: 0,
+    transcript: '',
+    task: '',
+    taskFile: '',
+    packet: '',
+    files: []
+  };
+  const isFlagLikeTok = (tok) => /^(?:\\|`)*-/.test(tok);
+  const consumeValue = (idx) => {
+    if (idx + 1 >= argv.length) return { value: null, nextIdx: idx };
+    const candidate = argv[idx + 1];
+    if (RUN_KNOWN_FLAGS.has(candidate.split('=')[0]) || (isFlagLikeTok(candidate) && /[\\`]/.test(candidate.split('=')[0]))) {
+      return { value: null, nextIdx: idx };
+    }
+    return { value: candidate, nextIdx: idx + 1 };
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') break;
+    if (a === '--run') {
+      out.run = true;
+    } else if (a === '--pre-tool') {
+      out.preTool = true;
+    } else if (a === '--post-tool') {
+      out.postTool = true;
+    } else if (a === '--dry-run') {
+      out.dryRun = true;
+    } else if (a.startsWith('--model=')) {
+      out.hasModelFlag = true;
+      out.model = a.slice('--model='.length).trim();
+    } else if (a === '--model') {
+      out.hasModelFlag = true;
+      const { value, nextIdx } = consumeValue(i);
+      out.model = value !== null ? value.trim() : '';
+      i = nextIdx;
+    } else if (a.startsWith('--cwd=')) {
+      const v = a.slice('--cwd='.length).trim();
+      if (v) {
+        out.hasCwdFlag = true;
+        out.cwd = v;
+      }
+    } else if (a === '--cwd') {
+      const { value, nextIdx } = consumeValue(i);
+      if (value !== null && value.trim()) {
+        out.hasCwdFlag = true;
+        out.cwd = value.trim();
+      }
+      i = nextIdx;
+    } else if (a.startsWith('--transcript=')) {
+      out.transcript = a.slice('--transcript='.length);
+    } else if (a === '--transcript') {
+      const { value, nextIdx } = consumeValue(i);
+      if (value !== null) out.transcript = value;
+      i = nextIdx;
+    } else if (a.startsWith('--task=')) {
+      out.task = a.slice('--task='.length);
+    } else if (a === '--task') {
+      const { value, nextIdx } = consumeValue(i);
+      if (value !== null) out.task = value;
+      i = nextIdx;
+    } else if (a.startsWith('--task-file=')) {
+      out.hasTaskFileFlag = true;
+      const v = a.slice('--task-file='.length).trim();
+      out.taskFile = v;
+      if (!v) out.hasInvalidTaskFileFlag = true;
+    } else if (a === '--task-file') {
+      out.hasTaskFileFlag = true;
+      const { value, nextIdx } = consumeValue(i);
+      const v = value !== null ? value.trim() : '';
+      out.taskFile = v;
+      if (!v) out.hasInvalidTaskFileFlag = true;
+      i = nextIdx;
+    } else if (a.startsWith('--packet=')) {
+      out.hasPacketFlag = true;
+      const v = a.slice('--packet='.length).trim();
+      out.packet = v;
+      if (!v) out.hasInvalidPacketFlag = true;
+    } else if (a === '--packet') {
+      out.hasPacketFlag = true;
+      const { value, nextIdx } = consumeValue(i);
+      const v = value !== null ? value.trim() : '';
+      out.packet = v;
+      if (!v) out.hasInvalidPacketFlag = true;
+      i = nextIdx;
+    } else if (a.startsWith('--max-inline-chars=')) {
+      const n = Number(a.slice('--max-inline-chars='.length));
+      if (Number.isInteger(n) && n > 0) out.maxInlineChars = n;
+    } else if (a === '--max-inline-chars') {
+      const { value, nextIdx } = consumeValue(i);
+      if (value !== null) {
+        const n = Number(value);
+        if (Number.isInteger(n) && n > 0) out.maxInlineChars = n;
+      }
+      i = nextIdx;
+    } else if (a === '--files') {
+      while (i + 1 < argv.length && !RUN_KNOWN_FLAGS.has(argv[i + 1].split('=')[0]) && !isFlagLikeTok(argv[i + 1])) {
+        out.files.push(argv[++i]);
+      }
+    } else if (a === '--full') {
+      out.full = true;
+    } else if (a === '--no-cache') {
+      out.noCache = true;
+    } else if (a === '--reset-checkpoint') {
+      out.resetCheckpoint = true;
+    } else if (a === '--continue') {
+      out.cont = true;
+    } else if (a === '--no-shard') {
+      out.noShard = true;
+    } else if (a === '--no-precheck') {
+      out.noPrecheck = true;
+    } else if (isFlagLikeTok(a)) {
+      out.hasUnknownFlag = true;
+    }
+  }
+  return out;
+}
+
+function isCliReviewCall(call, expectedModel = null) {
+  const name = String(call?.name || call?.toolName || '');
+  if (!SHELL_TOOLS.has(name)) return false;
+  const input = call?.input || {};
+  const cmd = String(input.command || input.CommandLine || input.cmd || '').trim();
+  if (!cmd) return false;
+  const statementHasUnsafeEnv = (st) => st.some((tok) =>
+    matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_ENV_VAR_RE) ||
+    matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_INLINE_ENV_RE) ||
+    matchesWithUnescapedIdent(tok.text, /\bPATH\b/) ||
+    matchesWithUnescapedIdent(tok.text, SET_ENV_API_RE)
+  );
+  const statementHasShellSubexpr = (st) => st.some((tok) => tok.hasSubexpr);
+  const checkStatements = (stmts) => {
+    if (stmts.length === 0) return false;
+    const cmdMentionsEnvDrive = stmts.some((st) =>
+      st.some((t) => matchesWithUnescapedIdent(t.text, /(?:^|[^\w/\\])env:|environment::/i) || matchesWithUnescapedIdent(t.text, SET_ENV_CALL_RE))
+    );
+    const hasPathVerb = (st) => {
+      const rawVerb = st[0]?.text || '';
+      return [rawVerb, rawVerb.split('\\').pop()].some((v) =>
+        /^(?:export|set|setx|Set-Item|New-Item|Set-Variable|si|ni|sv)$/i.test(stripIdentEscapes(v))
+      );
+    };
+    const stmtHasUnsafeEnv = (st) => statementHasUnsafeEnv(st) || st.some((tok) =>
+      (cmdMentionsEnvDrive || hasPathVerb(st)) && matchesWithUnescapedIdent(tok.text, /\bPATH\b/i)
+    );
+    const stmtHasInlineUnsafeEnv = (st) =>
+      st.some((tok) =>
+        matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_INLINE_ENV_RE) ||
+        ((!tok.startsQuoted || tok.hasSubexpr) && matchesWithUnescapedIdent(tok.text, SET_ENV_CALL_RE))
+      ) ||
+      (statementHasShellSubexpr(st) && stmtHasUnsafeEnv(st));
+    for (const stmt of stmts) {
+      if (stmtHasInlineUnsafeEnv(stmt) || stmts.some((other) => other !== stmt && stmtHasUnsafeEnv(other))) continue;
+      let idx = 0;
+      while (idx < stmt.length && !stmt[idx].startsQuoted) {
+        const tok = stmt[idx].text;
+        if (tok === 'env' || /^REVIEW_GATE_SKIP=(?:1|true|0|false)$/i.test(tok)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (idx >= stmt.length || stmt[idx].text.includes('=')) continue;
+      const bin = stmt[idx].text.split(/[/\\]/).pop().toLowerCase();
+      if (!NODE_BINS.has(bin) || idx + 1 >= stmt.length) continue;
+      let scriptIdx = -1;
+      for (let j = idx + 1; j < stmt.length; j++) {
+        const tok = stmt[j];
+        if (tok.text === '--') break;
+        if (tok.text.startsWith('-')) {
+          if (NODE_ALLOWED_EXEC_FLAGS.has(tok.text)) continue;
+          break;
+        }
+        scriptIdx = j;
+        break;
+      }
+      if (scriptIdx === -1) continue;
+      const scriptBase = stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase();
+      if (scriptBase !== 'review-gate.mjs') continue;
+      const cliParsed = parseReviewGateCliArgs(stmt.slice(scriptIdx + 1).map((t) => t.text));
+      const modelOk = cliParsed.hasModelFlag
+        ? (isValidConfiguredModel(cliParsed.model) && (!expectedModel || cliParsed.model.toLowerCase() === expectedModel.toLowerCase()))
+        : true;
+      const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
+      const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
+      if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.postTool && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelOk) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return ['posix', 'powershell'].every((mode) => checkStatements(splitShellStatements(cmd, mode, true)));
+}
+
+function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let lastEditSeq = -1;
   let lastReviewSeq = -1;
   let seq = 0;
   const editedPathsAfterReview = [];
   let hasUnreviewedUnknownEdit = false;
+  const expectedModel = config.model && config.model !== 'inherit' ? config.model : null;
 
   for (const step of steps) {
+    if (step?.isSidechain === true) continue;
     for (const call of extractToolCalls(step)) {
       seq += 1;
       if (EDIT_TOOLS.has(call.name)) {
@@ -125,7 +696,16 @@ function analyzeTurn(steps) {
         if (p) editedPathsAfterReview.push({ seq, path: p });
         else hasUnreviewedUnknownEdit = true;
       }
-      if (REVIEW_TOOLS.has(call.name)) lastReviewSeq = seq;
+      if (REVIEW_TOOLS.has(call.name)) {
+        const subType = String(call.input?.subagent_type || '').trim().toLowerCase();
+        const subModel = String(call.input?.model || '').trim().toLowerCase();
+        const modelMatches = !expectedModel || subModel === expectedModel.toLowerCase();
+        if (READONLY_SUBAGENT_TYPES.has(subType) && modelMatches) {
+          lastReviewSeq = seq;
+        }
+      } else if (isCliReviewCall(call, expectedModel)) {
+        lastReviewSeq = seq;
+      }
     }
   }
 
@@ -148,7 +728,2297 @@ function analyzeTurn(steps) {
   return { needsReview: true, files: uniqueFiles };
 }
 
+function runGit(args, cwd) {
+  try {
+    return execFileSync('git', ['--no-optional-locks', ...args], {
+      cwd,
+      encoding: 'utf8',
+      timeout: 15_000,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+  } catch {
+    return null;
+  }
+}
+
+function realPathOrResolve(targetPath) {
+  let cur = path.resolve(targetPath);
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return path.resolve(targetPath);
+    tail.push(path.basename(cur));
+    cur = parent;
+  }
+  try { cur = fs.realpathSync(cur); } catch {}
+  return tail.length > 0 ? path.join(cur, ...tail.reverse()) : cur;
+}
+
+function isSubPath(parentDir, targetPath) {
+  const rawParent = realPathOrResolve(parentDir);
+  const rawTarget = realPathOrResolve(targetPath);
+  const normParent = process.platform === 'win32' ? rawParent.toLowerCase() : rawParent;
+  const normTarget = process.platform === 'win32' ? rawTarget.toLowerCase() : rawTarget;
+  const rel = path.relative(normParent, normTarget);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function findGitRootCached(dirPath, cache) {
+  const existingDir = realPathOrResolve(dirPath);
+  let cur = existingDir;
+  while (!fs.existsSync(cur) || !fs.statSync(cur).isDirectory()) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  const key = process.platform === 'win32' ? cur.toLowerCase() : cur;
+  if (cache.has(key)) return cache.get(key);
+  const out = runGit(['rev-parse', '--show-toplevel'], cur);
+  const canonical = out ? realPathOrResolve(path.resolve(out.trim())) : null;
+  cache.set(key, canonical);
+  return canonical;
+}
+
+function readTextFileSafe(filePath, maxChars = MAX_FILE_CHARS) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return { text: '[not a regular file]', truncated: false };
+    const maxBytes = maxChars * 4 + 64;
+    const toRead = Math.min(stat.size, maxBytes);
+    const buf = Buffer.allocUnsafe(toRead);
+    const bytesRead = toRead > 0 ? fs.readSync(fd, buf, 0, toRead, 0) : 0;
+    const probeLen = Math.min(bytesRead, 1024);
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) return { text: '[binary file omitted]', truncated: false };
+    }
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    if (text.length <= maxChars && stat.size <= bytesRead) return { text, truncated: false };
+    return {
+      text: `${text.slice(0, maxChars)}\n... [truncated; file size ${stat.size} bytes]`,
+      truncated: true
+    };
+  } catch (err) {
+    return { text: `[unable to read: ${err?.message || 'error'}]`, truncated: false, unreadable: true };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function getPatchTempRoot() {
+  if (process.platform !== 'win32') {
+    const homeCache = path.join(os.homedir(), '.cache', 'claude-review-gate');
+    try {
+      fs.mkdirSync(homeCache, { recursive: true, mode: 0o700 });
+      return homeCache;
+    } catch {}
+  }
+  return os.tmpdir();
+}
+
+function writeRollingPatchFile(content) {
+  const dir = fs.mkdtempSync(path.join(getPatchTempRoot(), 'claude-review-gate-'));
+  const patchPath = path.join(dir, 'changes.patch');
+  const capped = content.length > MAX_PATCH_CHARS;
+  const body = capped
+    ? `${content.slice(0, MAX_PATCH_CHARS)}\n\n... [patch truncated at ${MAX_PATCH_CHARS} chars; original ${content.length} chars]`
+    : content;
+  fs.writeFileSync(patchPath, body, { encoding: 'utf8', mode: 0o600 });
+  return { patchPath, patchCapped: capped };
+}
+
+function getPacketTempRoot({ create = true } = {}) {
+  const override = (process.env.REVIEW_GATE_PACKET_DIR || '').trim();
+  const fallback = path.join(os.tmpdir(), 'claude-review-gate-packets');
+  if (override) {
+    const dir = path.resolve(override);
+    if (create) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+  const cacheSub = process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'claude-review-gate', 'packets')
+    : (process.platform !== 'win32'
+      ? path.join(os.homedir(), '.cache', 'claude-review-gate', 'packets')
+      : fallback);
+  if (!create) return cacheSub;
+  try {
+    fs.mkdirSync(cacheSub, { recursive: true, mode: 0o700 });
+    return cacheSub;
+  } catch {
+    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+    return fallback;
+  }
+}
+
+function isManagedPacketFile(filePath) {
+  if (!filePath) return false;
+  try {
+    const resolved = realPathOrResolve(filePath);
+    if (path.basename(resolved).toLowerCase() !== 'packet.json') return false;
+    const parentDir = path.dirname(resolved);
+    if (!path.basename(parentDir).startsWith(PACKET_DIR_PREFIX)) return false;
+    const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const actualRoot = norm(realPathOrResolve(path.dirname(parentDir)));
+    if (actualRoot === norm(realPathOrResolve(getPacketTempRoot({ create: false })))) return true;
+    if (!(process.env.REVIEW_GATE_PACKET_DIR || '').trim()) {
+      return actualRoot === norm(realPathOrResolve(path.join(os.tmpdir(), 'claude-review-gate-packets')));
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const WIN_TRASH_DIR_PS = [
+  'Add-Type -AssemblyName Microsoft.VisualBasic',
+  'foreach ($p in @($env:REVIEW_GATE_TRASH_PATHS | ConvertFrom-Json)) {',
+  '  if ($p) { try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } catch {} }',
+  '}'
+].join('; ');
+
+const WIN_TRASH_FILE_PS = [
+  'Add-Type -AssemblyName Microsoft.VisualBasic',
+  'foreach ($p in @($env:REVIEW_GATE_TRASH_PATHS | ConvertFrom-Json)) {',
+  '  if ($p) { try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } catch {} }',
+  '}'
+].join('; ');
+
+function runWindowsRecycleBin(kind, paths, timeoutMs = 10_000) {
+  const list = (paths || []).filter(Boolean);
+  if (list.length === 0) return;
+  const script = kind === 'dir' ? WIN_TRASH_DIR_PS : WIN_TRASH_FILE_PS;
+  for (let i = 0; i < list.length; i += 20) {
+    const batch = list.slice(i, i + 20);
+    try {
+      spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        env: { ...process.env, REVIEW_GATE_TRASH_PATHS: JSON.stringify(batch) },
+        stdio: ['ignore', 'ignore', 'ignore'],
+        windowsHide: true
+      });
+    } catch {}
+  }
+}
+
+function trashDirsSafe(dirPaths) {
+  const dirs = (dirPaths || []).filter((d) => d && fs.existsSync(d));
+  if (dirs.length === 0) return;
+  if (process.platform === 'win32') {
+    runWindowsRecycleBin('dir', dirs, 10_000);
+    return;
+  }
+  if (process.platform === 'darwin') {
+    for (const d of dirs) trashDirSafe(d);
+    return;
+  }
+  for (const [cmd, args] of [['gio', ['trash', ...dirs]], ['trash-put', [...dirs]]]) {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'ignore', 'ignore'] });
+    if (r.status === 0) return;
+  }
+  for (const d of dirs) trashDirSafe(d);
+}
+
+function pruneStalePackets(rootDir, maxCount = 20) {
+  try {
+    if (!rootDir || !fs.existsSync(rootDir)) return;
+    const now = Date.now();
+    const staleDirs = [];
+    for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !entry.name.startsWith(PACKET_DIR_PREFIX)) continue;
+      const full = path.join(rootDir, entry.name);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs > PACKET_STALE_MS) {
+          const pktFile = path.join(full, 'packet.json');
+          if (fs.existsSync(pktFile)) {
+            try { fs.writeFileSync(pktFile, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+          }
+          staleDirs.push(full);
+          if (staleDirs.length >= maxCount) break;
+        }
+      } catch {}
+    }
+    if (staleDirs.length > 0) trashDirsSafe(staleDirs);
+  } catch {}
+}
+
+function writeReviewRequestPacket({ cwd = '', transcriptPath = '', sessionId = '', files = [], userRequest = '', task = '' } = {}) {
+  try {
+    const root = getPacketTempRoot({ create: true });
+    const dir = fs.mkdtempSync(path.join(root, PACKET_DIR_PREFIX));
+    try {
+      if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+    } catch {}
+    const packetPath = path.join(dir, 'packet.json');
+    const payload = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      cwd: cwd || '',
+      transcriptPath: transcriptPath || '',
+      sessionId: String(sessionId || '').trim(),
+      files: Array.isArray(files) ? files : [],
+      userRequest: userRequest || '',
+      task: task || '',
+      autoCleanup: true
+    };
+    fs.writeFileSync(packetPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return packetPath;
+  } catch {
+    return null;
+  }
+}
+
+function loadReviewPacket(packetPath) {
+  if (!packetPath || !String(packetPath).trim()) {
+    return { ok: false, error: 'Missing --packet path' };
+  }
+  const resolved = realPathOrResolve(packetPath);
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) return { ok: false, error: `Packet is not a regular file: ${packetPath}` };
+    if (stat.size > MAX_PACKET_BYTES) return { ok: false, error: `Packet exceeds ${MAX_PACKET_BYTES} bytes: ${packetPath}` };
+    const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: `Packet must be a JSON object: ${packetPath}` };
+    }
+    return {
+      ok: true,
+      resolvedPath: resolved,
+      data: {
+        cwd: typeof parsed.cwd === 'string' ? parsed.cwd.trim() : '',
+        transcriptPath: typeof parsed.transcriptPath === 'string' ? parsed.transcriptPath.trim() : '',
+        sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId.trim() : '',
+        files: Array.isArray(parsed.files) ? parsed.files.filter((f) => typeof f === 'string' && f.trim()) : [],
+        userRequest: typeof parsed.userRequest === 'string' ? parsed.userRequest : '',
+        task: typeof parsed.task === 'string' ? parsed.task : '',
+        autoCleanup: parsed.autoCleanup === true
+      }
+    };
+  } catch (err) {
+    return { ok: false, error: `Failed to read --packet "${packetPath}": ${err?.message || 'invalid JSON'}` };
+  }
+}
+
+function loadTaskFile(taskFilePath, baseDir) {
+  if (!taskFilePath || !String(taskFilePath).trim()) {
+    return { ok: false, error: 'Missing --task-file path' };
+  }
+  const resolved = realPathOrResolve(path.resolve(baseDir || process.cwd(), taskFilePath));
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile()) return { ok: false, error: `Task file is not a regular file: ${taskFilePath}` };
+    const res = readTextFileSafe(resolved, MAX_USER_REQUEST_CHARS);
+    if (res.text === '[binary file omitted]' || res.text.startsWith('[unable to read:') || res.text === '[not a regular file]') {
+      return { ok: false, error: `Unreadable --task-file "${taskFilePath}": ${res.text}` };
+    }
+    return { ok: true, resolvedPath: resolved, text: res.text.trim() };
+  } catch (err) {
+    return { ok: false, error: `Failed to read --task-file "${taskFilePath}": ${err?.message || 'error'}` };
+  }
+}
+
+function loadReviewPromptTemplate() {
+  const candidates = [];
+  const envPrompt = (process.env.REVIEW_GATE_PROMPT_FILE || '').trim();
+  if (envPrompt) candidates.push(path.resolve(envPrompt));
+  candidates.push(path.join(path.dirname(SELF_SCRIPT), '..', 'review-prompt.md'));
+  for (const candidate of candidates) {
+    try {
+      if (!candidate || !fs.existsSync(candidate)) continue;
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) continue;
+      const res = readTextFileSafe(candidate, MAX_PROMPT_TEMPLATE_CHARS);
+      if (res.text && res.text !== '[binary file omitted]' && !res.text.startsWith('[unable to read:') && res.text.trim()) {
+        return { path: realPathOrResolve(candidate), text: res.text.trim() };
+      }
+    } catch {}
+  }
+  return { path: null, text: '' };
+}
+
+function trashDirSafe(dirPath) {
+  if (!dirPath || !fs.existsSync(dirPath)) return;
+  if (process.platform === 'win32') {
+    runWindowsRecycleBin('dir', [dirPath], 5000);
+    return;
+  }
+  if (process.platform === 'darwin') {
+    const trashDir = path.join(os.homedir(), '.Trash');
+    fs.mkdirSync(trashDir, { recursive: true });
+    try { fs.renameSync(dirPath, path.join(trashDir, `${path.basename(dirPath)}.${Date.now()}`)); } catch {}
+    return;
+  }
+  for (const [cmd, args] of [['gio', ['trash', dirPath]], ['trash-put', [dirPath]]]) {
+    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'ignore', 'ignore'] });
+    if (r.status === 0) return;
+  }
+  const xdgTrashFiles = path.join(
+    process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'),
+    'Trash',
+    'files'
+  );
+  try {
+    fs.mkdirSync(xdgTrashFiles, { recursive: true });
+    fs.renameSync(dirPath, path.join(xdgTrashFiles, `${path.basename(dirPath)}.${Date.now()}`));
+  } catch {
+    // Ignore EXDEV across tmpfs/home filesystems; patch content was already zeroed out.
+  }
+}
+
+function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS, accel = null }) {
+  const baseDir = realPathOrResolve(cwd || process.cwd());
+  const seen = new Set();
+  const resolvedFiles = [];
+  for (const f of files || []) {
+    if (!f || typeof f !== 'string') continue;
+    const abs = realPathOrResolve(path.resolve(baseDir, f));
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (!seen.has(key)) {
+      seen.add(key);
+      resolvedFiles.push(abs);
+    }
+  }
+
+  const gitRootCache = new Map();
+  const repoGroups = new Map();
+  const outsideFiles = [];
+  if (resolvedFiles.length === 0) {
+    const root = findGitRootCached(baseDir, gitRootCache);
+    if (root) repoGroups.set(root, []);
+  } else {
+    for (const abs of resolvedFiles) {
+      const root = findGitRootCached(path.dirname(abs), gitRootCache);
+      if (root && isSubPath(root, abs)) {
+        if (!repoGroups.has(root)) repoGroups.set(root, []);
+        repoGroups.get(root).push(abs);
+      } else {
+        outsideFiles.push(abs);
+      }
+    }
+  }
+
+  const sections = [];
+  let hasPartialContent = false;
+  const multiRepo = repoGroups.size > 1;
+  const changedFiles = [];
+  const changedFileMap = {};
+  const seenChangedFiles = new Set();
+  const addChangedFile = (p, meta = null) => {
+    if (!p) return;
+    const norm = String(p).replace(/\\/g, '/');
+    if (!seenChangedFiles.has(norm)) {
+      seenChangedFiles.add(norm);
+      changedFiles.push(norm);
+    }
+    if (meta && !changedFileMap[norm]) {
+      changedFileMap[norm] = meta;
+    }
+  };
+  const rawDiffChunks = [];
+  let diffFlagsUsed = ['--unified=3'];
+  const inlineFullRelSet = new Set();
+  const unreadableFiles = [];
+  const seenUnreadable = new Set();
+  const recordUnreadable = (name) => {
+    const norm = String(name || '').replace(/\\/g, '/');
+    if (norm && !seenUnreadable.has(norm)) {
+      seenUnreadable.add(norm);
+      unreadableFiles.push(norm);
+    }
+  };
+
+  const repoLabels = new Map();
+  if (multiRepo) {
+    const baseCounts = new Map();
+    for (const root of repoGroups.keys()) {
+      const base = path.basename(root) || 'repo';
+      baseCounts.set(base, (baseCounts.get(base) || 0) + 1);
+    }
+    for (const root of repoGroups.keys()) {
+      const base = path.basename(root) || 'repo';
+      if ((baseCounts.get(base) || 0) <= 1) {
+        repoLabels.set(root, base);
+      } else {
+        const normRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+        const hash = crypto.createHash('sha1').update(normRoot).digest('hex').slice(0, 6);
+        repoLabels.set(root, `${base}#${hash}`);
+      }
+    }
+  }
+
+  for (const [canonicalGitRoot, inRepoFiles] of repoGroups.entries()) {
+    const isWholeRepo = inRepoFiles.length === 0;
+    const repoLabel = repoLabels.get(canonicalGitRoot) || path.basename(canonicalGitRoot);
+    const repoPrefix = multiRepo ? `${repoLabel}/` : '';
+    const repoSuffix = multiRepo ? ` (${repoLabel})` : '';
+    const relTargets = inRepoFiles.map((abs) => path.relative(canonicalGitRoot, abs));
+    const codeRelTargets = [];
+    const codeAbsTargets = [];
+    const generatedTargets = [];
+    for (let i = 0; i < relTargets.length; i++) {
+      if (GENERATED_FILE_RE.test(relTargets[i])) generatedTargets.push(relTargets[i]);
+      else {
+        codeRelTargets.push(relTargets[i]);
+        codeAbsTargets.push(inRepoFiles[i]);
+        addChangedFile(`${repoPrefix}${relTargets[i]}`, {
+          abs: inRepoFiles[i],
+          gitRoot: canonicalGitRoot,
+          rel: String(relTargets[i]).replace(/\\/g, '/')
+        });
+      }
+    }
+
+    const hasHead = runGit(['rev-parse', '--verify', 'HEAD'], canonicalGitRoot) !== null;
+    const allStatArgs = relTargets.length > 0 ? ['--', ...relTargets] : [];
+    const statOut = hasHead
+      ? runGit(['diff', 'HEAD', '--stat', ...allStatArgs], canonicalGitRoot)
+      : [runGit(['diff', '--cached', '--stat', ...allStatArgs], canonicalGitRoot), runGit(['diff', '--stat', ...allStatArgs], canonicalGitRoot)]
+          .filter(Boolean)
+          .join('\n');
+    if (statOut && statOut.trim()) {
+      sections.push(`=== GIT DIFF STAT${repoSuffix} ===\n${statOut.trim()}`);
+    }
+
+    const runDiffForCode = isWholeRepo || codeRelTargets.length > 0;
+    const diffPathArgs = codeRelTargets.length > 0 ? ['--', ...codeRelTargets] : ['--', '.', ...GENERATED_DIFF_EXCLUDES];
+    const fallbackIncluded = new Set();
+    let diffText = '';
+    if (runDiffForCode) {
+      const expanded = accel.collectExpandedDiff({
+        runGit,
+        canonicalGitRoot,
+        hasHead,
+        diffPathArgs,
+        maxInlineChars
+      });
+      diffText = expanded.diffText;
+      if (expanded.partial) hasPartialContent = true;
+      if (expanded.diffFlags) diffFlagsUsed = expanded.diffFlags;
+      if (diffText && diffText.trim()) {
+        rawDiffChunks.push(diffText.trim());
+        sections.push(`=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}`);
+        if (isWholeRepo) {
+          const nameOut = hasHead
+            ? runGit(['diff', 'HEAD', '--name-only', '-z', ...diffPathArgs], canonicalGitRoot)
+            : [runGit(['diff', '--cached', '--name-only', '-z', ...diffPathArgs], canonicalGitRoot), runGit(['diff', '--name-only', '-z', ...diffPathArgs], canonicalGitRoot)].filter(Boolean).join('\0');
+          for (const f of String(nameOut || '').split('\0')) {
+            if (f && !GENERATED_FILE_RE.test(f)) {
+              addChangedFile(`${repoPrefix}${f}`, {
+                abs: path.resolve(canonicalGitRoot, f),
+                gitRoot: canonicalGitRoot,
+                rel: f.replace(/\\/g, '/')
+              });
+            }
+          }
+        }
+      } else if (diffText === null) {
+        hasPartialContent = true;
+        if (codeAbsTargets.length > 0) {
+          for (let i = 0; i < codeRelTargets.length; i++) {
+            if (fs.existsSync(codeAbsTargets[i])) {
+              const r = readTextFileSafe(codeAbsTargets[i]);
+              if (r.unreadable) { hasPartialContent = true; recordUnreadable(`${repoPrefix}${codeRelTargets[i]}`); }
+              else if (r.truncated) hasPartialContent = true;
+              fallbackIncluded.add(codeAbsTargets[i]);
+              sections.push(`=== FILE (diff fallback): ${codeRelTargets[i]} ===\n${r.text}`);
+            }
+          }
+        } else {
+          sections.push(`[Warning${repoSuffix}: git diff failed or timed out; inspect working tree changes carefully]`);
+        }
+      }
+    }
+
+    if (generatedTargets.length > 0) {
+      sections.push(`[Skipped inline diff for generated/lockfile(s): ${generatedTargets.join(', ')}]`);
+    }
+
+    if (!isWholeRepo) {
+      for (let i = 0; i < codeRelTargets.length; i++) {
+        const rel = codeRelTargets[i];
+        const abs = codeAbsTargets[i];
+        if (fallbackIncluded.has(abs)) continue;
+        const isTracked = runGit(['ls-files', '--error-unmatch', '--', rel], canonicalGitRoot) !== null;
+        if (!isTracked && fs.existsSync(abs)) {
+          const r = readTextFileSafe(abs);
+          if (r.unreadable) { hasPartialContent = true; recordUnreadable(`${repoPrefix}${rel}`); }
+          else if (r.truncated) hasPartialContent = true;
+          else inlineFullRelSet.add(`${repoPrefix}${rel.replace(/\\/g, '/')}`);
+          sections.push(`=== NEW FILE (untracked): ${rel} ===\n${r.text}`);
+        }
+      }
+    } else {
+      const statusOut = runGit(['status', '--porcelain', '-z', '-uall'], canonicalGitRoot) || '';
+      const allUntracked = statusOut
+        .split('\0')
+        .filter((entry) => entry.startsWith('?? '))
+        .map((entry) => entry.slice(3))
+        .filter((entry) => entry && !GENERATED_FILE_RE.test(entry));
+      const untracked = allUntracked.slice(0, MAX_INLINE_UNTRACKED_FILES);
+      if (allUntracked.length > untracked.length) {
+        hasPartialContent = true;
+        sections.push(`[Note: ${allUntracked.length - untracked.length} additional untracked file(s) omitted: ${allUntracked.slice(untracked.length).join(', ')}]`);
+      }
+      for (const rel of untracked) {
+        const abs = path.resolve(canonicalGitRoot, rel);
+        addChangedFile(`${repoPrefix}${rel}`, {
+          abs,
+          gitRoot: canonicalGitRoot,
+          rel: rel.replace(/\\/g, '/')
+        });
+        if (fs.existsSync(abs)) {
+          const r = readTextFileSafe(abs);
+          if (r.unreadable) { hasPartialContent = true; recordUnreadable(`${repoPrefix}${rel}`); }
+          else if (r.truncated) hasPartialContent = true;
+          else inlineFullRelSet.add(`${repoPrefix}${rel.replace(/\\/g, '/')}`);
+          sections.push(`=== NEW FILE (untracked): ${rel} ===\n${r.text}`);
+        }
+      }
+    }
+  }
+
+  for (const abs of outsideFiles) {
+    const rel = path.relative(baseDir, abs);
+    const display = rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : abs;
+    if (GENERATED_FILE_RE.test(display)) {
+      sections.push(`[Skipped generated/lockfile (no git diff): ${display}]`);
+    } else if (fs.existsSync(abs)) {
+      const displayNorm = display.replace(/\\/g, '/');
+      addChangedFile(displayNorm, {
+        abs,
+        gitRoot: null,
+        rel: displayNorm
+      });
+      const r = readTextFileSafe(abs);
+      if (r.unreadable) { hasPartialContent = true; recordUnreadable(displayNorm); }
+      else if (r.truncated) hasPartialContent = true;
+      else inlineFullRelSet.add(displayNorm);
+      sections.push(`=== FILE (no git diff): ${display} ===\n${r.text}`);
+    } else {
+      sections.push(`=== FILE (deleted/missing): ${display} ===`);
+    }
+  }
+
+  const normKey = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const coveredRoots = [realPathOrResolve(baseDir)];
+  const isAlreadyCovered = (dirPath) => coveredRoots.some((root) => (
+    normKey(dirPath) === normKey(root) || isSubPath(root, dirPath)
+  ));
+  const extraReadDirs = [];
+  const seenExtraDirs = new Set();
+  const addExtraReadDir = (rawDir) => {
+    if (!rawDir || !fs.existsSync(rawDir)) return;
+    const candidate = realPathOrResolve(rawDir);
+    if (isAlreadyCovered(candidate)) return;
+    const k = normKey(candidate);
+    if (!seenExtraDirs.has(k)) {
+      seenExtraDirs.add(k);
+      coveredRoots.push(candidate);
+      extraReadDirs.push(candidate);
+    }
+  };
+  for (const canonicalGitRoot of repoGroups.keys()) addExtraReadDir(canonicalGitRoot);
+  for (const abs of outsideFiles) addExtraReadDir(path.dirname(abs));
+
+  const editedDirs = new Set();
+  for (const [canonicalGitRoot, inRepoFiles] of repoGroups.entries()) {
+    const repoLabel = repoLabels.get(canonicalGitRoot) || path.basename(canonicalGitRoot);
+    const repoPrefix = multiRepo ? `${repoLabel}/` : '';
+    for (const abs of inRepoFiles) {
+      const rel = path.relative(canonicalGitRoot, abs).replace(/\\/g, '/');
+      const slash = rel.lastIndexOf('/');
+      editedDirs.add(`${repoPrefix}${slash >= 0 ? rel.slice(0, slash) : ''}`);
+    }
+  }
+  const prioritizedRepoFiles = [];
+  const otherRepoFiles = [];
+  const seenRepoFiles = new Set();
+  for (const canonicalGitRoot of repoGroups.keys()) {
+    const repoLabel = repoLabels.get(canonicalGitRoot) || path.basename(canonicalGitRoot);
+    const repoPrefix = multiRepo ? `${repoLabel}/` : '';
+    const lsOut = runGit(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], canonicalGitRoot);
+    if (!lsOut) continue;
+    for (const rel of lsOut.split('\0')) {
+      if (!rel || GENERATED_FILE_RE.test(rel) || /(?:^|[/\\])node_modules[/\\]/.test(rel)) continue;
+      const item = `${repoPrefix}${rel.replace(/\\/g, '/')}`;
+      if (!seenRepoFiles.has(item)) {
+        seenRepoFiles.add(item);
+        const slash = item.lastIndexOf('/');
+        const dirKey = slash >= 0 ? item.slice(0, slash) : '';
+        if (editedDirs.has(dirKey)) prioritizedRepoFiles.push(item);
+        else otherRepoFiles.push(item);
+      }
+    }
+  }
+  const allRepoFiles = [...prioritizedRepoFiles, ...otherRepoFiles];
+  const repoFiles = allRepoFiles.length > MAX_REPO_FILES
+    ? [...allRepoFiles.slice(0, MAX_REPO_FILES), `... [and ${allRepoFiles.length - MAX_REPO_FILES} more files; use Glob/Grep to inspect others]`].join('\n')
+    : allRepoFiles.join('\n');
+
+  const reportedGitRoot = repoGroups.size === 1
+    ? [...repoGroups.keys()][0]
+    : findGitRootCached(baseDir, gitRootCache);
+  const headCommit = multiRepo
+    ? [...repoGroups.keys()].sort().map((r) => `${repoLabels.get(r) || path.basename(r)}:${runGit(['rev-parse', 'HEAD'], r)?.trim() || ''}`).join('|')
+    : (reportedGitRoot ? (runGit(['rev-parse', 'HEAD'], reportedGitRoot)?.trim() || '') : '');
+  const rawDiffText = rawDiffChunks.join('\n\n');
+  if (sections.length === 0) hasPartialContent = true;
+  const fullText = sections.join('\n\n').trim() || 'No diff or edited file content found.';
+  if (fullText.length <= maxInlineChars) {
+    return {
+      gitRoot: reportedGitRoot,
+      multiRepo,
+      truncated: false,
+      partial: hasPartialContent,
+      patchPath: null,
+      patchCapped: false,
+      text: fullText,
+      repoFiles,
+      extraReadDirs,
+      changedFiles,
+      changedFileMap,
+      allRepoFiles,
+      headCommit,
+      rawDiffText,
+      diffFlags: diffFlagsUsed,
+      inlineFullFiles: [...inlineFullRelSet],
+      unreadableFiles
+    };
+  }
+
+  const { patchPath, patchCapped } = writeRollingPatchFile(fullText);
+  const label = patchCapped ? `diff up to ${MAX_PATCH_CHARS} chars saved at` : 'FULL diff saved at';
+  const headText = `${fullText.slice(0, maxInlineChars)}\n\n... [truncated ${fullText.length - maxInlineChars} chars; ${label}: ${patchPath}]`;
+  return {
+    gitRoot: reportedGitRoot,
+    multiRepo,
+    truncated: true,
+    partial: hasPartialContent,
+    patchPath,
+    patchCapped,
+    text: headText,
+    repoFiles,
+    extraReadDirs,
+    changedFiles,
+    changedFileMap,
+    allRepoFiles,
+    headCommit,
+    rawDiffText,
+    diffFlags: diffFlagsUsed,
+    inlineFullFiles: [...inlineFullRelSet],
+    unreadableFiles
+  };
+}
+
+function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', promptTemplate = null } = {}) {
+  const readOnlyRule = 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call MCP/web tools, and NEVER spawn subagents — leave all fixes to the main agent.';
+  const depthRule = 'THOROUGH REVIEW: Read as many related files as needed to review thoroughly and accurately — inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests (batch `Read` calls in parallel for speed; skip lockfiles, `node_modules`, and build artifacts). Verify BOTH technical correctness (bugs, logic flaws, edge cases, security/data-loss risks, concurrency/race conditions, broken contracts/configs, missing tests) AND spec compliance against the Original User Request (if provided).';
+  const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
+  const criteriaBlock = promptTemplate?.text
+    ? [
+        '=== REVIEW CRITERIA (review-prompt.md) ===',
+        promptTemplate.text,
+        ...(/OK\s*—\s*no issues/i.test(promptTemplate.text) ? [] : ['', outputRule])
+      ]
+    : [depthRule, outputRule];
+  const contextBlocks = [];
+  if (taskNotes && userRequest) {
+    contextBlocks.push('=== REVIEW SCOPE / TASK NOTES ===', taskNotes, '', '=== ORIGINAL USER REQUEST ===', userRequest, '');
+  } else if (taskNotes || userRequest) {
+    contextBlocks.push('=== ORIGINAL USER REQUEST ===', taskNotes || userRequest, '');
+  }
+  if (changes.repoFiles) contextBlocks.push('=== REPO FILES ===', changes.repoFiles, '');
+  if (changes.truncated && changes.patchPath) {
+    return [
+      'Independent Reviewer: The changes exceeded the inline budget, so a summary + prefix are shown below and the full diff is saved in the patch file.',
+      `Read "${changes.patchPath}" and any related source/config/test files needed using Read/Grep/Glob.`,
+      readOnlyRule,
+      ...criteriaBlock,
+      '',
+      ...contextBlocks,
+      changes.text
+    ].join('\n');
+  }
+  if (changes.partial) {
+    return [
+      'Independent Reviewer: Changes are shown below (some oversized/omitted files were truncated or no diff was found). Use `Read`/`Grep`/`Glob` to inspect truncated/missing files and all related callers, schemas, configs, or tests.',
+      readOnlyRule,
+      ...criteriaBlock,
+      '',
+      ...contextBlocks,
+      changes.text
+    ].join('\n');
+  }
+  return [
+    'Independent Reviewer: ALL diff changes to review are provided inline below (100% complete).',
+    'Use `Read`/`Grep`/`Glob` whenever helpful to inspect surrounding code, related callers, manifests, schemas, configs, or tests before concluding.',
+    readOnlyRule,
+    ...criteriaBlock,
+    '',
+    ...contextBlocks,
+    changes.text
+  ].join('\n');
+}
+
+function resolveReadOnlyAgentName(cwd, gitRoot) {
+  const override = (process.env.REVIEW_GATE_AGENT || '').trim();
+  if (override) {
+    const lower = override.toLowerCase();
+    if (lower === 'none' || lower === 'off' || lower === '0' || lower === 'false') return '';
+    return SAFE_MODEL_RE.test(override) ? override : '';
+  }
+  const claudeConfigDir = (process.env.CLAUDE_CONFIG_DIR || '').trim() || path.join(os.homedir(), '.claude');
+  const candidates = [path.join(claudeConfigDir, 'agents')];
+  if (cwd) candidates.push(path.join(realPathOrResolve(cwd), '.claude', 'agents'));
+  if (gitRoot && realPathOrResolve(gitRoot) !== realPathOrResolve(cwd || process.cwd())) {
+    candidates.push(path.join(realPathOrResolve(gitRoot), '.claude', 'agents'));
+  }
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, `${DEFAULT_READONLY_AGENT}.md`))) {
+      return DEFAULT_READONLY_AGENT;
+    }
+  }
+  return '';
+}
+
+function quoteCmdArg(arg) {
+  if (arg === '') return '""';
+  let out = arg;
+  if (/[\s()^&|<>%"=,;]/.test(out)) out = `"${out.replace(/"/g, '\\"')}"`;
+  return out.replace(/%/g, '"^%"');
+}
+
+function hasCommand(bin) {
+  try {
+    execFileSync(process.platform === 'win32' ? 'where.exe' : 'which', [bin], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'ignore', 'ignore'],
+      windowsHide: true
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveCliBinary(bin) {
+  if (process.platform !== 'win32') return { resolved: bin, isCmdShim: false, isPs1: false };
+  let resolved = bin;
+  if (/[\\/]/.test(bin) && !/\.(?:exe|cmd|bat|ps1)$/i.test(bin)) {
+    for (const ext of ['.exe', '.cmd', '.bat', '.ps1']) {
+      if (fs.existsSync(`${bin}${ext}`)) { resolved = `${bin}${ext}`; break; }
+    }
+  } else if (!/[\\/]/.test(bin) && !/\.(?:exe|cmd|bat|ps1)$/i.test(bin)) {
+    try {
+      const out = execFileSync('where.exe', [bin], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      const candidates = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const preferred = candidates.find((c) => /\.exe$/i.test(c))
+        || candidates.find((c) => /\.(?:cmd|bat)$/i.test(c))
+        || candidates.find((c) => /\.ps1$/i.test(c))
+        || candidates[0];
+      if (preferred) resolved = preferred;
+    } catch {}
+  }
+  return { resolved, isCmdShim: /\.(?:cmd|bat)$/i.test(resolved), isPs1: /\.ps1$/i.test(resolved) };
+}
+
+function buildCliLaunch(target, args) {
+  if (target.isPs1) {
+    const psBin = hasCommand('pwsh') ? 'pwsh' : 'powershell.exe';
+    return { cmd: psBin, args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', target.resolved, ...args], verbatim: false };
+  }
+  if (target.isCmdShim) {
+    const cmdLine = [quoteCmdArg(target.resolved), ...args.map(quoteCmdArg)].join(' ');
+    return { cmd: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${cmdLine}"`], verbatim: true };
+  }
+  return { cmd: target.resolved, args, verbatim: false };
+}
+
+function killProcessTree(pid) {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try { spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore', timeout: 3000, windowsHide: true }); } catch {}
+    return;
+  }
+  try { process.kill(-pid, 'SIGTERM'); } catch {}
+  try { process.kill(-pid, 'SIGKILL'); } catch {}
+}
+
+function formatElapsed(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+}
+
+function summarizeTarget(input) {
+  if (!input || typeof input !== 'object') return '';
+  const raw = input.file_path || input.path || input.Path || input.pattern || input.glob || '';
+  if (!raw) return '';
+  const str = String(raw).replace(/\s+/g, ' ').trim();
+  return str.length <= 72 ? str : `${str.slice(0, 69)}...`;
+}
+
+function resolveHeartbeatMs() {
+  const raw = process.env.REVIEW_GATE_HEARTBEAT_MS;
+  if (raw === undefined || String(raw).trim() === '') return DEFAULT_HEARTBEAT_MS;
+  const parsed = Number(String(raw).trim());
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_HEARTBEAT_MS;
+  return Math.floor(parsed);
+}
+
+function computeLiveWorkspaceKey(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string') return '';
+  const resolved = realPathOrResolve(dirPath);
+  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return crypto.createHash('sha1').update(norm).digest('hex').slice(0, 12);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function trashFilesSafe(filePaths) {
+  const files = (filePaths || []).filter((p) => {
+    if (!p) return false;
+    try { return fs.lstatSync(p).isFile(); } catch { return false; }
+  });
+  if (files.length === 0) return;
+  if (process.platform === 'win32') {
+    runWindowsRecycleBin('file', files, 5000);
+    return;
+  }
+  if (process.platform === 'darwin') {
+    const trashDir = path.join(os.homedir(), '.Trash');
+    try { fs.mkdirSync(trashDir, { recursive: true }); } catch {}
+    for (const f of files) {
+      try { fs.renameSync(f, path.join(trashDir, `${path.basename(f)}.${Date.now()}`)); } catch {}
+    }
+    return;
+  }
+  for (const [cmd, args] of [['gio', ['trash', ...files]], ['trash-put', [...files]]]) {
+    try {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'ignore', 'ignore'] });
+      if (r.status === 0) return;
+    } catch {}
+  }
+  const xdgTrashFiles = path.join(
+    process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'),
+    'Trash',
+    'files'
+  );
+  try { fs.mkdirSync(xdgTrashFiles, { recursive: true }); } catch {}
+  for (const f of files) {
+    try { fs.renameSync(f, path.join(xdgTrashFiles, `${path.basename(f)}.${Date.now()}`)); } catch {}
+  }
+}
+
+function trashFileSafe(filePath) {
+  if (!filePath) return;
+  trashFilesSafe([filePath]);
+}
+
+function isOwnedRegularFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeLiveFileAtomic(filePath, body) {
+  let existingUnsafe = false;
+  try {
+    fs.lstatSync(filePath);
+    if (!isOwnedRegularFile(filePath)) existingUnsafe = true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') existingUnsafe = true;
+  }
+  if (existingUnsafe) {
+    return { ok: false, permanentError: true, failedTmpPath: '' };
+  }
+  const tmpPath = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  } catch {
+    return { ok: false, permanentError: false, failedTmpPath: '' };
+  }
+  let renamed = false;
+  let lastRenameErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      renamed = true;
+      break;
+    } catch (err) {
+      lastRenameErr = err;
+      if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 2) {
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15); } catch {}
+        continue;
+      }
+      break;
+    }
+  }
+  if (renamed) return { ok: true, permanentError: false, failedTmpPath: '' };
+
+  try { fs.writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+  let directOk = false;
+  let permanentError = ['EISDIR', 'ENOTDIR', 'EACCES', 'EROFS'].includes(lastRenameErr?.code);
+  if (process.platform === 'win32' && (lastRenameErr?.code === 'EPERM' || lastRenameErr?.code === 'EBUSY')) {
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isFile()) {
+        fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o600 });
+        directOk = true;
+      } else {
+        permanentError = true;
+      }
+    } catch (lstatErr) {
+      if (lstatErr?.code === 'ENOENT') {
+        try {
+          fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          directOk = true;
+        } catch {}
+      }
+    }
+  } else if (!permanentError) {
+    try {
+      if (!fs.lstatSync(filePath).isFile()) permanentError = true;
+    } catch {}
+  }
+  return { ok: directOk, permanentError, failedTmpPath: tmpPath };
+}
+
+function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '' } = {}) {
+  const targetFiles = [];
+  const seenKeys = new Set();
+  for (const dir of [cwd, gitRoot]) {
+    const key = computeLiveWorkspaceKey(dir);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    targetFiles.push(path.join(os.tmpdir(), `${prefix}-${key}.json`));
+  }
+  let finished = false;
+  let lastThrottledAt = 0;
+  const disabledTargets = new Set();
+  const pendingTrashTmpFiles = [];
+  const state = {
+    pid: process.pid,
+    cwd: cwd ? realPathOrResolve(cwd) : process.cwd(),
+    model: model || 'unknown',
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    reads: 0,
+    thinkingTokens: 0,
+    thinkingChars: 0,
+    outputTokens: 0,
+    lastActivity: 'starting',
+    lastThinking: '',
+    thinkingStep: '',
+    status: 'running',
+    finishedAt: null,
+    verdict: ''
+  };
+
+  const cleanup = () => {
+    if (pendingTrashTmpFiles.length === 0) return;
+    trashFilesSafe(pendingTrashTmpFiles.splice(0));
+  };
+
+  const writeSnapshot = (patch = {}) => {
+    if (targetFiles.length === 0) return;
+    const now = Date.now();
+    Object.assign(state, patch, { updatedAt: now });
+    const selfKey = String(process.pid);
+    for (const filePath of targetFiles) {
+      if (disabledTargets.has(filePath)) continue;
+      let runs = {};
+      try {
+        const st = fs.lstatSync(filePath);
+        const ownerOk = process.platform === 'win32' || typeof process.getuid !== 'function' || st.uid === process.getuid();
+        if (!st.isFile() || st.isSymbolicLink() || !ownerOk) {
+          disabledTargets.add(filePath);
+          continue;
+        }
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && parsed.runs && typeof parsed.runs === 'object' && !Array.isArray(parsed.runs)) {
+          for (const [k, entry] of Object.entries(parsed.runs)) {
+            if (!entry || typeof entry !== 'object' || k === selfKey) continue;
+            const pidNum = Number(entry.pid ?? k);
+            const isRun = entry.status === 'running';
+            const keepRunning = isRun && Number.isFinite(entry.updatedAt) && now - entry.updatedAt < LIVE_STALE_MS && isPidAlive(pidNum);
+            const keepDone = !isRun && (entry.status === 'done' || entry.status === 'error') && Number.isFinite(entry.finishedAt) && now - entry.finishedAt <= LIVE_FINISHED_TTL_MS;
+            if (keepRunning || keepDone) runs[k] = entry;
+          }
+        }
+      } catch {
+        runs = {};
+      }
+      runs[selfKey] = { ...state };
+      const res = writeLiveFileAtomic(filePath, `${JSON.stringify({ version: 1, runs })}\n`);
+      if (res.failedTmpPath) pendingTrashTmpFiles.push(res.failedTmpPath);
+      if (res.permanentError) disabledTargets.add(filePath);
+    }
+  };
+
+  return {
+    update(patch = {}) {
+      if (finished) return;
+      writeSnapshot(patch);
+    },
+    updateThrottled(patch = {}, minIntervalMs = 1000) {
+      if (finished) return;
+      const now = Date.now();
+      if (now - lastThrottledAt < minIntervalMs) return;
+      lastThrottledAt = now;
+      writeSnapshot(patch);
+    },
+    finish({ status = 'done', verdict = '', ...rest } = {}) {
+      if (finished) return;
+      finished = true;
+      writeSnapshot({ ...rest, status, finishedAt: Date.now(), verdict });
+      cleanup();
+    },
+    cleanup,
+    isFinished() {
+      return finished;
+    }
+  };
+}
+
+function summarizeReviewVerdict(parsedText) {
+  const trimmed = String(parsedText || '').trim();
+  if (!trimmed) return 'Empty output';
+  const countTag = (tag) => (trimmed.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
+  const critical = countTag('Critical');
+  const high = countTag('High');
+  const medium = countTag('Medium');
+  if (critical + high + medium > 0) {
+    return `Issues found (Critical: ${critical}, High: ${high}, Medium: ${medium})`;
+  }
+  if (/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(trimmed)) return 'OK — no issues';
+  return 'Review feedback returned';
+}
+
+function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, liveTracker = null }) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let stalled = false;
+    let sawTerminal = false;
+    let sawJson = false;
+    let finalResponse = null;
+    let finalError = '';
+    const assistantTextByMsgId = new Map();
+    let lastAssistantText = '';
+    let lastNonEmptyStreamDelta = '';
+    let streamDeltaTextBlocks = [];
+    let textUpdateSeq = 0;
+    let lastAssistantTextSeq = 0;
+    let lastStreamDeltaSeq = 0;
+    let rawFallback = '';
+    let stderr = '';
+    let lineBuf = '';
+    let hardTimer = null;
+    let stallTimer = null;
+    let resultKillTimer = null;
+    let heartbeatTimer = null;
+    let liveTickTimer = null;
+    const startTime = Date.now();
+    let readCount = 0;
+    let totalThinkingChars = 0;
+    let totalOutputTokens = 0;
+    const outputTokensByMsgId = new Map();
+    let anonymousOutputTokens = 0;
+    let resultOutputTokens = 0;
+    const recomputeOutputTokens = () => {
+      if (resultOutputTokens > 0) {
+        totalOutputTokens = resultOutputTokens;
+        return;
+      }
+      let sum = anonymousOutputTokens;
+      for (const v of outputTokensByMsgId.values()) sum += v;
+      totalOutputTokens = sum;
+    };
+    let lastActivity = 'initializing';
+    let lastThinkEmitAt = 0;
+    let thinkBuf = '';
+    let emittedInit = false;
+    let currentStreamMsgId = '';
+    let streamedThinkingInMsg = false;
+    const streamedThinkingMsgIds = new Set();
+    const seenToolUseIds = new Set();
+
+    const emitProgress = (msg) => {
+      if (quiet) return;
+      try { process.stderr.write(`[Review Gate] ${msg}\n`); } catch {}
+    };
+
+    const emitThinkingExcerpt = (text) => {
+      const clean = String(text || '').replace(/\s+/g, ' ').trim();
+      if (clean.length < 4) return;
+      lastThinkEmitAt = Date.now();
+      emitProgress(`[${formatElapsed(lastThinkEmitAt - startTime)}] Thinking: ${clean.length > 200 ? `${clean.slice(0, 197)}...` : clean}`);
+      liveTracker?.update({
+        lastActivity: 'thinking',
+        lastThinking: clean.length > 220 ? `${clean.slice(0, 217)}...` : clean,
+        reads: readCount,
+        thinkingChars: totalThinkingChars,
+        outputTokens: totalOutputTokens
+      });
+    };
+
+    const flushThinking = (minLen = 4) => {
+      const clean = thinkBuf.replace(/\s+/g, ' ').trim();
+      if (clean.length < minLen) return;
+      thinkBuf = '';
+      emitThinkingExcerpt(clean);
+    };
+
+    const pushThinking = (chunk) => {
+      if (typeof chunk !== 'string' || !chunk) return;
+      lastActivity = 'thinking';
+      thinkBuf += chunk;
+      if (thinkBuf.length > 1024) thinkBuf = thinkBuf.slice(-1024);
+      const clean = thinkBuf.replace(/\s+/g, ' ').trim();
+      const now = Date.now();
+      const shouldFlush = (lastThinkEmitAt === 0 && (clean.length >= 40 || (thinkBuf.includes('\n') && clean.length >= 12)))
+        || (lastThinkEmitAt > 0 && now - lastThinkEmitAt >= 3000 && clean.length >= 12);
+      if (shouldFlush) flushThinking(12);
+    };
+
+    const stallInfo = stallTimeoutMs > 0 ? `, stall: ${Math.round(stallTimeoutMs / 1000)}s` : '';
+    emitProgress(`Starting Claude read-only review (model: ${model}, agent: ${agentName || 'plan'}, timeout: ${Math.round(timeoutMs / 1000)}s${stallInfo})...`);
+    liveTracker?.update({
+      status: 'running',
+      lastActivity: 'starting',
+      reads: 0,
+      thinkingChars: 0,
+      outputTokens: 0
+    });
+
+    const child = spawn(launch.cmd, launch.args, {
+      cwd,
+      env: {
+        ...process.env,
+        REVIEW_GATE_SKIP: '1',
+        REVIEW_GATE_READONLY: '1',
+        MEMORIX_GATE_ENABLED: '0'
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+      detached: process.platform !== 'win32',
+      windowsVerbatimArguments: launch.verbatim,
+      windowsHide: true
+    });
+
+    const bumpProgress = () => {
+      if (settled || sawTerminal || !(stallTimeoutMs > 0)) return;
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        if (settled || sawTerminal) return;
+        stalled = true;
+        timedOut = true;
+        killProcessTree(child.pid);
+        finish(1);
+      }, stallTimeoutMs);
+      stallTimer.unref?.();
+    };
+    bumpProgress();
+
+    if (liveTracker) {
+      liveTickTimer = setInterval(() => {
+        liveTracker.update({
+          reads: readCount,
+          thinkingChars: totalThinkingChars,
+          outputTokens: totalOutputTokens,
+          lastActivity
+        });
+      }, LIVE_TICK_MS);
+      liveTickTimer.unref?.();
+    }
+
+    if (heartbeatMs > 0) {
+      heartbeatTimer = setInterval(() => {
+        const thinkSuffix = totalThinkingChars > 0 ? `, thinking: ${totalThinkingChars} chars` : '';
+        emitProgress(`[${formatElapsed(Date.now() - startTime)}] Still reviewing (model: ${model}, reads: ${readCount}${thinkSuffix}, last: ${lastActivity})...`);
+      }, heartbeatMs);
+      heartbeatTimer.unref?.();
+    }
+
+    const finish = (status, error = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      clearTimeout(stallTimer);
+      clearTimeout(resultKillTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      if (liveTickTimer) clearInterval(liveTickTimer);
+      try { child.stdout?.destroy(); } catch {}
+      try { child.stderr?.destroy(); } catch {}
+      flushThinking(4);
+      const elapsed = formatElapsed(Date.now() - startTime);
+      emitProgress(
+        stalled
+          ? `[${elapsed}] Stalled (no progress for ${Math.round(stallTimeoutMs / 1000)}s; reads: ${readCount})`
+          : (timedOut
+            ? `[${elapsed}] Timed out after ${Math.round(timeoutMs / 1000)}s (reads: ${readCount})`
+            : `[${elapsed}] Done (reads: ${readCount}, output: ${totalOutputTokens} tok, thinking: ${totalThinkingChars} chars)`)
+      );
+      const aText = lastAssistantText.trim() ? lastAssistantText : '';
+      const curDelta = streamDeltaTextBlocks.join('');
+      const dText = curDelta.trim() ? curDelta : lastNonEmptyStreamDelta;
+      const streamedText = (dText && (!aText || lastStreamDeltaSeq > lastAssistantTextSeq))
+        ? dText
+        : (aText || dText);
+      const parsedText = sawJson
+        ? (finalResponse && finalResponse.trim() ? finalResponse : streamedText)
+        : rawFallback;
+      resolve({
+        status,
+        parsedText,
+        parsedError: finalError,
+        stderr,
+        error,
+        timedOut,
+        stalled,
+        reads: readCount,
+        thinkingChars: totalThinkingChars,
+        outputTokens: totalOutputTokens,
+        sessionId
+      });
+    };
+
+    let sessionId = '';
+    const inspectLine = (rawLine) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (!obj || typeof obj !== 'object') return;
+        sawJson = true;
+        if (!sessionId && (typeof obj.session_id === 'string' || typeof obj.sessionId === 'string')) {
+          const cand = String(obj.session_id || obj.sessionId || '').trim();
+          if (cand) sessionId = cand;
+        }
+        if (obj.type === 'system' && obj.subtype === 'init') {
+          lastActivity = 'analyzing / thinking';
+          const resolvedModel = obj.model || model || 'unknown';
+          liveTracker?.update({ model: resolvedModel, lastActivity });
+          if (!emittedInit) {
+            emittedInit = true;
+            emitProgress(`[${formatElapsed(Date.now() - startTime)}] Connected (model: ${resolvedModel}) — model is analyzing...`);
+          }
+        } else if (obj.type === 'assistant') {
+          const msgId = obj.message?.id || obj.uuid || '';
+          const alreadyStreamed = msgId ? streamedThinkingMsgIds.has(msgId) : streamedThinkingInMsg;
+          const blocks = obj.message?.content || obj.content;
+          if (Array.isArray(blocks)) {
+            const msgTexts = [];
+            for (const block of blocks) {
+              if (!block || typeof block !== 'object') continue;
+              if (block.type === 'thinking' || block.type === 'reasoning') {
+                const thinkText = typeof block.thinking === 'string'
+                  ? block.thinking
+                  : (typeof block.text === 'string' ? block.text : '');
+                if (thinkText && !alreadyStreamed) {
+                  if (msgId) streamedThinkingMsgIds.add(msgId);
+                  totalThinkingChars += thinkText.length;
+                  lastActivity = 'thinking';
+                  emitThinkingExcerpt(thinkText);
+                }
+              } else if (block.type === 'tool_use') {
+                const toolId = block.id || '';
+                if (!toolId || !seenToolUseIds.has(toolId)) {
+                  if (toolId) seenToolUseIds.add(toolId);
+                  flushThinking(4);
+                  readCount += 1;
+                  const target = summarizeTarget(block.input);
+                  lastActivity = target ? `${block.name || 'tool'} ${target}` : (block.name || 'tool');
+                  emitProgress(`[${formatElapsed(Date.now() - startTime)}] ${lastActivity}`);
+                  liveTracker?.update({
+                    reads: readCount,
+                    lastActivity,
+                    thinkingChars: totalThinkingChars,
+                    outputTokens: totalOutputTokens
+                  });
+                }
+              } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+                flushThinking(4);
+                msgTexts.push(block.text);
+                const wasWriting = lastActivity === 'writing review';
+                lastActivity = 'writing review';
+                if (!wasWriting) liveTracker?.update({ lastActivity });
+                else liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
+              }
+            }
+            if (msgTexts.length > 0) {
+              const joinedMsg = msgTexts.join('');
+              if (joinedMsg.trim()) {
+                if (msgId) {
+                  const prev = assistantTextByMsgId.get(msgId) || '';
+                  const merged = !prev
+                    ? joinedMsg
+                    : (joinedMsg.startsWith(prev)
+                      ? joinedMsg
+                      : (prev.endsWith(joinedMsg) ? prev : `${prev}${joinedMsg}`));
+                  assistantTextByMsgId.set(msgId, merged);
+                  lastAssistantText = merged;
+                  lastAssistantTextSeq = ++textUpdateSeq;
+                } else {
+                  lastAssistantText = joinedMsg;
+                  lastAssistantTextSeq = ++textUpdateSeq;
+                }
+              }
+            }
+          }
+          if (!msgId) streamedThinkingInMsg = false;
+          if (obj.message?.usage?.output_tokens) {
+            const outTok = Number(obj.message.usage.output_tokens) || 0;
+            if (outTok > 0) {
+              if (msgId) {
+                outputTokensByMsgId.set(msgId, Math.max(outputTokensByMsgId.get(msgId) || 0, outTok));
+              } else {
+                anonymousOutputTokens += outTok;
+              }
+              recomputeOutputTokens();
+            }
+          }
+        } else if (obj.type === 'stream_event') {
+          const ev = obj.event || {};
+          if (ev.type === 'message_start') {
+            if (streamDeltaTextBlocks.length > 0) {
+              const flushedDelta = streamDeltaTextBlocks.join('');
+              if (flushedDelta.trim()) lastNonEmptyStreamDelta = flushedDelta;
+              streamDeltaTextBlocks = [];
+            }
+            currentStreamMsgId = ev.message?.id || '';
+            streamedThinkingInMsg = false;
+          } else if (ev.type === 'content_block_start') {
+            const cbType = ev.content_block?.type;
+            if (cbType === 'thinking' || cbType === 'redacted_thinking') {
+              lastActivity = 'thinking';
+            }
+          } else if (ev.type === 'content_block_delta') {
+            const delta = ev.delta || {};
+            if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
+              if (currentStreamMsgId) streamedThinkingMsgIds.add(currentStreamMsgId);
+              streamedThinkingInMsg = true;
+              totalThinkingChars += delta.thinking.length;
+              pushThinking(delta.thinking);
+            } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+              flushThinking(4);
+              streamDeltaTextBlocks.push(delta.text);
+              if (delta.text.trim()) lastStreamDeltaSeq = ++textUpdateSeq;
+              const wasWriting = lastActivity === 'writing review';
+              lastActivity = 'writing review';
+              if (!wasWriting) liveTracker?.update({ lastActivity });
+              else liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
+            }
+          } else if (ev.type === 'content_block_stop') {
+            flushThinking(4);
+          }
+        } else if (obj.type === 'result') {
+          flushThinking(4);
+          if (obj.usage?.output_tokens) {
+            resultOutputTokens = Number(obj.usage.output_tokens) || 0;
+            recomputeOutputTokens();
+          }
+          if (obj.is_error || obj.error) {
+            const errVal = obj.error || obj.errors || obj.result || 'claude returned error result';
+            finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+          } else if (typeof obj.result === 'string') {
+            finalResponse = obj.result;
+          }
+          sawTerminal = true;
+          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          if (!resultKillTimer) {
+            resultKillTimer = setTimeout(() => { killProcessTree(child.pid); finish(0); }, 1500);
+            resultKillTimer.unref();
+          }
+        } else if (obj.type === 'error' || (!obj.type && obj.error)) {
+          flushThinking(4);
+          const errVal = obj.error || obj.message || 'claude stream error';
+          finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+          sawTerminal = true;
+          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          if (!resultKillTimer) {
+            resultKillTimer = setTimeout(() => { killProcessTree(child.pid); finish(0); }, 1500);
+            resultKillTimer.unref();
+          }
+        }
+      } catch {
+        if (!sawJson && rawFallback.length < 256 * 1024) rawFallback += `${rawLine}\n`;
+      }
+    };
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (chunk && chunk.length > 0) bumpProgress();
+      lineBuf += chunk;
+      let nlIdx;
+      while ((nlIdx = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nlIdx);
+        lineBuf = lineBuf.slice(nlIdx + 1);
+        inspectLine(line);
+      }
+    });
+
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (chunk && chunk.length > 0) bumpProgress();
+      if (stderr.length < 1024 * 1024) stderr += chunk.slice(0, 1024 * 1024 - stderr.length);
+    });
+
+    child.on('error', (err) => finish(1, err));
+    child.on('close', (code) => {
+      if (lineBuf.trim()) inspectLine(lineBuf);
+      finish(sawTerminal && !timedOut ? 0 : (code ?? 1));
+    });
+
+    hardTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child.pid);
+      finish(1);
+    }, timeoutMs);
+    hardTimer.unref();
+
+    try {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    } catch {}
+  });
+}
+
+async function runCliReview(opts) {
+  const rawModel = (opts.hasModelFlag ? opts.model : (loadConfig().model || 'inherit')).trim();
+  if (!isValidConfiguredModel(rawModel)) {
+    process.stderr.write(`[Review Gate] Invalid model for --run: "${rawModel}"\n`);
+    process.exitCode = 2;
+    return;
+  }
+  let packetData = null;
+  let resolvedPacketPath = null;
+  let packetToCleanup = null;
+  if (opts.hasPacketFlag) {
+    if (opts.hasInvalidPacketFlag || !opts.packet) {
+      process.stderr.write('[Review Gate] Missing --packet path\n');
+      process.exitCode = 2;
+      return;
+    }
+    const loadedPkt = loadReviewPacket(opts.packet);
+    if (!loadedPkt.ok) {
+      process.stderr.write(`[Review Gate] ${loadedPkt.error}\n`);
+      process.exitCode = 2;
+      return;
+    }
+    packetData = loadedPkt.data;
+    resolvedPacketPath = loadedPkt.resolvedPath;
+    if (packetData.autoCleanup && isManagedPacketFile(resolvedPacketPath)) {
+      packetToCleanup = resolvedPacketPath;
+    }
+  }
+
+  let changes = null;
+  let liveTracker = null;
+  const extraTempPatchPaths = [];
+
+  try {
+    const effectiveCwd = opts.hasCwdFlag ? opts.cwd : (packetData?.cwd || opts.cwd);
+    const effectiveTranscript = opts.transcript || packetData?.transcriptPath || '';
+    const packetBaseDir = packetData?.cwd || effectiveCwd;
+    const resolvedPacketFiles = (packetData?.files || []).map((f) => (
+      path.isAbsolute(f) ? f : path.resolve(packetBaseDir, f)
+    ));
+    const effectiveFiles = [...resolvedPacketFiles, ...(opts.files || [])];
+
+    let taskFileText = '';
+    let resolvedTaskFilePath = null;
+    if (opts.hasTaskFileFlag) {
+      if (opts.hasInvalidTaskFileFlag || !opts.taskFile) {
+        process.stderr.write('[Review Gate] Missing --task-file path\n');
+        process.exitCode = 2;
+        return;
+      }
+      const loadedTask = loadTaskFile(opts.taskFile, effectiveCwd);
+      if (!loadedTask.ok) {
+        process.stderr.write(`[Review Gate] ${loadedTask.error}\n`);
+        process.exitCode = 2;
+        return;
+      }
+      taskFileText = loadedTask.text;
+      resolvedTaskFilePath = loadedTask.resolvedPath;
+    }
+
+    const accel = await getAccel();
+    changes = collectChanges({
+      cwd: effectiveCwd,
+      files: effectiveFiles,
+      maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS,
+      accel
+    });
+  const transcriptUserRequest = (packetData?.userRequest || extractUserContext(effectiveTranscript) || '').trim();
+  const explicitNotes = [opts.task, taskFileText, packetData?.task, (process.env.REVIEW_GATE_TASK || '').trim()]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .join('\n\n')
+    .trim();
+  const useSeparateTaskNotes = Boolean(explicitNotes && transcriptUserRequest);
+  const userRequest = useSeparateTaskNotes
+    ? transcriptUserRequest
+    : (explicitNotes || transcriptUserRequest || '').trim();
+  const taskNotes = useSeparateTaskNotes ? explicitNotes : '';
+  const promptTemplate = loadReviewPromptTemplate();
+  const agentName = resolveReadOnlyAgentName(effectiveCwd, changes.gitRoot);
+  const runPrechecks = !opts.noPrecheck && process.env.REVIEW_GATE_NO_PRECHECK !== '1' && process.env.REVIEW_GATE_NO_PRECHECK !== 'true';
+  const prechecks = runPrechecks
+    ? accel.runLocalStaticPrechecks({
+        cwd: effectiveCwd,
+        gitRoot: changes.gitRoot,
+        files: changes.changedFiles,
+        fileMap: changes.changedFileMap,
+        diffText: changes.rawDiffText
+      })
+    : null;
+  const scopeKey = accel.normalizeScopeKey(effectiveFiles, effectiveCwd);
+  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: 'claude' });
+  const useCache = !opts.noCache && process.env.REVIEW_GATE_NO_CACHE !== '1' && process.env.REVIEW_GATE_NO_CACHE !== 'true';
+  const forceFull = opts.full || process.env.REVIEW_GATE_FULL === '1' || process.env.REVIEW_GATE_FULL === 'true';
+  const resetCkpt = opts.resetCheckpoint || process.env.REVIEW_GATE_RESET_CHECKPOINT === '1' || process.env.REVIEW_GATE_RESET_CHECKPOINT === 'true';
+  const priorCkpt = accel.resolvePriorCheckpoint({
+    cwd: effectiveCwd,
+    gitRoot: changes.gitRoot,
+    runner: 'claude',
+    scopeKey,
+    currentFiles: changes.changedFiles,
+    useCache,
+    resetCheckpoint: resetCkpt
+  });
+  const currentSnapshots = accel.buildFileSnapshots({
+    cwd: effectiveCwd,
+    gitRoot: changes.gitRoot,
+    files: changes.changedFiles,
+    fileMap: changes.changedFileMap
+  });
+  const rawDiffTrim = String(changes.rawDiffText || '').trim();
+  const totalDiffLines = rawDiffTrim
+    ? rawDiffTrim.split(/\r?\n/).length
+    : Object.values(currentSnapshots).reduce((sum, s) => sum + (s?.lines || 0), 0);
+  const incrementalPlan = accel.evaluateIncrementalPlan({
+    checkpoint: priorCkpt,
+    headCommit: changes.headCommit,
+    model: rawModel,
+    currentSnapshots,
+    totalDiffLines,
+    forceFull,
+    resetCheckpoint: resetCkpt,
+    multiRepo: Boolean(changes.multiRepo)
+  });
+  const prepackedTargets = (incrementalPlan.mode === 'incremental' && incrementalPlan.changedSincePrev.length > 0)
+    ? incrementalPlan.changedSincePrev
+    : changes.changedFiles;
+  const prepackedContext = accel.collectPrepackedContext({
+    cwd: effectiveCwd,
+    gitRoot: changes.gitRoot,
+    changedFiles: prepackedTargets,
+    fileMap: changes.changedFileMap,
+    repoFilesList: changes.allRepoFiles,
+    skipRelSet: new Set(changes.inlineFullFiles || [])
+  });
+  const wantContinue = opts.cont || process.env.REVIEW_GATE_CONTINUE === '1' || process.env.REVIEW_GATE_CONTINUE === 'true';
+  const prevSessionId = (wantContinue && incrementalPlan.mode === 'incremental' && priorCkpt?.sessionId && /^[A-Za-z0-9_-]{4,128}$/.test(String(priorCkpt.sessionId)))
+    ? String(priorCkpt.sessionId)
+    : '';
+  const shardPlan = accel.planReviewShards({
+    changedFiles: changes.changedFiles,
+    diffLength: (changes.text || '').length,
+    forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
+    isContinue: Boolean(prevSessionId),
+    isIncremental: incrementalPlan.mode === 'incremental'
+  });
+  const keepMcp = process.env.REVIEW_GATE_KEEP_MCP === '1' || process.env.REVIEW_GATE_KEEP_MCP === 'true';
+  const prompt = accel.buildDeterministicReviewPrompt(changes, {
+    userRequest,
+    taskNotes,
+    promptTemplate,
+    prechecks,
+    incrementalPlan,
+    prepackedContext
+  });
+
+  if (opts.dryRun) {
+    process.stdout.write(`${JSON.stringify({
+      model: rawModel,
+      agent: agentName || null,
+      cwd: path.resolve(effectiveCwd),
+      gitRoot: changes.gitRoot,
+      truncated: changes.truncated,
+      patchPath: changes.patchPath,
+      packetPath: resolvedPacketPath,
+      taskFilePath: resolvedTaskFilePath,
+      promptTemplatePath: promptTemplate.path,
+      extraReadDirs: changes.extraReadDirs,
+      hasUserRequest: Boolean(userRequest),
+      hasTaskNotes: Boolean(taskNotes),
+      readOnly: true,
+      timeoutSec: DEFAULT_TIMEOUT_SEC,
+      promptChars: prompt.length,
+      accel: {
+        diffFlags: changes.diffFlags || ['--unified=3'],
+        prepackedFiles: prepackedContext.prepackedFiles,
+        prepackedOmitted: prepackedContext.omittedCount,
+        mode: incrementalPlan.mode,
+        round: incrementalPlan.round,
+        fallbackReason: incrementalPlan.fallbackReason || null,
+        precheckWarnings: prechecks?.warnings?.length || 0,
+        precheckFailures: prechecks?.failures?.length || 0,
+        sharded: shardPlan.enabled,
+        shardCount: shardPlan.shards.length,
+        continueSessionId: prevSessionId || null,
+        strictMcpConfig: !keepMcp
+      },
+      prompt
+    })}\n`);
+    return;
+  }
+
+  if (!opts.dryRun && changes.unreadableFiles?.length > 0 && !rawDiffTrim && (changes.changedFiles.length === 0 || changes.unreadableFiles.length >= changes.changedFiles.length)) {
+    process.stderr.write(`[Review Gate] Cannot run review: all target file(s) unreadable (${changes.unreadableFiles.join(', ')})\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const claudeBin = process.env.REVIEW_GATE_CLAUDE_BIN || 'claude';
+  const target = resolveCliBinary(claudeBin);
+  const rawTimeout = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
+  const timeoutMs = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_TIMEOUT_MS;
+  const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
+  const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
+  const runStartedAt = Date.now();
+  liveTracker = createLiveStatusTracker({
+    prefix: LIVE_STATUS_PREFIX,
+    cwd: effectiveCwd,
+    gitRoot: changes.gitRoot,
+    model: rawModel
+  });
+
+  const isClaudeResultFailed = (r) => Boolean(
+    !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim()
+  );
+
+  const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
+    const execPass = async (sid) => {
+      const claudeArgs = [
+        '--print',
+        '--tools', 'Read,Grep,Glob',
+        '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task',
+        '--permission-mode', 'plan',
+        '--output-format', 'stream-json',
+        '--include-partial-messages',
+        '--verbose'
+      ];
+      if (!keepMcp) claudeArgs.push('--strict-mcp-config');
+      if (sid) claudeArgs.push('--resume', sid);
+      else if (!(wantContinue && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
+      if (agentName) claudeArgs.push('--agent', agentName);
+      const addDirs = new Set();
+      if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
+      for (const d of passExtraReadDirs || []) addDirs.add(d);
+      if (addDirs.size > 0) claudeArgs.push('--add-dir', ...addDirs);
+      if (rawModel !== 'inherit') claudeArgs.push('--model', rawModel);
+      return spawnClaudeReview(buildCliLaunch(target, claudeArgs), {
+        cwd: effectiveCwd,
+        input: passPrompt,
+        timeoutMs,
+        stallTimeoutMs,
+        model: rawModel,
+        agentName,
+        heartbeatMs: resolveHeartbeatMs(),
+        quiet,
+        liveTracker: passTracker
+      });
+    };
+    let passRes = await execPass(resumeId);
+    if (resumeId && isClaudeResultFailed(passRes)) {
+      if (!quiet) process.stderr.write('[Review Gate] Claude session --continue failed; falling back to fresh review...\n');
+      passRes = await execPass('');
+    }
+    return passRes;
+  };
+
+  {
+    let res;
+    if (shardPlan.enabled) {
+      if (!quiet) {
+        process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
+      }
+      const passStats = new Map();
+      const buildAggPassStats = (passKey, patch = {}, prev = {}) => {
+        const next = { ...prev, ...patch };
+        passStats.set(passKey, next);
+        const agg = {
+          reads: 0,
+          thinkingChars: 0,
+          outputTokens: 0,
+          lastActivity: next.lastActivity || prev.lastActivity
+        };
+        if (next.lastThinking !== undefined) agg.lastThinking = next.lastThinking;
+        if (next.thinkingStep !== undefined) agg.thinkingStep = next.thinkingStep;
+        if (next.model !== undefined) agg.model = next.model;
+        for (const st of passStats.values()) {
+          agg.reads += st.reads || 0;
+          agg.thinkingChars += st.thinkingChars || 0;
+          agg.outputTokens += st.outputTokens || 0;
+        }
+        return agg;
+      };
+      const createPassTracker = (passKey) => ({
+        update(patch = {}) {
+          const prev = passStats.get(passKey) || { reads: 0, thinkingChars: 0, outputTokens: 0, lastActivity: '' };
+          liveTracker.update(buildAggPassStats(passKey, patch, prev));
+        },
+        updateThrottled(patch = {}, minIntervalMs = 1000) {
+          const prev = passStats.get(passKey) || { reads: 0, thinkingChars: 0, outputTokens: 0, lastActivity: '' };
+          liveTracker.updateThrottled(buildAggPassStats(passKey, patch, prev), minIntervalMs);
+        },
+        finish() {}
+      });
+      const shardQueue = [...shardPlan.shards];
+      const shardOutputs = new Array(shardPlan.shards.length);
+      const concurrency = Math.min(3, shardQueue.length);
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (shardQueue.length > 0) {
+          const shard = shardQueue.shift();
+          if (!shard) break;
+          const shardIdx = shardPlan.shards.indexOf(shard);
+          const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
+          const shardChanges = collectChanges({
+            cwd: effectiveCwd,
+            files: shardRealFiles,
+            maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS,
+            accel
+          });
+          if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+          const shardPrepacked = accel.collectPrepackedContext({
+            cwd: effectiveCwd,
+            gitRoot: shardChanges.gitRoot,
+            changedFiles: shardChanges.changedFiles,
+            fileMap: shardChanges.changedFileMap,
+            repoFilesList: shardChanges.allRepoFiles,
+            skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+          });
+          const shardPrechecks = runPrechecks
+            ? accel.runLocalStaticPrechecks({
+                cwd: effectiveCwd,
+                gitRoot: shardChanges.gitRoot,
+                files: shardChanges.changedFiles,
+                fileMap: shardChanges.changedFileMap,
+                diffText: shardChanges.rawDiffText
+              })
+            : null;
+          const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
+            userRequest,
+            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}[Shard ${shard.id}: ${shard.label}]`,
+            promptTemplate,
+            prechecks: shardPrechecks,
+            incrementalPlan,
+            prepackedContext: shardPrepacked
+          });
+          const r = await runSingleClaudePass(shardPrompt, {
+            passPatchPath: shardChanges.patchPath,
+            passExtraReadDirs: shardChanges.extraReadDirs,
+            passTracker: createPassTracker(shard.id)
+          });
+          shardOutputs[shardIdx] = {
+            id: shard.id,
+            label: shard.label,
+            files: shard.files,
+            failed: isClaudeResultFailed(r),
+            text: r.parsedText,
+            error: r.parsedError || (r.stalled ? 'Stalled (no progress)' : (r.timedOut ? 'Timed out' : (r.error?.message || ''))),
+            raw: r
+          };
+        }
+      });
+      await Promise.all(workers);
+
+      const okShards = shardOutputs.filter((s) => s && !s.failed);
+      let synthRes = null;
+      if (okShards.length === shardOutputs.length && okShards.length > 1) {
+        const synthPrompt = accel.buildSynthesisPrompt({
+          allChangedFiles: changes.changedFiles,
+          shardReports: okShards,
+          userRequest,
+          taskNotes,
+          prechecks,
+          promptTemplate
+        });
+        synthRes = await runSingleClaudePass(synthPrompt, {
+          passPatchPath: null,
+          passTracker: createPassTracker('synthesis')
+        });
+      }
+      const synthFailed = synthRes ? isClaudeResultFailed(synthRes) : false;
+      const synthErr = synthRes
+        ? (synthRes.parsedError || (synthRes.stalled ? 'Stalled (no progress)' : (synthRes.timedOut ? 'Timed out' : (synthRes.error?.message || (synthRes.status !== 0 ? `exit ${synthRes.status}` : '')))))
+        : '';
+      const merged = accel.mergeShardResults(
+        shardOutputs,
+        synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
+      );
+      const allRawPasses = [...shardOutputs.map((s) => s?.raw), synthRes].filter(Boolean);
+      const firstFail = shardOutputs.find((s) => s?.failed)?.raw || (synthFailed ? synthRes : null);
+      res = {
+        status: merged.failed ? (firstFail?.status || 1) : 0,
+        parsedText: merged.text,
+        parsedError: merged.failed ? (firstFail?.parsedError || synthErr || 'One or more review shards failed') : '',
+        stderr: allRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n'),
+        error: merged.failed ? (firstFail?.error || null) : null,
+        timedOut: allRawPasses.some((r) => r?.timedOut),
+        stalled: allRawPasses.some((r) => r?.stalled),
+        reads: shardOutputs.reduce((sum, s) => sum + (s?.raw?.reads || 0), 0) + (synthRes?.reads || 0),
+        thinkingChars: shardOutputs.reduce((sum, s) => sum + (s?.raw?.thinkingChars || 0), 0) + (synthRes?.thinkingChars || 0),
+        outputTokens: shardOutputs.reduce((sum, s) => sum + (s?.raw?.outputTokens || 0), 0) + (synthRes?.outputTokens || 0),
+        sessionId: ''
+      };
+    } else {
+      res = await runSingleClaudePass(prompt, { resumeId: prevSessionId });
+    }
+    const emptyOutput = !res.parsedText || !res.parsedText.trim();
+    const failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    const verdict = res.stalled
+      ? 'Stalled'
+      : (res.timedOut
+        ? 'Timed out'
+        : (res.error
+          ? 'Launch failed'
+          : (res.status !== 0
+            ? `Error (exit ${res.status ?? 1})`
+            : (res.parsedError
+              ? 'Review error'
+              : (emptyOutput ? 'Empty output' : summarizeReviewVerdict(res.parsedText))))));
+    liveTracker.finish({
+      status: failed ? 'error' : 'done',
+      verdict,
+      reads: res.reads,
+      thinkingChars: res.thinkingChars,
+      outputTokens: res.outputTokens
+    });
+    const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
+    if (useCache && !hasUnreadableSnapshot) {
+      accel.saveCheckpoint(ckptPath, {
+        status: failed ? 'error' : 'done',
+        headCommit: changes.headCommit,
+        model: rawModel,
+        round: incrementalPlan.round,
+        verdict,
+        findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
+        sessionId: (!failed && wantContinue) ? (res.sessionId || '') : '',
+        files: currentSnapshots
+      });
+    }
+    const fallbackErrText = [res.parsedError, res.error?.message].filter(Boolean).join('\n').trim();
+    writePendingReviewReport({
+      cwd: effectiveCwd,
+      gitRoot: changes.gitRoot,
+      sessionId: String(packetData?.sessionId || '').trim(),
+      model: rawModel,
+      reads: res.reads,
+      durationSec: Math.round((Date.now() - runStartedAt) / 1000),
+      status: failed ? 'error' : 'done',
+      verdict,
+      text: (res.parsedText && res.parsedText.trim()) ? res.parsedText : fallbackErrText
+    });
+    if (res.parsedText) {
+      process.stdout.write(res.parsedText.endsWith('\n') ? res.parsedText : `${res.parsedText}\n`);
+      if (!quiet && !res.timedOut && !res.parsedError && !res.error && res.status === 0 && res.parsedText.trim()) {
+        process.stderr.write(`[Review Gate] Summary: ${summarizeReviewVerdict(res.parsedText)}\n`);
+      }
+    }
+    if (res.stderr) process.stderr.write(res.stderr);
+    if (res.parsedError) process.stderr.write(`${res.parsedError}\n`);
+    if (res.stalled) {
+      process.stderr.write(`[Review Gate] Stalled: no progress for ${stallTimeoutMs}ms\n`);
+      process.exitCode = 1;
+      return;
+    }
+    if (res.timedOut) {
+      process.stderr.write(`[Review Gate] Timed out after ${timeoutMs}ms\n`);
+      process.exitCode = 1;
+      return;
+    }
+    if (res.error) {
+      process.stderr.write(`[Review Gate] Failed to launch ${claudeBin}: ${res.error.message}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    if (emptyOutput && res.status === 0 && !res.parsedError) {
+      process.stderr.write('[Review Gate] Reviewer returned empty output\n');
+    }
+    process.exitCode = res.status !== 0 ? (res.status ?? 1) : ((res.parsedError || emptyOutput) ? 1 : 0);
+  }
+  } finally {
+    if (liveTracker && !liveTracker.isFinished()) {
+      liveTracker.finish({ status: 'error', verdict: 'Aborted' });
+    }
+    liveTracker?.cleanup?.();
+    if (!opts.dryRun) {
+      for (const pPath of [changes?.patchPath, ...extraTempPatchPaths]) {
+        if (!pPath) continue;
+        try {
+          if (fs.existsSync(pPath)) fs.writeFileSync(pPath, '', { encoding: 'utf8', mode: 0o600 });
+          trashDirSafe(path.dirname(pPath));
+        } catch {}
+      }
+    }
+    if (!opts.dryRun && packetToCleanup) {
+      try {
+        if (fs.existsSync(packetToCleanup)) fs.writeFileSync(packetToCleanup, '', { encoding: 'utf8', mode: 0o600 });
+        trashDirSafe(path.dirname(packetToCleanup));
+      } catch {}
+    }
+    if (!opts.dryRun) {
+      pruneStalePackets(getPacketTempRoot({ create: false }));
+    }
+  }
+}
+
+function writePendingReviewReport({ cwd = '', gitRoot = '', sessionId = '', model = '', reads = 0, durationSec = 0, status = 'done', verdict = '', text = '' } = {}) {
+  const now = Date.now();
+  const rawTrimmed = String(text || '').trim();
+  const entry = {
+    id: crypto.randomUUID(),
+    createdAt: now,
+    sessionId: String(sessionId || '').trim(),
+    cwd: cwd ? realPathOrResolve(cwd) : process.cwd(),
+    model: model || 'inherit',
+    reads: Number(reads) || 0,
+    durationSec: Number(durationSec) || 0,
+    status: status === 'error' ? 'error' : 'done',
+    verdict: String(verdict || '').trim() || 'Done',
+    truncated: rawTrimmed.length > MAX_REPORT_TEXT_CHARS,
+    text: rawTrimmed.slice(0, MAX_REPORT_TEXT_CHARS)
+  };
+  const seenKeys = new Set();
+  for (const dir of [cwd, gitRoot]) {
+    const key = computeLiveWorkspaceKey(dir);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
+    let reports = [];
+    try {
+      if (isOwnedRegularFile(reportPath)) {
+        const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+        const existingList = Array.isArray(parsed?.reports) ? parsed.reports : (parsed?.report ? [parsed.report] : []);
+        reports = existingList.filter((r) => r && typeof r === 'object' && r.id && Number.isFinite(r.createdAt) && now - r.createdAt <= REPORT_TTL_MS);
+      }
+    } catch {}
+    reports.push(entry);
+    if (reports.length > 5) reports = reports.slice(-5);
+    const res = writeLiveFileAtomic(reportPath, `${JSON.stringify({ version: 1, reports })}\n`);
+    if (res.failedTmpPath) trashFileSafe(res.failedTmpPath);
+  }
+}
+
+function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matchText = '' } = {}) {
+  const dirs = [];
+  const cache = new Map();
+  for (const d of dirsInput) {
+    if (!d) continue;
+    dirs.push(d);
+    const gr = findGitRootCached(d, cache);
+    if (gr) dirs.push(gr);
+  }
+  const now = Date.now();
+  const normSession = String(sessionId || '').trim();
+  const normMatch = String(matchText || '').trim();
+  let chosen = null;
+  let chosenScore = -1;
+  const candidateFiles = [];
+  const seenKeys = new Set();
+  for (const dir of dirs) {
+    const key = computeLiveWorkspaceKey(dir);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
+    candidateFiles.push(reportPath);
+    try {
+      if (!isOwnedRegularFile(reportPath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+      const list = Array.isArray(parsed?.reports) ? parsed.reports : (parsed?.report ? [parsed.report] : []);
+      for (const r of list) {
+        if (!r || r.consumed === true || !Number.isFinite(r.createdAt) || now - r.createdAt > REPORT_TTL_MS) continue;
+        const rSid = String(r.sessionId || '').trim();
+        if (normSession && rSid && rSid !== normSession) continue;
+        const exactSession = Boolean(normSession && rSid && rSid === normSession);
+        if (normMatch && !exactSession) {
+          if (rSid) continue;
+          const rText = String(r.text || '').trim();
+          const clippedMatch = normMatch.slice(0, MAX_REPORT_TEXT_CHARS);
+          if (!rText || (rText !== clippedMatch && !normMatch.startsWith(rText))) continue;
+        }
+        const score = exactSession ? 2 : (rSid ? 0 : 1);
+        if (!chosen || score > chosenScore || (score === chosenScore && r.createdAt > chosen.createdAt)) {
+          chosen = r;
+          chosenScore = score;
+        }
+      }
+    } catch {}
+  }
+  if (chosen) {
+    for (const reportPath of candidateFiles) {
+      try {
+        if (!isOwnedRegularFile(reportPath)) continue;
+        const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+        const list = Array.isArray(parsed?.reports) ? parsed.reports : (parsed?.report ? [parsed.report] : []);
+        let changed = false;
+        for (const r of list) {
+          if (r && r.id === chosen.id && r.consumed !== true) {
+            r.consumed = true;
+            changed = true;
+          }
+        }
+        if (changed) {
+          const res = writeLiveFileAtomic(reportPath, `${JSON.stringify({ version: 1, reports: list })}\n`);
+          if (res.failedTmpPath) trashFileSafe(res.failedTmpPath);
+        }
+      } catch {}
+    }
+  }
+  return chosen;
+}
+
+function extractToolResponseText(resp, { includeStderr = true } = {}) {
+  if (typeof resp === 'string') return resp;
+  if (Array.isArray(resp)) {
+    return resp.map((x) => extractToolResponseText(x, { includeStderr })).filter((s) => s.trim()).join('\n');
+  }
+  if (resp && typeof resp === 'object') {
+    const keys = includeStderr
+      ? [resp.stdout, resp.content, resp.output, resp.result, resp.text, resp.stderr]
+      : [resp.stdout, resp.content, resp.output, resp.result, resp.text];
+    for (const val of keys) {
+      if (val !== undefined) {
+        const txt = extractToolResponseText(val, { includeStderr });
+        if (txt.trim()) return txt;
+      }
+    }
+  }
+  return '';
+}
+
+function isExplicitReviewSubagent(toolInput) {
+  const subType = String(toolInput?.subagent_type || '').trim().toLowerCase();
+  if (subType === 'advisor-readonly') return true;
+  if (!READONLY_SUBAGENT_TYPES.has(subType)) return false;
+  const desc = `${String(toolInput?.description || '')}\n${String(toolInput?.prompt || '')}`;
+  return /\b(?:independent reviewer|review-gate|advisor-readonly|ok\s*—\s*no issues)\b/i.test(desc);
+}
+
+function formatPostToolReviewMessage(rawText, pendingReport = null) {
+  const trimmedRaw = String(rawText || '').trim();
+  const pendingText = String(pendingReport?.text || '').trim();
+  const pendingIsError = pendingReport?.status === 'error'
+    && (!trimmedRaw || !pendingText || pendingText === trimmedRaw.slice(0, MAX_REPORT_TEXT_CHARS) || trimmedRaw.startsWith(pendingText) || Boolean(pendingReport?.sessionId));
+  const bodyText = trimmedRaw || pendingText;
+  const verdict = pendingIsError
+    ? (pendingReport.verdict || 'Review error')
+    : (trimmedRaw
+        ? (bodyText ? summarizeReviewVerdict(bodyText) : '')
+        : (pendingReport?.verdict || (bodyText ? summarizeReviewVerdict(bodyText) : '')));
+  if (!bodyText && !verdict) return '';
+  if (!pendingIsError && verdict && /^OK\s*(?:—|--|-)\s*no issues/i.test(verdict) && /^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(bodyText || verdict)) {
+    return '🔍 [Review Gate] OK — no issues';
+  }
+  const isTruncated = (!trimmedRaw && Boolean(pendingReport?.truncated)) || bodyText.length > MAX_REPORT_TEXT_CHARS;
+  const clipped = bodyText.length > MAX_REPORT_TEXT_CHARS
+    ? bodyText.slice(0, MAX_REPORT_TEXT_CHARS)
+    : bodyText;
+  const bodyWithNotice = isTruncated ? `${clipped}\n... [truncated]` : clipped;
+  return [
+    `🔍 [Review Gate] ${verdict || 'Review result'}`,
+    bodyWithNotice
+  ].filter(Boolean).join('\n\n');
+}
+
+function extractCliCwdFromStatements(stmts) {
+  for (const stmt of stmts || []) {
+    let idx = 0;
+    while (idx < stmt.length && !stmt[idx].startsQuoted) {
+      const tok = stmt[idx].text;
+      if (tok === 'env' || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx >= stmt.length) continue;
+    const bin = stmt[idx].text.split(/[/\\]/).pop().toLowerCase();
+    if (!NODE_BINS.has(bin) || idx + 1 >= stmt.length) continue;
+    let scriptIdx = -1;
+    for (let j = idx + 1; j < stmt.length; j++) {
+      const tok = stmt[j];
+      if (tok.text === '--') break;
+      if (tok.text.startsWith('-')) {
+        if (NODE_ALLOWED_EXEC_FLAGS.has(tok.text)) continue;
+        break;
+      }
+      scriptIdx = j;
+      break;
+    }
+    if (scriptIdx === -1) continue;
+    const scriptBase = stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase();
+    if (scriptBase !== 'review-gate.mjs') continue;
+    const cliParsed = parseReviewGateCliArgs(stmt.slice(scriptIdx + 1).map((t) => t.text));
+    if (cliParsed.run && cliParsed.hasCwdFlag && cliParsed.cwd) return cliParsed.cwd;
+  }
+  return '';
+}
+
+async function runPostToolReport() {
+  const raw = await readStdin();
+  if (
+    process.env.REVIEW_GATE_READONLY === '1' ||
+    process.env.REVIEW_GATE_READONLY === 'true' ||
+    process.env.REVIEW_GATE_SKIP === '1' ||
+    process.env.REVIEW_GATE_SKIP === 'true'
+  ) {
+    process.stdout.write('{}\n');
+    return;
+  }
+  let payload = {};
+  try {
+    if (raw.trim()) payload = JSON.parse(raw);
+  } catch {
+    process.stdout.write('{}\n');
+    return;
+  }
+  const toolName = String(payload.tool_name || payload.toolName || payload.name || '').trim();
+  const toolInput = payload.tool_input ?? payload.toolInput ?? payload.input ?? {};
+  const isCliReview = SHELL_TOOLS.has(toolName) && isCliReviewCall({ name: toolName, input: toolInput }, null);
+  const isSubagentReview = REVIEW_TOOLS.has(toolName) && isExplicitReviewSubagent(toolInput);
+  if (!isCliReview && !isSubagentReview) {
+    process.stdout.write('{}\n');
+    return;
+  }
+  const primaryText = extractToolResponseText(payload.tool_response, { includeStderr: !isCliReview })
+    || extractToolResponseText(payload.toolResponse, { includeStderr: !isCliReview })
+    || extractToolResponseText(payload.output, { includeStderr: !isCliReview });
+  const rawCmd = toolInput.command ?? toolInput.CommandLine ?? toolInput.cmd ?? '';
+  let cmdCwd = '';
+  if (Array.isArray(rawCmd)) {
+    const argv = rawCmd.map((x) => String(x || ''));
+    for (let i = 0; i < argv.length; i += 1) {
+      if (argv[i] === '--cwd' && i + 1 < argv.length) { cmdCwd = argv[i + 1]; break; }
+      if (argv[i].startsWith('--cwd=')) { cmdCwd = argv[i].slice('--cwd='.length); break; }
+    }
+    if (!cmdCwd && argv.length > 0) {
+      cmdCwd = extractCliCwdFromStatements([argv.map((text, i) => ({ text, startsQuoted: i > 0, hasSubexpr: false }))]);
+    }
+  } else {
+    const cmdStr = String(rawCmd);
+    for (const mode of ['posix', 'powershell']) {
+      cmdCwd = extractCliCwdFromStatements(splitShellStatements(cmdStr, mode, true));
+      if (cmdCwd) break;
+    }
+    if (!cmdCwd) {
+      const cwdMatch = cmdStr.match(/--cwd(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
+      cmdCwd = cwdMatch ? (cwdMatch[1] || cwdMatch[2] || cwdMatch[3]) : '';
+    }
+  }
+  const baseCwd = payload.cwd || process.cwd();
+  const resolvedCmdCwd = cmdCwd ? path.resolve(baseCwd, cmdCwd) : '';
+  const payloadSessionId = String(payload.session_id || payload.sessionId || '').trim();
+  const pending = isCliReview
+    ? consumeRecentPendingReviewReport([resolvedCmdCwd, baseCwd], { sessionId: payloadSessionId, matchText: primaryText.trim() })
+    : null;
+  let respText = primaryText;
+  if (isCliReview && !respText.trim() && !pending) {
+    respText = extractToolResponseText(payload.tool_response, { includeStderr: true })
+      || extractToolResponseText(payload.toolResponse, { includeStderr: true })
+      || extractToolResponseText(payload.output, { includeStderr: true });
+  }
+  const formatted = formatPostToolReviewMessage(respText, pending);
+  if (!formatted) {
+    process.stdout.write('{}\n');
+    return;
+  }
+  process.stdout.write(`${JSON.stringify({ systemMessage: formatted })}\n`);
+}
+
+async function runPreToolGuard() {
+  const raw = await readStdin();
+  // Neutral PreToolUse pass-through is empty stdout + exit 0 (matches templates/hooks/claude/pre-tool.mjs).
+  if (process.env.REVIEW_GATE_READONLY !== '1' && process.env.REVIEW_GATE_READONLY !== 'true') {
+    return;
+  }
+  let payload = null;
+  try {
+    if (raw.trim()) payload = JSON.parse(raw);
+  } catch {
+    payload = null;
+  }
+  const rawToolName = payload?.tool_name || payload?.toolCall?.name || payload?.toolName || payload?.name || '';
+  const toolName = String(rawToolName).trim().toLowerCase();
+  if (toolName && READONLY_ALLOWED_TOOLS.has(toolName)) {
+    return;
+  }
+  process.stdout.write(`${JSON.stringify({ decision: 'block', reason: READONLY_DENY_REASON })}\n`);
+  process.stderr.write(`${READONLY_DENY_REASON}\n`);
+  process.exitCode = 2;
+}
+
+function formatShellFileArg(filePath) {
+  if (/[$`]/.test(filePath)) {
+    return process.platform === 'win32'
+      ? `'${filePath.replace(/'/g, "''")}'`
+      : `'${filePath.replace(/'/g, "'\\''")}'`;
+  }
+  return `"${filePath.replace(/"/g, '\\"')}"`;
+}
+
 async function main() {
+  const cliOpts = parseReviewGateCliArgs(process.argv.slice(2));
+  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) > 1) {
+    process.stderr.write('[Review Gate] --pre-tool, --post-tool, and --run cannot be combined\n');
+    process.exitCode = 2;
+    return;
+  }
+  if (cliOpts.preTool) {
+    await runPreToolGuard();
+    return;
+  }
+  if (cliOpts.postTool) {
+    await runPostToolReport();
+    return;
+  }
+  if (cliOpts.run) {
+    await runCliReview(cliOpts);
+    return;
+  }
+
+  if (process.env.REVIEW_GATE_SKIP === '1' || process.env.REVIEW_GATE_SKIP === 'true') {
+    process.stdout.write('{}\n');
+    return;
+  }
+
   let payload = {};
   try {
     const raw = await readStdin();
@@ -172,18 +3042,38 @@ async function main() {
   try {
     const transcriptPath = payload.transcript_path || payload.transcriptPath;
     const steps = getCurrentTurnSteps(transcriptPath);
-    const analysis = analyzeTurn(steps);
+    const analysis = analyzeTurn(steps, config);
     if (analysis.needsReview) {
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
-      const modelHint = config.model === 'inherit' ? 'model mặc định (`inherit`)' : `\`model: "${config.model}"\``;
+      const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
+      const packetPath = VALID_TIERS.has(config.model)
+        ? null
+        : writeReviewRequestPacket({
+            cwd: (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd(),
+            transcriptPath: transcriptPath || '',
+            sessionId: String(payload.session_id || payload.sessionId || '').trim(),
+            files: analysis.files,
+            userRequest: extractUserContext(transcriptPath)
+          });
+      const fileArgs = analysis.files.map((f) => formatShellFileArg(f)).join(' ');
+      const transcriptArg = transcriptPath ? ` --transcript ${formatShellFileArg(transcriptPath)}` : '';
+      const cliHint = packetPath
+        ? `node ${formatShellFileArg(scriptPath)} --run --packet ${formatShellFileArg(packetPath.split(path.sep).join('/'))}`
+        : (fileArgs
+            ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
+            : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
+      const invokeHint = VALID_TIERS.has(config.model)
+        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${config.model === 'inherit' ? 'truyền đúng model đang active của phiên hiện tại (`inherit`, tránh tự hạ xuống model nhỏ)' : `\`model: "${config.model}"\``}, có thể đổi qua \`/advisor\`) — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
+        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${config.model}\` với lệnh \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
-          `Hãy gọi \`Agent\` tool (\`subagent_type: "general-purpose"\`, ${modelHint}, có thể đổi qua \`/advisor\`) với vai trò Independent Reviewer để kiểm tra nhanh:`,
-          '1) Chỉ soi `git diff` hoặc đúng các file vừa sửa, KHÔNG chạy lại toàn bộ test suite;',
-          '2) Trả lời tối đa 5-8 dòng (chỉ nêu bug, edge-case, cấu hình sai, hoặc phản bác nếu giải pháp chưa hợp lý; nếu ổn trả `OK — no issues`);',
-          '3) Sửa lại nếu có lỗi thật rồi mới kết luận.'
+          invokeHint,
+          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;',
+          '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
+          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
+          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
         ].join(' ')
       })}\n`);
       return;

@@ -6,10 +6,20 @@ test('unsafe TOML structures fail before merging', () => {
   const template = '[owned]\na = 2\n';
   for (const input of [
     '[owned]\na = 1\n[[user]]\nname = "keep"\n',
-    '[owned]\na = 1\n[user] # comment\nx = 1\n',
+    '[owned]\na = 1\n[user] extra\nx = 1\n',
     '[owned]\nvalue = """first\nsecond\nthird"""\n',
     '[owned]\na = 1\n[owned]\na = 2\n'
   ]) assert.throws(() => mergeToml(input, template), /Cannot safely merge/);
+});
+
+test('TOML table headers with inline # comments merge safely and preserve comments', () => {
+  const out1 = mergeToml('[user] # keep comment\nx = 1\n[owned] # old comment\na = 1\n', '[owned]\na = 2\n');
+  assert.ok(out1.includes('[user] # keep comment\nx = 1'), out1);
+  assert.equal(out1.match(/\[owned\]/g)?.length, 1, out1);
+  assert.ok(out1.includes('a = 2'), out1);
+
+  const out2 = mergeToml('[mcp_servers."9remote"] # retired\nurl = "x"\n', '', { ownedHeaders: ['[mcp_servers."9remote"]'] });
+  assert.ok(!out2.includes('9remote'), out2);
 });
 
 test('quoted TOML table headers merge as the same table as bare ones', () => {
@@ -75,4 +85,12 @@ test('supported YAML insert items remain mergeable', () => {
   const existing = '- insert:\n  - id: user\n    name: keep\n';
   const template = '- insert:\n  - id: managed\n    name: default\n';
   assert.equal(mergeYamlLayer(existing, template), `${existing}${template.slice('- insert:\n'.length)}`);
+});
+
+test('mergeToml treats empty quoted strings with inline comments as empty placeholders', () => {
+  const existing = '[api]\nbase_url = "" # TODO\ntoken = "live-secret"\n';
+  const template = '[api]\nbase_url = "https://default.local"\ntoken = "" # fill me\n';
+  const merged = mergeToml(existing, template);
+  assert.ok(merged.includes('base_url = "https://default.local"'), merged);
+  assert.ok(merged.includes('token = "live-secret"'), merged);
 });

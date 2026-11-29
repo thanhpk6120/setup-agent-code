@@ -10,9 +10,11 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.gemini/ant
 ## Valid Settings
 
 - `model`:
-  - Subagent tiers (runs via `invoke_subagent`): `"inherit"` | `"flash_lite"` | `"flash"` | `"pro"` (default: `"inherit"`)
-  - Exact model ID (runs via `review-gate.mjs --run` using `agy` `stdin` `stream-json`, passing full `git diff` or non-git file contents up to ~120 KB in 1 turn, auto-filtering lockfiles, with temporary patch file fallback cleaned to Trash after review, 600s timeout): any model ID from `agy models` matching `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (e.g., `"gemini-4-neon-high"`, `"gemini-4-neon-medium"`, `"claude-sonnet-5-5-high"`, `"claude-opus-5-5-medium"`)
+  - Subagent tiers (runs via read-only `invoke_subagent` with `TypeName: "research"` — unlimited dependency-tracing file reads, bug + spec compliance review; no file edits): `"inherit"` | `"flash_lite"` | `"flash"` | `"pro"` (default: `"inherit"`)
+  - Exact model ID (runs via `review-gate.mjs --run` using `agy` `stdin` `stream-json` with `--agent advisor-readonly` when installed + inline `--settings` deny rules [temp file for `.cmd`/`.ps1` shims, fail-closed] + selective `PreToolUse` guard when `REVIEW_GATE_READONLY=1`, loading customizable `~/.gemini/antigravity-cli/review-prompt.md` [`REVIEW_GATE_PROMPT_FILE`], Stop-hook temp `--packet` + `--task-file` for overflow-safe context & multi-turn `--transcript` user request [`16 KB`] + `250 KB` inline / `10 MB` patch + prioritized repo file index [`2,000` files], auto-filtering lockfiles, unlimited read-only file tracing, `1800s` / 30m timeout, and live `stderr` tool/thinking/heartbeat telemetry configurable via `REVIEW_GATE_HEARTBEAT_MS` and `REVIEW_GATE_QUIET=1`): any model ID from `agy models` matching `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (e.g., `"gemini-4-neon-high"`, `"gemini-4-neon-medium"`, `"claude-sonnet-5-5-high"`, `"claude-opus-5-5-medium"`)
 - `enabled`: `true` | `false` (default: `true`)
+- Acceleration flags (`--run`): `--full`, `--no-cache`, `--reset-checkpoint`, `--continue`, `--no-shard`, `--no-precheck` (`review-gate-accel.mjs`).
+- Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
 
 ## Behavior by Argument
 

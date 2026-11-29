@@ -1,6 +1,11 @@
 {
   "$schema": "./schema/mcp.schema.json",
   "version": 1,
+  "retired": [
+    "mostlogin",
+    "agency",
+    "9remote"
+  ],
   "servers": [
     {
       "id": "company-atlassian",

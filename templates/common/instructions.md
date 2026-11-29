@@ -16,8 +16,8 @@ Choose the fastest safe execution path based on task independence rather than de
 - **Conceptual Roles:**
   - *Explorer*: fast read-only mapping when file locations or call flows are unknown.
   - *Worker*: independent implementation, mechanical bulk edits, or isolated test execution.
-  - *Reviewer / Security / Docs*: independent audit, gate check, or documentation sync.
-  - *Advisor*: passive analysis and critique only; NEVER issue mutation tool calls (`write`, `edit`, state-changing shell commands).
+  - *Reviewer / Security / Docs*: independent read-only audit, review, or gate check (use *Worker* when edits are required).
+  - *Advisor / Independent Reviewer*: STRICTLY READ-ONLY — trace all needed files (no arbitrary read cap), check bugs + spec compliance, analyze, critique, and review; NEVER edit/write/delete files, run commands/tests, or spawn subagents (only Main Agent fixes).
   - Use the exact subagent tool and role names supported by the active runtime (see the agent-specific section below).
 
 ## Think Before Coding
@@ -64,6 +64,7 @@ Before build/compile, detect the project JDK and set `JAVA_HOME`; don't rely on 
 ## Reporting
 
 For bugs, investigations, incidents, or complex tasks: **Current Status, Root Cause, Resolution, Impact, Risks, Next Step**. For simple tasks: what changed, verification, remaining risk. Always report blockers and incomplete verification.
+- **Post-Review Summary (Mandatory):** Whenever an Independent Reviewer (`review-gate` / `/advisor`) finishes a review, immediately output a natural-language message to the user **BEFORE** calling any file-editing tool (`edit_file`/`write_file`/`apply_patch`): (1) a clear overview of the review result (model/scope reviewed, whether `OK — no issues` or every `[Critical]`/`[High]`/`[Medium]` issue found), and (2) if follow-up fixes are required based on the review, explicitly list what will be fixed, in which files, and why (or why any item was rejected) before editing — never jump straight into edits or apply post-review fixes silently.
 
 ## Estimate, Monitor, and Verify
 

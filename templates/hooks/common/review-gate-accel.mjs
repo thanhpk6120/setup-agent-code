@@ -1,0 +1,1344 @@
+// Shared lossless acceleration primitives for Review Gate CLI runners:
+// 1. Pre-packed context bundle + expanded function-level diffs (--unified=12 -W)
+// 2. Round-aware incremental review checkpoints with strict full-review auto-fallback
+// 3. Read-only child MCP disable helpers (e.g. Codex per-server enabled=false)
+// 4. Deterministic Static -> Semi-Static -> Dynamic prompt layout for prefix caching
+// 5. Parallel sharded review planning + cross-cutting synthesis & fail-closed merging
+// 6. Sub-second local static pre-checks (syntax, JSON/TOML/YAML, hard-delete, manifests)
+
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const CHECKPOINT_TTL_MS = 4 * 60 * 60 * 1000;
+const MAX_SNAPSHOT_FILE_BYTES = 64 * 1024;
+const MAX_TOTAL_SNAPSHOT_BYTES = 512 * 1024;
+const MAX_HASH_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_PREPACK_FILE_BYTES = 16 * 1024;
+const MAX_IMPORT_SCAN_BYTES = 128 * 1024;
+const DEFAULT_MAX_BUNDLE_CHARS = 120_000;
+const DEFAULT_SHARD_MIN_FILES = 6;
+const DEFAULT_SHARD_MIN_BYTES = 80_000;
+const MAX_SHARDS = 3;
+const PRECHECK_MAX_FILES = 50;
+const PRECHECK_BUDGET_MS = 900;
+export const DEFAULT_STALL_TIMEOUT_MS = 300_000;
+const SAFE_CODEX_MCP_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+export function resolveStallTimeoutMs(hardTimeoutMs = 0) {
+  const raw = process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && n === 0) return 0;
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  if (hardTimeoutMs > 0 && hardTimeoutMs <= DEFAULT_STALL_TIMEOUT_MS) return 0;
+  return DEFAULT_STALL_TIMEOUT_MS;
+}
+
+const SHARED_CONTRACT_RE = /^(?:manifest\/|core\/lib\/|schema\/|templates\/common\/|package\.json|tsconfig.*\.json)/i;
+const GENERATED_OR_LOCK_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg|png|jpg|jpeg|gif|webp|ico|woff2?|ttf|eot|pdf|zip|exe|dll|bin)$/i;
+const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.?credentials(?:\.[^/]*)?|[^/]*credentials[^/]*\.(?:json|ya?ml|toml|ini|txt|env)|[^/]*\.(?:pem|key|p12|pfx|kdbx)|\.npmrc|\.pypirc|\.netrc|id_(?:rsa|ed25519|ecdsa))$/i;
+const HARD_DELETE_LINE_RE = /\b(?:fs\.(?:rmSync|unlinkSync|rmdirSync)|rmSync|unlinkSync|Remove-Item)\b|\brm\s+-[a-z]*[rf]/i;
+
+const WIN_TRASH_FILE_PS = [
+  'Add-Type -AssemblyName Microsoft.VisualBasic',
+  'foreach ($p in @($env:REVIEW_GATE_TRASH_PATHS | ConvertFrom-Json)) {',
+  '  if ($p) { try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } catch {} }',
+  '}'
+].join('; ');
+
+function trashFileSafe(filePath) {
+  if (!filePath) return;
+  try {
+    if (!fs.lstatSync(filePath).isFile()) return;
+  } catch {
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_TRASH_FILE_PS], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env: { ...process.env, REVIEW_GATE_TRASH_PATHS: JSON.stringify([filePath]) },
+        stdio: ['ignore', 'ignore', 'ignore'],
+        windowsHide: true
+      });
+    } catch {}
+    return;
+  }
+  if (process.platform === 'darwin') {
+    const trashDir = path.join(os.homedir(), '.Trash');
+    try {
+      fs.mkdirSync(trashDir, { recursive: true });
+      fs.renameSync(filePath, path.join(trashDir, `${path.basename(filePath)}.${Date.now()}`));
+    } catch {}
+    return;
+  }
+  for (const [cmd, args] of [['gio', ['trash', filePath]], ['trash-put', [filePath]]]) {
+    try {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'ignore', 'ignore'] });
+      if (r.status === 0) return;
+    } catch {}
+  }
+  const xdgTrashFiles = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash', 'files');
+  try {
+    fs.mkdirSync(xdgTrashFiles, { recursive: true });
+    fs.renameSync(filePath, path.join(xdgTrashFiles, `${path.basename(filePath)}.${Date.now()}`));
+  } catch {}
+}
+
+function trashFilesSafe(filePaths = []) {
+  const valid = [];
+  for (const fp of filePaths) {
+    if (!fp) continue;
+    try {
+      if (fs.lstatSync(fp).isFile()) valid.push(fp);
+    } catch {}
+  }
+  if (valid.length === 0) return;
+  if (process.platform === 'win32') {
+    for (let i = 0; i < valid.length; i += 20) {
+      try {
+        spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_TRASH_FILE_PS], {
+          encoding: 'utf8',
+          timeout: 5000,
+          env: { ...process.env, REVIEW_GATE_TRASH_PATHS: JSON.stringify(valid.slice(i, i + 20)) },
+          stdio: ['ignore', 'ignore', 'ignore'],
+          windowsHide: true
+        });
+      } catch {}
+    }
+    return;
+  }
+  for (const fp of valid) trashFileSafe(fp);
+}
+
+function getDefaultCheckpointRoot() {
+  if (process.platform === 'win32') {
+    const base = (process.env.LOCALAPPDATA || '').trim() || path.join(os.homedir(), 'AppData', 'Local');
+    return path.join(base, 'review-gate', 'checkpoints');
+  }
+  const base = (process.env.XDG_CACHE_HOME || '').trim() || path.join(os.homedir(), '.cache');
+  return path.join(base, 'review-gate', 'checkpoints');
+}
+
+function isOwnedDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return false;
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isOwnedRegularFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensurePrivateCheckpointDir(dirPath) {
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  } catch {
+    return false;
+  }
+  return isOwnedDir(dirPath);
+}
+
+function writeAtomicFile(filePath, body) {
+  const dir = path.dirname(filePath);
+  if (!ensurePrivateCheckpointDir(dir)) return false;
+  const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  } catch {
+    return false;
+  }
+  let targetSafe = true;
+  try {
+    fs.lstatSync(filePath);
+    targetSafe = isOwnedRegularFile(filePath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') targetSafe = false;
+  }
+  if (!targetSafe) {
+    try { fs.writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+    trashFileSafe(tmpPath);
+    return false;
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return true;
+    } catch (err) {
+      if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 2) {
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15); } catch {}
+        continue;
+      }
+      break;
+    }
+  }
+  try { fs.writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+  let directOk = false;
+  if (process.platform === 'win32') {
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o600 });
+        directOk = true;
+      }
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        try {
+          fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          directOk = true;
+        } catch {}
+      }
+    }
+  }
+  trashFileSafe(tmpPath);
+  return directOk;
+}
+
+function normalizePathKey(p) {
+  const resolved = path.resolve(String(p || '.'));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function readSmallTextFile(absPath, maxBytes = MAX_PREPACK_FILE_BYTES) {
+  let fd = null;
+  try {
+    fd = fs.openSync(absPath, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const buf = Buffer.allocUnsafe(st.size);
+    const bytesRead = st.size > 0 ? fs.readSync(fd, buf, 0, st.size, 0) : 0;
+    const probeLen = Math.min(bytesRead, 1024);
+    for (let i = 0; i < probeLen; i++) {
+      if (buf[i] === 0) return null;
+    }
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function formatNumberedLines(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  return lines.map((line, i) => `${i + 1}: ${line}`).join('\n');
+}
+
+// ---------------------------------------------------------------- Pillar 6: Local Static Pre-checks
+function checkTomlBasic(text) {
+  const seenTables = new Set();
+  const lines = String(text || '').split(/\r?\n/);
+  let inMultilineQuote = ''; // '"""' | "'''" | ''
+  let arrayDepth = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!inMultilineQuote && arrayDepth === 0) {
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      if (trimmed.startsWith('[')) {
+        // Strip trailing inline comment outside quotes when checking header
+        let headerPart = '';
+        let quote = '';
+        let escaped = false;
+        for (let k = 0; k < trimmed.length; k++) {
+          const ch = trimmed[k];
+          if (quote) {
+            headerPart += ch;
+            if (escaped) {
+              escaped = false;
+            } else if (quote === '"' && ch === '\\') {
+              escaped = true;
+            } else if (ch === quote) {
+              quote = '';
+            }
+          } else {
+            if (ch === '#') break;
+            if (ch === '"' || ch === "'") quote = ch;
+            headerPart += ch;
+          }
+        }
+        const cleanHeader = headerPart.trim();
+        const m = cleanHeader.match(/^(\[\[?)([\s\S]+?)(\]\]?)$/);
+        if (!m || m[1].length !== m[3].length) return `Line ${i + 1}: malformed TOML table header`;
+        const normalizeTomlTableName = (raw) => {
+          let out = '';
+          let q = '';
+          let esc = false;
+          for (const ch of raw) {
+            if (q) {
+              out += ch;
+              if (esc) esc = false;
+              else if (q === '"' && ch === '\\') esc = true;
+              else if (ch === q) q = '';
+            } else if (ch === '"' || ch === "'") {
+              q = ch;
+              out += ch;
+            } else if (!/\s/.test(ch)) {
+              out += ch;
+            }
+          }
+          return out;
+        };
+        const norm = normalizeTomlTableName(m[2]);
+        if (m[1] === '[[') {
+          const prefix = `${norm}.`;
+          for (const tbl of [...seenTables]) {
+            if (tbl.startsWith(prefix)) seenTables.delete(tbl);
+          }
+        } else {
+          if (seenTables.has(norm)) return `Line ${i + 1}: duplicate TOML table [${norm}]`;
+          seenTables.add(norm);
+        }
+        continue;
+      }
+    }
+
+    // Scan characters to track multi-line strings and multi-line array depth
+    let inSingleLineQuote = '';
+    let escaped = false;
+    for (let j = 0; j < rawLine.length; j++) {
+      const ch = rawLine[j];
+      if (inMultilineQuote) {
+        if (inMultilineQuote === '"""') {
+          if (escaped) {
+            escaped = false;
+            continue;
+          }
+          if (ch === '\\') {
+            escaped = true;
+            continue;
+          }
+          if (rawLine.startsWith('"""', j)) {
+            inMultilineQuote = '';
+            j += 2;
+          }
+        } else if (rawLine.startsWith("'''", j)) {
+          inMultilineQuote = '';
+          j += 2;
+        }
+        continue;
+      }
+      if (inSingleLineQuote) {
+        if (escaped) {
+          escaped = false;
+        } else if (inSingleLineQuote === '"' && ch === '\\') {
+          escaped = true;
+        } else if (ch === inSingleLineQuote) {
+          inSingleLineQuote = '';
+        }
+        continue;
+      }
+      if (ch === '#') break;
+      if (rawLine.startsWith('"""', j)) {
+        inMultilineQuote = '"""';
+        j += 2;
+        continue;
+      }
+      if (rawLine.startsWith("'''", j)) {
+        inMultilineQuote = "'''";
+        j += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inSingleLineQuote = ch;
+        continue;
+      }
+      if (ch === '[') arrayDepth += 1;
+      else if (ch === ']' && arrayDepth > 0) arrayDepth -= 1;
+    }
+  }
+  return null;
+}
+
+function checkYamlBasic(text) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\t/.test(lines[i])) return `Line ${i + 1}: leading hard tab in YAML`;
+  }
+  return null;
+}
+
+function checkManifestTemplatesExist(rootDir) {
+  const agentsPath = path.join(rootDir, 'manifest', 'agents.json');
+  if (!fs.existsSync(agentsPath)) return [];
+  const missing = [];
+  try {
+    const agentsDoc = JSON.parse(fs.readFileSync(agentsPath, 'utf8'));
+    for (const agent of agentsDoc.agents || []) {
+      for (const cfg of agent.configs || []) {
+        if (cfg.template && !fs.existsSync(path.join(rootDir, 'templates', cfg.template))) {
+          missing.push(`${agent.id}: missing templates/${cfg.template}`);
+        }
+      }
+      for (const hook of agent.hooks || []) {
+        if (hook.template && !fs.existsSync(path.join(rootDir, 'templates', hook.template))) {
+          missing.push(`${agent.id}: missing templates/${hook.template}`);
+        }
+      }
+    }
+  } catch {}
+  return missing;
+}
+
+function resolveFileEntry(relOrAbs, baseDir, fileMap = null) {
+  const key = String(relOrAbs || '').replace(/\\/g, '/');
+  const mapped = fileMap?.[key] || fileMap?.[relOrAbs];
+  if (mapped && mapped.abs) {
+    return {
+      abs: mapped.abs,
+      rel: String(mapped.rel || key).replace(/\\/g, '/'),
+      gitRoot: mapped.gitRoot || baseDir,
+      display: key
+    };
+  }
+  const abs = path.isAbsolute(relOrAbs) ? relOrAbs : path.resolve(baseDir, relOrAbs);
+  const rel = path.relative(baseDir, abs).replace(/\\/g, '/');
+  return { abs, rel, gitRoot: baseDir, display: key || rel };
+}
+
+export function runLocalStaticPrechecks({ cwd = process.cwd(), gitRoot = null, files = [], fileMap = null, diffText = '' } = {}) {
+  const start = Date.now();
+  const baseDir = gitRoot || cwd;
+  const failures = [];
+  const warnings = [];
+  let checkedCount = 0;
+
+  const inMemoryFirst = [];
+  const spawnChecks = [];
+  for (const relOrAbs of (files || []).slice(0, PRECHECK_MAX_FILES)) {
+    const ext = path.extname(String(relOrAbs || '')).toLowerCase();
+    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') spawnChecks.push(relOrAbs);
+    else inMemoryFirst.push(relOrAbs);
+  }
+
+  for (const relOrAbs of [...inMemoryFirst, ...spawnChecks]) {
+    if (Date.now() - start > PRECHECK_BUDGET_MS) {
+      warnings.push('Pre-check time budget reached; remaining files skipped');
+      break;
+    }
+    const entry = resolveFileEntry(relOrAbs, baseDir, fileMap);
+    const abs = entry.abs;
+    const rel = entry.display || entry.rel;
+    if (GENERATED_OR_LOCK_RE.test(rel) || !fs.existsSync(abs)) continue;
+    try {
+      if (!fs.statSync(abs).isFile()) continue;
+    } catch {
+      continue;
+    }
+    const ext = path.extname(abs).toLowerCase();
+    checkedCount += 1;
+
+    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+      try {
+        execFileSync(process.execPath, ['--check', abs], {
+          encoding: 'utf8',
+          timeout: 1500,
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true
+        });
+      } catch (err) {
+        const msg = String(err?.stderr || err?.message || 'Syntax error').trim().split(/\r?\n/).slice(0, 3).join(' | ');
+        failures.push(`${rel}: JS syntax check failed (${msg})`);
+      }
+    } else if (ext === '.json') {
+      try {
+        JSON.parse(fs.readFileSync(abs, 'utf8'));
+      } catch (err) {
+        failures.push(`${rel}: Invalid JSON (${err?.message || 'parse error'})`);
+      }
+    } else if (ext === '.toml') {
+      const txt = readSmallTextFile(abs, 256 * 1024);
+      if (txt !== null) {
+        const err = checkTomlBasic(txt);
+        if (err) failures.push(`${rel}: ${err}`);
+      }
+    } else if (ext === '.yml' || ext === '.yaml') {
+      const txt = readSmallTextFile(abs, 256 * 1024);
+      if (txt !== null) {
+        const err = checkYamlBasic(txt);
+        if (err) warnings.push(`${rel}: ${err}`);
+      }
+    }
+  }
+
+  if (diffText) {
+    let curFile = '';
+    for (const line of String(diffText).split(/\r?\n/)) {
+      if (line.startsWith('+++ b/')) {
+        curFile = line.slice(6).trim();
+        continue;
+      }
+      if (!line.startsWith('+') || line.startsWith('+++')) continue;
+      if (/(?:^|\/)tests?\//i.test(curFile)) continue;
+      const body = line.slice(1).trim();
+      if (!body || body.startsWith('//') || body.startsWith('#')) continue;
+      if (HARD_DELETE_LINE_RE.test(body)) {
+        warnings.push(`${curFile || 'diff'}: [PRE-CHECK WARN] Hard-delete pattern detected (${body.slice(0, 80)})`);
+      }
+    }
+  }
+
+  const touchedManifest = (files || []).some((f) => /(?:^|[/\\])manifest[/\\][^/\\]+\.json$/i.test(String(f)));
+  if (touchedManifest) {
+    for (const m of checkManifestTemplatesExist(baseDir)) {
+      failures.push(`manifest/agents.json: ${m}`);
+    }
+  }
+
+  const elapsedMs = Date.now() - start;
+  const lines = [`Checked ${checkedCount} file(s) in ${elapsedMs}ms.`];
+  if (failures.length === 0 && warnings.length === 0) {
+    lines.push('All static pre-checks passed (0 syntax/JSON/manifest errors).');
+  } else {
+    for (const f of failures) lines.push(`- [FAIL] ${f}`);
+    for (const w of warnings) lines.push(`- [WARN] ${w}`);
+  }
+  return {
+    elapsedMs,
+    checkedCount,
+    failures,
+    warnings,
+    summaryText: lines.join('\n')
+  };
+}
+
+// ---------------------------------------------------------------- Pillar 1: Pre-packed Context + Expanded Diff
+export function collectExpandedDiff({ runGit, canonicalGitRoot, hasHead, diffPathArgs, maxInlineChars = 250_000 }) {
+  const runDiffArgs = (extraFlags) => {
+    if (hasHead) {
+      return runGit(['diff', 'HEAD', ...extraFlags, ...diffPathArgs], canonicalGitRoot);
+    }
+    const staged = runGit(['diff', '--cached', ...extraFlags, ...diffPathArgs], canonicalGitRoot);
+    const unstaged = runGit(['diff', ...extraFlags, ...diffPathArgs], canonicalGitRoot);
+    const parts = [staged?.trim(), unstaged?.trim()].filter(Boolean);
+    if (staged === null || unstaged === null) {
+      return { partial: true, text: parts.length > 0 ? parts.join('\n') : null };
+    }
+    return { partial: false, text: parts.join('\n') };
+  };
+
+  let usedFlags = ['--unified=12', '-W'];
+  let partial = false;
+  let diffText = null;
+  for (const flags of [['--unified=12', '-W'], ['--unified=12'], ['--unified=3']]) {
+    const res = runDiffArgs(flags);
+    const nextPartial = (typeof res === 'object' && res !== null) ? Boolean(res.partial) : false;
+    const nextText = (typeof res === 'object' && res !== null) ? res.text : res;
+    if (nextText !== null && !nextPartial) {
+      usedFlags = flags;
+      partial = false;
+      diffText = nextText;
+      break;
+    }
+    if (nextText !== null && diffText === null) {
+      usedFlags = flags;
+      partial = nextPartial;
+      diffText = nextText;
+    } else if (diffText === null) {
+      partial = partial || nextPartial;
+      usedFlags = flags;
+    }
+  }
+
+  if (typeof diffText === 'string' && diffText.length > maxInlineChars) {
+    const compactRes = runDiffArgs(['--unified=3']);
+    const compactPartial = (typeof compactRes === 'object' && compactRes !== null) ? Boolean(compactRes.partial) : false;
+    const compactText = (typeof compactRes === 'object' && compactRes !== null) ? compactRes.text : compactRes;
+    if (typeof compactText === 'string' && compactText.length < diffText.length && (!compactPartial || partial)) {
+      diffText = compactText;
+      partial = partial || compactPartial;
+      usedFlags = ['--unified=3'];
+    }
+  }
+
+  return { diffText, partial, diffFlags: usedFlags };
+}
+
+function findMatchingTests(relPath, repoFilesSet, prefix = '') {
+  const norm = relPath.replace(/\\/g, '/');
+  const ext = path.extname(norm);
+  const stem = path.basename(norm, ext);
+  const dir = path.dirname(norm);
+  const candidates = [
+    `tests/${stem}.test${ext}`,
+    `tests/${stem}.test.mjs`,
+    `tests/${stem}.test.js`,
+    `tests/${stem}.spec.ts`,
+    dir && dir !== '.' ? `${dir}/${stem}.test${ext}` : `${stem}.test${ext}`
+  ];
+  return candidates
+    .map((c) => `${prefix}${c}`)
+    .filter((c) => repoFilesSet.has(c) && c !== `${prefix}${norm}`);
+}
+
+function resolveLocalImports(absFile, text, baseDir, { repoSet = null, prefix = '' } = {}) {
+  const found = [];
+  let realBase;
+  try {
+    realBase = fs.realpathSync(baseDir);
+  } catch {
+    realBase = path.resolve(baseDir);
+  }
+  const importRe = /(?:import\s+(?:(?:\{[^};]{0,300}\}|[^;\n]{0,200}?)\s*from\s+)?|require\s*\(\s*)['"](\.\.?\/[^'"\r\n]+)['"]/g;
+  let m;
+  while ((m = importRe.exec(text)) !== null) {
+    const rawTarget = m[1];
+    const dir = path.dirname(absFile);
+    for (const suffix of ['', '.mjs', '.js', '.ts', '.json', '/index.mjs', '/index.js']) {
+      const candidate = path.resolve(dir, `${rawTarget}${suffix}`);
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        if (!fs.statSync(candidate).isFile()) continue;
+        const realCandidate = fs.realpathSync(candidate);
+        const relFromBase = path.relative(realBase, realCandidate);
+        if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${path.sep}`) || path.isAbsolute(relFromBase)) {
+          continue;
+        }
+        const normRel = relFromBase.replace(/\\/g, '/');
+        if (SECRET_FILE_RE.test(normRel) || GENERATED_OR_LOCK_RE.test(normRel)) continue;
+        const repoKey = prefix ? `${prefix}${normRel}` : normRel;
+        if (repoSet && repoSet.size > 0 && !repoSet.has(repoKey)) continue;
+        found.push(normRel);
+        break;
+      } catch {}
+    }
+  }
+  return found;
+}
+
+function resolveSafeRealPath(absPath, { mustStayUnder = null, blockSecrets = true } = {}) {
+  try {
+    const realTarget = fs.realpathSync(absPath);
+    const realNorm = realTarget.replace(/\\/g, '/');
+    if (blockSecrets && SECRET_FILE_RE.test(realNorm)) {
+      return { ok: false, reason: 'secret', realTarget };
+    }
+    if (mustStayUnder) {
+      const realBase = fs.realpathSync(mustStayUnder);
+      const rel = path.relative(realBase, realTarget);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        return { ok: false, reason: 'outside', realTarget };
+      }
+    }
+    return { ok: true, realTarget };
+  } catch {
+    return { ok: false, reason: 'unresolvable', realTarget: null };
+  }
+}
+
+export function collectPrepackedContext({
+  cwd = process.cwd(),
+  gitRoot = null,
+  changedFiles = [],
+  fileMap = null,
+  repoFilesList = [],
+  skipRelSet = new Set(),
+  maxBundleChars = DEFAULT_MAX_BUNDLE_CHARS
+} = {}) {
+  const baseDir = gitRoot || cwd;
+  const repoSet = new Set((repoFilesList || []).map((f) => f.replace(/\\/g, '/')));
+  const normalizedSkipSet = new Set([...skipRelSet].map((s) => String(s || '').replace(/\\/g, '/')));
+  const sections = [];
+  const prepackedFiles = [];
+  const seen = new Set();
+  let usedChars = 0;
+  let omittedCount = 0;
+
+  const tryAddFile = (relPath, label, overrideEntry = null, { requireInsideRepo = false } = {}) => {
+    const normRel = String(relPath || '').replace(/\\/g, '/');
+    const entry = overrideEntry || resolveFileEntry(normRel, baseDir, fileMap);
+    const entryRelNorm = String(entry.rel || '').replace(/\\/g, '/');
+    const absNorm = String(entry.abs || '').replace(/\\/g, '/');
+    if (
+      !normRel ||
+      seen.has(normRel) ||
+      normalizedSkipSet.has(normRel) ||
+      normalizedSkipSet.has(absNorm) ||
+      GENERATED_OR_LOCK_RE.test(normRel) ||
+      GENERATED_OR_LOCK_RE.test(entryRelNorm) ||
+      SECRET_FILE_RE.test(normRel) ||
+      SECRET_FILE_RE.test(entryRelNorm)
+    ) {
+      return null;
+    }
+    let isSymlink = false;
+    try { isSymlink = fs.lstatSync(entry.abs).isSymbolicLink(); } catch {}
+    const safe = resolveSafeRealPath(entry.abs, {
+      mustStayUnder: (requireInsideRepo || isSymlink) ? (entry.gitRoot || baseDir) : null,
+      blockSecrets: true
+    });
+    if (!safe.ok) {
+      seen.add(normRel);
+      return null;
+    }
+    seen.add(normRel);
+    const raw = readSmallTextFile(entry.abs, MAX_PREPACK_FILE_BYTES);
+    if (raw === null) {
+      omittedCount += 1;
+      return null;
+    }
+    const block = `=== ${label}: ${normRel} ===\n${formatNumberedLines(raw)}`;
+    if (usedChars + block.length > maxBundleChars) {
+      omittedCount += 1;
+      return null;
+    }
+    usedChars += block.length + 2;
+    sections.push(block);
+    prepackedFiles.push(normRel);
+    return { abs: entry.abs, raw, normRel, gitRoot: entry.gitRoot || baseDir };
+  };
+
+  const editedInfos = [];
+  const editedSeen = new Set();
+  for (const f of changedFiles || []) {
+    const rawStr = String(f || '').replace(/\\/g, '/');
+    const entry = resolveFileEntry(f, baseDir, fileMap);
+    const displayKey = fileMap?.[rawStr] || fileMap?.[f]
+      ? rawStr
+      : (path.isAbsolute(f) ? path.relative(baseDir, f).replace(/\\/g, '/') : rawStr);
+    const info = tryAddFile(displayKey, 'EDITED FILE', entry);
+    if (info) {
+      editedInfos.push(info);
+      editedSeen.add(info.normRel);
+    } else if (
+      displayKey &&
+      !editedSeen.has(displayKey) &&
+      !GENERATED_OR_LOCK_RE.test(displayKey) &&
+      !SECRET_FILE_RE.test(displayKey) &&
+      !SECRET_FILE_RE.test(String(entry.rel || '').replace(/\\/g, '/')) &&
+      (() => {
+        let sym = false;
+        try { sym = fs.lstatSync(entry.abs).isSymbolicLink(); } catch {}
+        return resolveSafeRealPath(entry.abs, { mustStayUnder: sym ? (entry.gitRoot || baseDir) : null, blockSecrets: true }).ok;
+      })()
+    ) {
+      seen.add(displayKey);
+      editedSeen.add(displayKey);
+      const scanRaw = readSmallTextFile(entry.abs, MAX_IMPORT_SCAN_BYTES) || '';
+      editedInfos.push({
+        abs: entry.abs,
+        raw: scanRaw,
+        normRel: displayKey,
+        gitRoot: entry.gitRoot || baseDir
+      });
+    }
+  }
+
+  const prefixRootMap = new Map();
+  if (fileMap && typeof fileMap === 'object') {
+    for (const [disp, meta] of Object.entries(fileMap)) {
+      if (!meta || !meta.gitRoot || !meta.rel) continue;
+      const dispNorm = String(disp).replace(/\\/g, '/');
+      const relNorm = String(meta.rel).replace(/\\/g, '/');
+      if (dispNorm.endsWith(relNorm) && dispNorm.length > relNorm.length) {
+        const prefix = dispNorm.slice(0, dispNorm.length - relNorm.length);
+        if (!prefixRootMap.has(prefix)) prefixRootMap.set(prefix, meta.gitRoot);
+      }
+    }
+  }
+
+  const resolveRepoEntry = (relPath) => {
+    const norm = String(relPath || '').replace(/\\/g, '/');
+    for (const [prefix, ownerRoot] of prefixRootMap.entries()) {
+      if (norm.startsWith(prefix)) {
+        const innerRel = norm.slice(prefix.length);
+        return {
+          abs: path.resolve(ownerRoot, innerRel),
+          rel: innerRel,
+          gitRoot: ownerRoot,
+          display: norm
+        };
+      }
+    }
+    return resolveFileEntry(norm, baseDir, fileMap);
+  };
+
+  let relatedAdded = 0;
+  const MAX_RELATED = 8;
+  for (const info of editedInfos) {
+    if (relatedAdded >= MAX_RELATED) break;
+    let infoPrefix = '';
+    for (const [prefix, ownerRoot] of prefixRootMap.entries()) {
+      if (ownerRoot === info.gitRoot && info.normRel.startsWith(prefix)) {
+        infoPrefix = prefix;
+        break;
+      }
+    }
+    const innerRel = infoPrefix ? info.normRel.slice(infoPrefix.length) : info.normRel;
+    for (const prefixedTest of findMatchingTests(innerRel, repoSet, infoPrefix)) {
+      if (relatedAdded >= MAX_RELATED) break;
+      if (tryAddFile(prefixedTest, 'RELATED TEST', resolveRepoEntry(prefixedTest), { requireInsideRepo: true })) relatedAdded += 1;
+    }
+    for (const impRel of resolveLocalImports(info.abs, info.raw, info.gitRoot || baseDir, { repoSet, prefix: infoPrefix })) {
+      if (relatedAdded >= MAX_RELATED) break;
+      const prefixedImp = infoPrefix ? `${infoPrefix}${impRel}` : impRel;
+      if (tryAddFile(prefixedImp, 'RELATED IMPORT', resolveRepoEntry(prefixedImp), { requireInsideRepo: true })) relatedAdded += 1;
+    }
+  }
+
+  if (relatedAdded < MAX_RELATED && repoFilesList.length > 0 && repoFilesList.length <= 300 && editedInfos.length > 0) {
+    const editedStems = editedInfos.map((i) => path.basename(i.normRel, path.extname(i.normRel))).filter((s) => s.length >= 3);
+    let reverseAdded = 0;
+    for (const candidateRel of repoFilesList) {
+      if (relatedAdded >= MAX_RELATED || reverseAdded >= 4) break;
+      if (seen.has(candidateRel) || GENERATED_OR_LOCK_RE.test(candidateRel) || SECRET_FILE_RE.test(candidateRel)) continue;
+      if (!/\.(?:m?js|cjs|ts|tsx|jsx)$/i.test(candidateRel)) continue;
+      const candEntry = resolveRepoEntry(candidateRel);
+      if (!resolveSafeRealPath(candEntry.abs, { mustStayUnder: candEntry.gitRoot || baseDir, blockSecrets: true }).ok) continue;
+      const raw = readSmallTextFile(candEntry.abs, MAX_PREPACK_FILE_BYTES);
+      if (!raw) continue;
+      if (editedStems.some((stem) => raw.includes(stem))) {
+        if (tryAddFile(candidateRel, 'RELATED CALLER', candEntry, { requireInsideRepo: true })) {
+          relatedAdded += 1;
+          reverseAdded += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    text: sections.join('\n\n'),
+    prepackedFiles,
+    omittedCount
+  };
+}
+
+// ---------------------------------------------------------------- Pillar 2: Round-Aware Incremental Checkpoints
+export function normalizeScopeKey(files = [], baseDir = process.cwd()) {
+  const list = (files || [])
+    .map((f) => {
+      const raw = String(f || '').trim();
+      if (!raw) return '';
+      if (path.isAbsolute(raw)) {
+        const rel = path.relative(baseDir, raw);
+        const usePath = rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) ? rel : raw;
+        return usePath.replace(/\\/g, '/');
+      }
+      return raw.replace(/\\/g, '/').replace(/^\.\//, '');
+    })
+    .filter(Boolean);
+  if (list.length === 0) return 'whole-repo';
+  return [...new Set(list)].sort().join('|');
+}
+
+export function getCheckpointPath({ cwd = process.cwd(), gitRoot = null, scopeKey = '', runner = 'default' } = {}) {
+  const rootDir = (process.env.REVIEW_GATE_CHECKPOINT_DIR || '').trim() || getDefaultCheckpointRoot();
+  const norm = normalizePathKey(gitRoot || cwd);
+  const hash = crypto.createHash('sha1').update(`${String(runner || 'default')}|${norm}|${String(scopeKey || '')}`).digest('hex').slice(0, 12);
+  return path.join(rootDir, `ckpt-${hash}.json`);
+}
+
+function pruneStaleCheckpoints(dir, excludeBaseName = '') {
+  if (!isOwnedDir(dir)) return;
+  const now = Date.now();
+  const stale = [];
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (name === excludeBaseName || !/^ckpt-[0-9a-f]{12}\.json$/.test(name)) continue;
+      const p = path.join(dir, name);
+      if (!isOwnedRegularFile(p)) continue;
+      const st = fs.lstatSync(p);
+      if (now - st.mtimeMs > CHECKPOINT_TTL_MS) {
+        stale.push(p);
+        if (stale.length >= 20) break;
+      }
+    }
+  } catch {
+    return;
+  }
+  for (const p of stale) {
+    try { fs.writeFileSync(p, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+  }
+  if (stale.length > 0) trashFilesSafe(stale);
+}
+
+export function loadCheckpoint(ckptPath) {
+  try {
+    if (!ckptPath || !isOwnedDir(path.dirname(ckptPath)) || !isOwnedRegularFile(ckptPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(ckptPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return null;
+    if (!Number.isFinite(parsed.createdAt) || Date.now() - parsed.createdAt > CHECKPOINT_TTL_MS) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function resolvePriorCheckpoint({
+  cwd = process.cwd(),
+  gitRoot = null,
+  runner = 'default',
+  scopeKey = 'whole-repo',
+  currentFiles = [],
+  useCache = true,
+  resetCheckpoint = false
+} = {}) {
+  if (!useCache || resetCheckpoint) return null;
+  const exact = loadCheckpoint(getCheckpointPath({ cwd, gitRoot, scopeKey, runner }));
+  if (exact) return exact;
+  if (scopeKey !== 'whole-repo' && Array.isArray(currentFiles) && currentFiles.length > 0) {
+    const whole = loadCheckpoint(getCheckpointPath({ cwd, gitRoot, scopeKey: 'whole-repo', runner }));
+    if (whole && whole.files && typeof whole.files === 'object') {
+      const normCurrent = currentFiles.map((f) => String(f || '').replace(/\\/g, '/'));
+      const covered = normCurrent.every((f) => Boolean(whole.files[f]));
+      if (covered) {
+        const scopedFiles = {};
+        for (const f of normCurrent) scopedFiles[f] = whole.files[f];
+        return { ...whole, files: scopedFiles };
+      }
+    }
+  }
+  return null;
+}
+
+export function saveCheckpoint(ckptPath, data) {
+  if (!ckptPath) return false;
+  const ok = writeAtomicFile(ckptPath, `${JSON.stringify({ version: 1, createdAt: Date.now(), ...data })}\n`);
+  if (ok) pruneStaleCheckpoints(path.dirname(ckptPath), path.basename(ckptPath));
+  return ok;
+}
+
+export function buildFileSnapshots({ cwd = process.cwd(), gitRoot = null, files = [], fileMap = null } = {}) {
+  const baseDir = gitRoot || cwd;
+  const snapshots = {};
+  let totalSnapshotBytes = 0;
+  for (const f of files || []) {
+    const entry = resolveFileEntry(f, baseDir, fileMap);
+    const abs = entry.abs;
+    const rel = (fileMap?.[f] || fileMap?.[entry.display]) ? entry.display : entry.rel;
+    const normRel = String(rel || '').replace(/\\/g, '/');
+    if (GENERATED_OR_LOCK_RE.test(normRel)) continue;
+    let isSymlink = false;
+    try { isSymlink = fs.lstatSync(abs).isSymbolicLink(); } catch {}
+    const safeSnap = resolveSafeRealPath(abs, {
+      mustStayUnder: isSymlink ? (entry.gitRoot || baseDir) : null,
+      blockSecrets: true
+    });
+    const isSecret = SECRET_FILE_RE.test(normRel) || safeSnap.reason === 'secret';
+    const omitContent = isSecret || (isSymlink && !safeSnap.ok);
+    if (!fs.existsSync(abs)) {
+      snapshots[rel] = { sha256: 'DELETED', lines: 0 };
+      continue;
+    }
+    const content = readSmallTextFile(abs, MAX_SNAPSHOT_FILE_BYTES);
+    if (content === null) {
+      try {
+        const st = fs.statSync(abs);
+        if (!st.isFile() || st.size > MAX_HASH_FILE_BYTES) {
+          snapshots[rel] = { sha256: st.isFile() ? 'OVERSIZED' : 'UNREADABLE', lines: 0, unreadable: true };
+          continue;
+        }
+        const buf = fs.readFileSync(abs);
+        const probeLen = Math.min(buf.length, 8192);
+        let isBinary = false;
+        for (let i = 0; i < probeLen; i++) {
+          if (buf[i] === 0) { isBinary = true; break; }
+        }
+        let lineCount = 0;
+        if (!isBinary) {
+          lineCount = buf.length === 0 ? 0 : 1;
+          for (let i = 0; i < buf.length; i++) {
+            if (buf[i] === 0x0a) lineCount += 1;
+          }
+        }
+        snapshots[rel] = { sha256: crypto.createHash('sha256').update(buf).digest('hex'), lines: lineCount };
+      } catch {
+        snapshots[rel] = { sha256: 'UNREADABLE', lines: 0, unreadable: true };
+      }
+      continue;
+    }
+    const entrySnap = {
+      sha256: sha256Text(content),
+      lines: content.split(/\r?\n/).length
+    };
+    if (!omitContent && totalSnapshotBytes + content.length <= MAX_TOTAL_SNAPSHOT_BYTES) {
+      entrySnap.content = content;
+      totalSnapshotBytes += content.length;
+    }
+    snapshots[rel] = entrySnap;
+  }
+  return snapshots;
+}
+
+function computeSimpleFileDeltaInfo(prevContent, curContent) {
+  if (prevContent === curContent) return { text: '', totalDeltaLines: 0, truncated: false };
+  if (typeof prevContent !== 'string' || typeof curContent !== 'string') {
+    return { text: '[snapshot unavailable; inspect full file]', totalDeltaLines: 0, truncated: true };
+  }
+  const a = prevContent.split(/\r?\n/);
+  const b = curContent.split(/\r?\n/);
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const removed = a.slice(prefix, a.length - suffix);
+  const added = b.slice(prefix, b.length - suffix);
+  const ctxBefore = b.slice(Math.max(0, prefix - 2), prefix).map((l) => ` ${l}`);
+  const ctxAfter = b.slice(b.length - suffix, b.length - suffix + 2).map((l) => ` ${l}`);
+  const lines = [
+    `@@ -${prefix + 1},${removed.length} +${prefix + 1},${added.length} @@`,
+    ...ctxBefore,
+    ...removed.slice(0, 60).map((l) => `-${l}`),
+    ...added.slice(0, 60).map((l) => `+${l}`),
+    ...ctxAfter
+  ];
+  const truncated = removed.length > 60 || added.length > 60;
+  if (truncated) {
+    lines.push(`... [delta truncated; ${removed.length} removed, ${added.length} added lines]`);
+  }
+  return {
+    text: lines.join('\n'),
+    totalDeltaLines: removed.length + added.length,
+    truncated
+  };
+}
+
+export function computeSimpleFileDelta(prevContent, curContent) {
+  return computeSimpleFileDeltaInfo(prevContent, curContent).text;
+}
+
+export function evaluateIncrementalPlan({
+  checkpoint,
+  headCommit = '',
+  model = '',
+  currentSnapshots = {},
+  totalDiffLines = 0,
+  forceFull = false,
+  resetCheckpoint = false,
+  multiRepo = false
+} = {}) {
+  const currentRelFiles = Object.keys(currentSnapshots);
+  for (const snap of Object.values(currentSnapshots)) {
+    if (snap?.unreadable) {
+      return { mode: 'full', round: 1, fallbackReason: 'unreadable-file-snapshot' };
+    }
+  }
+  if (forceFull || resetCheckpoint || process.env.REVIEW_GATE_FULL === '1') {
+    return { mode: 'full', round: 1, fallbackReason: 'explicit-full' };
+  }
+  if (multiRepo) {
+    return { mode: 'full', round: 1, fallbackReason: 'multi-repo-scope' };
+  }
+  if (!checkpoint) {
+    return { mode: 'full', round: 1, fallbackReason: 'no-valid-checkpoint' };
+  }
+  if (checkpoint.status === 'error' || !checkpoint.verdict) {
+    return { mode: 'full', round: 1, fallbackReason: 'previous-round-failed' };
+  }
+  if ((checkpoint.headCommit || '') !== (headCommit || '')) {
+    return { mode: 'full', round: 1, fallbackReason: 'head-commit-changed' };
+  }
+  if (model && (checkpoint.model || '') !== String(model)) {
+    return { mode: 'full', round: 1, fallbackReason: 'model-changed' };
+  }
+
+  const prevFiles = checkpoint.files || {};
+  const newlyTouched = [];
+  const changedSincePrev = [];
+  const unchangedSincePrev = [];
+  const deltaBlocks = [];
+  let changedLinesEst = 0;
+
+  for (const rel of currentRelFiles) {
+    const cur = currentSnapshots[rel];
+    const prev = prevFiles[rel];
+    if (!prev) {
+      newlyTouched.push(rel);
+      changedSincePrev.push(rel);
+      changedLinesEst += cur.lines || 20;
+      if (SHARED_CONTRACT_RE.test(rel)) {
+        return { mode: 'full', round: 1, fallbackReason: `shared-contract-added:${rel}` };
+      }
+      if (cur.content) {
+        deltaBlocks.push(`=== NEW SINCE ROUND ${checkpoint.round}: ${rel} ===\n${formatNumberedLines(cur.content.slice(0, 8000))}`);
+      }
+    } else if (prev.sha256 !== cur.sha256) {
+      changedSincePrev.push(rel);
+      if (SHARED_CONTRACT_RE.test(rel)) {
+        return { mode: 'full', round: 1, fallbackReason: `shared-contract-edited:${rel}` };
+      }
+      if (typeof prev.content !== 'string' || typeof cur.content !== 'string') {
+        return { mode: 'full', round: 1, fallbackReason: `snapshot-content-unavailable:${rel}` };
+      }
+      const deltaInfo = computeSimpleFileDeltaInfo(prev.content, cur.content);
+      if (deltaInfo.truncated) {
+        return { mode: 'full', round: 1, fallbackReason: `delta-truncated:${rel}` };
+      }
+      changedLinesEst += deltaInfo.totalDeltaLines || (Math.abs((cur.lines || 0) - (prev.lines || 0)) + 1);
+      deltaBlocks.push(`=== INTER-ROUND DELTA (${rel}) ===\n${deltaInfo.text}`);
+    } else {
+      unchangedSincePrev.push(rel);
+    }
+  }
+
+  for (const prevRel of Object.keys(prevFiles)) {
+    if (prevRel in currentSnapshots) continue;
+    changedSincePrev.push(prevRel);
+    changedLinesEst += prevFiles[prevRel]?.lines || 1;
+    if (SHARED_CONTRACT_RE.test(prevRel)) {
+      return { mode: 'full', round: 1, fallbackReason: `shared-contract-reverted:${prevRel}` };
+    }
+    deltaBlocks.push(`=== REVERTED / REMOVED SINCE ROUND ${checkpoint.round}: ${prevRel} ===`);
+  }
+
+  if (/^OK\s*(?:—|--|-)\s*no issues/i.test(String(checkpoint.verdict || '').trim()) && newlyTouched.length > 0) {
+    return { mode: 'full', round: 1, fallbackReason: 'new-files-after-ok' };
+  }
+  if (currentRelFiles.length > 0 && newlyTouched.length / currentRelFiles.length > 0.4) {
+    return { mode: 'full', round: 1, fallbackReason: 'churn-new-files-gt-40pct' };
+  }
+  if (totalDiffLines > 0 && changedLinesEst / totalDiffLines > 0.4) {
+    return { mode: 'full', round: 1, fallbackReason: 'churn-diff-lines-gt-40pct' };
+  }
+
+  return {
+    mode: 'incremental',
+    round: (Number(checkpoint.round) || 1) + 1,
+    priorVerdict: checkpoint.verdict || '',
+    priorFindings: checkpoint.findings || '',
+    changedSincePrev,
+    unchangedSincePrev,
+    deltaText: deltaBlocks.join('\n\n')
+  };
+}
+
+// ---------------------------------------------------------------- Pillar 3: Disable Unused MCPs in Codex Child
+export function getCodexDisableMcpArgs() {
+  const codexHome = (process.env.CODEX_HOME || '').trim() || path.join(os.homedir(), '.codex');
+  const cfgPath = path.join(codexHome, 'config.toml');
+  try {
+    if (!fs.existsSync(cfgPath)) return [];
+    const text = fs.readFileSync(cfgPath, 'utf8');
+    const seen = new Set();
+    const args = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('[')) continue;
+      // Match single-level [mcp_servers.<id>] with bare or quoted key and optional trailing comment.
+      const m = line.match(/^\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\](?:\s*(?:#.*)?)?$/);
+      if (!m) continue;
+      const id = m[1] ?? m[2] ?? m[3];
+      if (!id || !SAFE_CODEX_MCP_ID_RE.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      const keyPart = /^[A-Za-z0-9_-]+$/.test(id) ? id : JSON.stringify(id);
+      args.push('-c', `mcp_servers.${keyPart}.enabled=false`);
+    }
+    return args;
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------- Pillar 4: Deterministic Static-First Prompt Builder
+export function buildDeterministicReviewPrompt(changes, {
+  userRequest = '',
+  taskNotes = '',
+  promptTemplate = null,
+  prechecks = null,
+  incrementalPlan = null,
+  prepackedContext = null
+} = {}) {
+  const readOnlyRule = 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run mutating shell commands or tests, NEVER call MCP/web/browser tools, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.';
+  const depthRule = 'THOROUGH REVIEW: Pre-packed context is included below for speed, and you still have unlimited read-only file inspection tools (`read_file` / `Read` / `grep_search` / `Grep` / `Glob`) to trace callers, schemas, manifests, configs, and tests before concluding.';
+  const convergenceRule = 'CONVERGENCE & PRACTICALITY: Focus on concrete bugs, spec gaps, and realistic security/safety defects — do NOT fail a review over contrived CTF/adversarial obfuscation or theoretical extremes outside the practical threat model. On Round 2+ confirmation passes, ONLY verify prior findings are resolved and check for regressions introduced by the new delta; do NOT expand scope onto untouched code.';
+  const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
+
+  // 1) STATIC PREFIX (identical byte-for-byte across rounds for high prompt-cache hit rate)
+  const staticParts = [
+    'Independent Reviewer: Perform a thorough, strictly read-only technical and spec-compliance review.',
+    readOnlyRule,
+    depthRule,
+    convergenceRule,
+    ...(promptTemplate?.text
+      ? [
+          '=== REVIEW CRITERIA (review-prompt.md) ===',
+          promptTemplate.text,
+          ...(/OK\s*—\s*no issues/i.test(promptTemplate.text) ? [] : ['', outputRule])
+        ]
+      : [outputRule])
+  ];
+
+  // 2) SEMI-STATIC SECTION (sorted repo file list + original user request)
+  const semiStaticParts = [];
+  if (changes.repoFiles) {
+    const sortedRepoFiles = String(changes.repoFiles)
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b))
+      .join('\n');
+    semiStaticParts.push('=== REPO FILES ===', sortedRepoFiles, '');
+  }
+  if (userRequest) {
+    semiStaticParts.push('=== ORIGINAL USER REQUEST ===', userRequest, '');
+  }
+
+  // 3) DYNAMIC SECTION (pre-checks, incremental delta, diff, prepacked context, task notes)
+  const dynamicParts = [];
+  if (prechecks?.summaryText) {
+    dynamicParts.push('=== LOCAL STATIC PRE-CHECKS ===', prechecks.summaryText, '');
+  }
+  if (incrementalPlan?.mode === 'incremental') {
+    dynamicParts.push(
+      `=== INCREMENTAL REVIEW CONTEXT (Round ${incrementalPlan.round}) ===`,
+      `Previous round verdict: ${incrementalPlan.priorVerdict}`,
+      `Files changed since Round ${incrementalPlan.round - 1}: ${incrementalPlan.changedSincePrev.join(', ') || '(none)'}`,
+      `Files unchanged since Round ${incrementalPlan.round - 1}: ${incrementalPlan.unchangedSincePrev.join(', ') || '(none)'}`,
+      incrementalPlan.priorFindings ? `Prior findings to verify:\n${incrementalPlan.priorFindings}` : '',
+      incrementalPlan.deltaText ? `\n${incrementalPlan.deltaText}` : '',
+      `CONVERGENCE RULE (Round ${incrementalPlan.round}): Verify every prior finding is fixed AND check ONLY for regressions introduced by the inter-round delta and its direct callers. Do NOT hunt for new speculative/adversarial edge cases on unchanged code; if all prior findings are resolved with no real regressions, reply with exactly \`OK — no issues\`.`,
+      ''
+    );
+  }
+  if (changes.truncated && changes.patchPath) {
+    dynamicParts.push(
+      `Notice: Changes exceeded inline budget; read "${changes.patchPath}" for the full diff.`,
+      changes.text,
+      ''
+    );
+  } else {
+    dynamicParts.push(
+      changes.partial
+        ? '=== CHANGES (partial/truncated files may require read_file) ==='
+        : '=== CHANGES (100% complete inline diff) ===',
+      changes.text,
+      ''
+    );
+  }
+  if (prepackedContext?.text) {
+    dynamicParts.push('=== PRE-PACKED RELATED CONTEXT (edited files, tests, imports, callers) ===', prepackedContext.text, '');
+  }
+  if (taskNotes) {
+    dynamicParts.push('=== REVIEW SCOPE / TASK NOTES ===', taskNotes, '');
+  }
+
+  return [...staticParts, '', ...semiStaticParts, ...dynamicParts].filter((s) => s !== undefined).join('\n');
+}
+
+// ---------------------------------------------------------------- Pillar 5: Parallel Sharded Review
+export function planReviewShards({
+  changedFiles = [],
+  diffLength = 0,
+  forceNoShard = false,
+  isContinue = false,
+  isIncremental = false
+} = {}) {
+  if (forceNoShard || isContinue || isIncremental || process.env.REVIEW_GATE_SHARD === '0') {
+    return { enabled: false, shards: [] };
+  }
+  const minFiles = Number(process.env.REVIEW_GATE_SHARD_MIN_FILES) || DEFAULT_SHARD_MIN_FILES;
+  const minBytes = Number(process.env.REVIEW_GATE_SHARD_MIN_BYTES) || DEFAULT_SHARD_MIN_BYTES;
+  const list = [...new Set((changedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
+  if (list.length <= minFiles && diffLength <= minBytes) {
+    return { enabled: false, shards: [] };
+  }
+
+  const byTopDir = new Map();
+  for (const f of list) {
+    let group;
+    if (path.posix.isAbsolute(f) || /^[A-Za-z]:\//.test(f)) {
+      group = path.posix.dirname(f) || '(root)';
+    } else {
+      const slash = f.indexOf('/');
+      group = slash > 0 ? f.slice(0, slash) : '(root)';
+    }
+    if (!byTopDir.has(group)) byTopDir.set(group, []);
+    byTopDir.get(group).push(f);
+  }
+  if (byTopDir.size < 2) {
+    return { enabled: false, shards: [] };
+  }
+
+  const buckets = Array.from({ length: Math.min(MAX_SHARDS, byTopDir.size) }, () => ({
+    groups: [],
+    files: []
+  }));
+  const sortedGroups = [...byTopDir.entries()].sort((a, b) => b[1].length - a[1].length);
+  for (const [group, files] of sortedGroups) {
+    buckets.sort((a, b) => a.files.length - b.files.length);
+    buckets[0].groups.push(group);
+    buckets[0].files.push(...files);
+  }
+
+  return {
+    enabled: true,
+    shards: buckets
+      .filter((b) => b.files.length > 0)
+      .map((b, idx) => ({ id: `shard-${idx + 1}`, label: b.groups.join(', '), files: b.files }))
+  };
+}
+
+export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], userRequest = '', taskNotes = '', prechecks = null, promptTemplate = null } = {}) {
+  const shardBlocks = shardReports.map((s) => `--- ${s.id} (${s.label}: ${s.files.join(', ')}) ---\n${s.text}`).join('\n\n');
+  return [
+    'Independent Reviewer (Cross-Cutting Synthesis Pass):',
+    'STRICT READ-ONLY MODE: Inspect files read-only if needed; NEVER edit/create/delete files, NEVER run commands, NEVER call MCP/web tools, NEVER spawn subagents.',
+    'Multiple module shards were reviewed in parallel below. Inspect cross-module contracts, shared schemas/types, and deduplicate findings.',
+    'If all shards are clean and no cross-cutting issue exists, reply with exactly `OK — no issues`. Otherwise output the consolidated `[Critical]`/`[High]`/`[Medium]` list with exact `file:line`.',
+    promptTemplate?.text ? `=== REVIEW CRITERIA ===\n${promptTemplate.text}` : '',
+    userRequest ? `=== ORIGINAL USER REQUEST ===\n${userRequest}` : '',
+    taskNotes ? `=== REVIEW SCOPE / TASK NOTES ===\n${taskNotes}` : '',
+    prechecks?.summaryText ? `=== LOCAL STATIC PRE-CHECKS ===\n${prechecks.summaryText}` : '',
+    `=== ALL CHANGED FILES ===\n${allChangedFiles.join('\n')}`,
+    `=== SHARD REPORTS ===\n${shardBlocks}`
+  ].filter(Boolean).join('\n\n');
+}
+
+export function mergeShardResults(shardResults = [], synthesisResult = null) {
+  const failedShards = shardResults.filter((s) => s.failed);
+  if (failedShards.length > 0) {
+    const details = failedShards.map((s) => `${s.id} (${s.label}): ${s.error || 'failed'}`).join('; ');
+    return {
+      failed: true,
+      text: `Sharded review incomplete (${details}).\n\n${shardResults.filter((s) => s.text).map((s) => `[${s.id}] ${s.text}`).join('\n\n')}`.trim()
+    };
+  }
+  if (synthesisResult) {
+    const synthText = String(synthesisResult.text || '').trim();
+    if (synthesisResult.failed || !synthText) {
+      const reason = synthesisResult.error || 'empty or failed synthesis';
+      return {
+        failed: true,
+        text: `Cross-cutting synthesis failed (${reason}).\n\n${shardResults.filter((s) => s.text).map((s) => `[${s.id}] ${s.text}`).join('\n\n')}`.trim()
+      };
+    }
+    return { failed: false, text: synthText };
+  }
+  const issuesOnly = shardResults.filter((s) => !/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(String(s.text || '').trim()));
+  if (issuesOnly.length === 0) {
+    return { failed: false, text: 'OK — no issues' };
+  }
+  return {
+    failed: false,
+    text: issuesOnly.map((s) => `### [${s.id}: ${s.label}]\n${s.text.trim()}`).join('\n\n')
+  };
+}

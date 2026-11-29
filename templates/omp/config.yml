@@ -5,7 +5,7 @@ composer:
 theme:
   dark: titanium
   light: light
-setupVersion: 2
+setupVersion: 3
 modelRoles:
   default: custom/claude-sonnet-5:high
   smol: custom/claude-sonnet-5:medium
@@ -71,4 +71,6 @@ dev:
   autoqaConsent: granted
 advisor:
   enabled: true
+update:
+  auto: true
 

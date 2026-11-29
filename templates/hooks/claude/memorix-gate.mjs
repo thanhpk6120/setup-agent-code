@@ -185,7 +185,11 @@ function handleStop(payload) {
 }
 
 async function main() {
-  if (process.env.MEMORIX_GATE_ENABLED === '0') {
+  if (
+    process.env.MEMORIX_GATE_ENABLED === '0'
+    || process.env.REVIEW_GATE_READONLY === '1'
+    || process.env.REVIEW_GATE_READONLY === 'true'
+  ) {
     process.stdout.write('{}\n');
     return;
   }

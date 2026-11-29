@@ -63,9 +63,20 @@
         {
           "dest": "<dir>/SYSTEM.md",
           "code": "omp-system-md"
+        },
+        {
+          "dest": "<dir>/extensions/9remote.ts",
+          "code": "omp-retired-9remote"
+        },
+        {
+          "dest": "<ompExt>/9remote.ts",
+          "code": "omp-retired-9remote-ext"
         }
       ],
       "skillsDir": "<dir>/skills",
+      "agentSkills": [
+        "omp/skills/advisor"
+      ],
       "mcp": {
         "adapter": "omp-json",
         "file": "<dir>/mcp.json"
@@ -82,12 +93,35 @@
           "dest": "<dir>/models.yml",
           "kind": "yaml-plain",
           "preserve": true
+        },
+        {
+          "template": "omp/review-gate.json",
+          "dest": "<dir>/review-gate.json",
+          "kind": "json",
+          "preserve": true
+        },
+        {
+          "template": "omp/agents/advisor-readonly.md",
+          "dest": "<dir>/agents/advisor-readonly.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
         }
       ],
       "hooks": [
         {
           "template": "hooks/omp/no-hard-delete.ts",
           "dest": "<ompExt>/no-hard-delete.ts",
+          "register": null
+        },
+        {
+          "template": "hooks/omp/review-gate.ts",
+          "dest": "<ompExt>/review-gate.ts",
           "register": null
         },
         {
@@ -102,7 +136,12 @@
           "<dir>/AGENTS.md",
           "<dir>/RULES.md",
           "<dir>/mcp.json",
-          "<dir>/config.yml"
+          "<dir>/config.yml",
+          "<dir>/review-gate.json",
+          "<dir>/agents/advisor-readonly.md",
+          "<dir>/review-prompt.md",
+          "<ompExt>/review-gate.ts",
+          "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
           "<dir>/SYSTEM.md"
@@ -184,6 +223,9 @@
           "dest": "<dir>/settings.json",
           "kind": "json",
           "placeholders": true,
+          "preserveFromExisting": {
+            "env.ANTHROPIC_BASE_URL": "AI_BASE_URL"
+          },
           "stripKeysUnix": [
             "env.CLAUDE_CODE_USE_POWERSHELL_TOOL"
           ],
@@ -194,6 +236,18 @@
           "dest": "<dir>/review-gate.json",
           "kind": "json",
           "preserve": true
+        },
+        {
+          "template": "claude/agents/advisor-readonly.md",
+          "dest": "<dir>/agents/advisor-readonly.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
         }
       ],
       "hooks": [
@@ -203,9 +257,21 @@
           "register": {
             "file": "<dir>/settings.json",
             "event": "PreToolUse",
-            "matcher": "Bash",
+            "matcher": "Bash|PowerShell",
             "shape": "claude",
             "command": "node \"<trashGuardPath>/pre-tool.mjs\""
+          }
+        },
+        {
+          "template": "hooks/claude/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "PreToolUse",
+            "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|WebFetch|WebSearch|Agent|Task|mcp__.*",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --pre-tool",
+            "timeout": 5
           }
         },
         {
@@ -217,6 +283,18 @@
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/review-gate.mjs\"",
             "timeout": 10
+          }
+        },
+        {
+          "template": "hooks/claude/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "PostToolUse",
+            "matcher": "Bash|PowerShell|Agent|Task",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --post-tool",
+            "timeout": 5
           }
         },
         {
@@ -260,6 +338,11 @@
           "template": "hooks/claude/hud.mjs",
           "dest": "<dir>/hud/hud.mjs",
           "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-accel.mjs",
+          "dest": "<dir>/hooks/review-gate-accel.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -268,7 +351,10 @@
           "<claudeJson>",
           "<dir>/settings.json",
           "<dir>/review-gate.json",
+          "<dir>/agents/advisor-readonly.md",
+          "<dir>/review-prompt.md",
           "<dir>/hooks/review-gate.mjs",
+          "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
@@ -349,6 +435,9 @@
           "dest": "<dir>/opencode.json",
           "kind": "json",
           "mcpMerge": true,
+          "preserveFromExisting": {
+            "providers.custom.settings.baseURL": "AI_BASE_URL"
+          },
           "stripKeys": [
             "plugin",
             "permission"
@@ -364,6 +453,18 @@
           "dest": "<dir>/review-gate.json",
           "kind": "json",
           "preserve": true
+        },
+        {
+          "template": "opencode/agents/advisor-readonly.md",
+          "dest": "<dir>/agents/advisor-readonly.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
         }
       ],
       "hooks": [
@@ -374,6 +475,14 @@
         {
           "template": "hooks/opencode/review-gate.js",
           "dest": "<dir>/plugins/review-gate.js"
+        },
+        {
+          "template": "hooks/opencode/review-gate-run.mjs",
+          "dest": "<dir>/hooks/review-gate-run.mjs"
+        },
+        {
+          "template": "hooks/common/review-gate-accel.mjs",
+          "dest": "<dir>/hooks/review-gate-accel.mjs"
         },
         {
           "whenMcp": "memorix",
@@ -387,8 +496,12 @@
           "<dir>/opencode.json",
           "<dir>/package.json",
           "<dir>/review-gate.json",
+          "<dir>/agents/advisor-readonly.md",
+          "<dir>/review-prompt.md",
           "<dir>/plugins/no-hard-delete.js",
           "<dir>/plugins/review-gate.js",
+          "<dir>/hooks/review-gate-run.mjs",
+          "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ]
       },
@@ -463,16 +576,55 @@
           "template": "codex/config.toml",
           "dest": "<dir>/config.toml",
           "kind": "toml",
-          "mcpMerge": true
+          "mcpMerge": true,
+          "preserveFromExisting": {
+            "model_providers.custom.base_url": "AI_BASE_URL"
+          }
         },
         {
           "template": "codex/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
           "preserve": true
+        },
+        {
+          "template": "codex/agents/advisor-readonly.toml",
+          "dest": "<dir>/agents/advisor-readonly.toml",
+          "kind": "toml-plain",
+          "preserve": false
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
         }
       ],
       "hooks": [
+        {
+          "template": "hooks/claude/pre-tool.mjs",
+          "dest": "<dir>/hooks/pre-tool.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "PreToolUse",
+            "matcher": "Bash|bash|PowerShell|powershell|shell|shell_command|exec_command|run_command",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/pre-tool.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/codex/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "PreToolUse",
+            "matcher": "apply_patch|write_file|edit_file|create_file|replace_file_content|Bash|bash|PowerShell|powershell|shell|shell_command|exec_command|run_command|spawn_agent|Agent|Task|invoke_subagent|mcp__.*",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --pre-tool",
+            "timeout": 5
+          }
+        },
         {
           "template": "hooks/codex/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
@@ -483,6 +635,23 @@
             "command": "node \"<dirPath>/hooks/review-gate.mjs\"",
             "timeout": 10
           }
+        },
+        {
+          "template": "hooks/codex/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "PostToolUse",
+            "matcher": "Bash|bash|PowerShell|powershell|shell|shell_command|exec_command|run_command|spawn_agent|Agent|Task|invoke_subagent",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --post-tool",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/common/review-gate-accel.mjs",
+          "dest": "<dir>/hooks/review-gate-accel.mjs",
+          "register": null
         },
         {
           "whenMcp": "memorix",
@@ -527,7 +696,11 @@
           "<dir>/AGENTS.md",
           "<dir>/config.toml",
           "<dir>/review-gate.json",
+          "<dir>/agents/advisor-readonly.toml",
+          "<dir>/review-prompt.md",
+          "<dir>/hooks/pre-tool.mjs",
           "<dir>/hooks/review-gate.mjs",
+          "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/hooks.json",
           "<dir>/skills/advisor/SKILL.md"
         ],
@@ -600,6 +773,9 @@
       ],
       "forbiddenFiles": [],
       "skillsDir": "<dir>/skills",
+      "agentSkills": [
+        "dsh/skills/advisor"
+      ],
       "mcp": {
         "adapter": "dsh-yaml",
         "file": "<profile>/cordis.patch.yml"
@@ -638,6 +814,12 @@
             "memory-memorix"
           ],
           "whenMcp": "memorix"
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
         }
       ],
       "credentialFile": {
@@ -677,7 +859,9 @@
         "files": [
           "<dir>/AGENTS.md",
           "<profile>/cordis.patch.yml",
-          "<credentials>"
+          "<credentials>",
+          "<dir>/review-prompt.md",
+          "<dir>/skills/advisor/SKILL.md"
         ]
       }
     },
@@ -778,6 +962,10 @@
           "dest": "<dir>/settings.json",
           "kind": "json",
           "placeholders": true,
+          "preserveFromExisting": {
+            "model": "AGY_MODEL",
+            "agentMode": "AGY_AGENT_MODE"
+          },
           "stripKeys": [
             "sandbox",
             "telemetry",
@@ -790,6 +978,18 @@
           "template": "antigravity/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
+          "preserve": true
+        },
+        {
+          "template": "antigravity/agents/advisor-readonly/agent.md",
+          "dest": "<geminiConfig>/agents/advisor-readonly/agent.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
           "preserve": true
         }
       ],
@@ -815,11 +1015,96 @@
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
             "file": "<geminiConfig>/hooks.json",
+            "name": "review-gate-readonly",
+            "shape": "antigravity",
+            "event": "PreToolUse",
+            "matcher": [
+              "write_file",
+              "edit_file",
+              "replace_file_content",
+              "multi_replace_file_content",
+              "write_to_file",
+              "sed_file",
+              "notebook_edit",
+              "apply_patch",
+              "delete_file",
+              "create_file",
+              "multi_edit",
+              "move_file",
+              "rename_file",
+              "remove_file",
+              "write",
+              "edit",
+              "patch",
+              "run_command",
+              "send_command_input",
+              "shell",
+              "exec_command",
+              "bash",
+              "Bash",
+              "powershell",
+              "PowerShell",
+              "invoke_subagent",
+              "define_subagent",
+              "run_workflow",
+              "swarm",
+              "manage_subagents",
+              "manage_task",
+              "send_message",
+              "ask_question",
+              "update_steps",
+              "enter_plan_mode",
+              "exit_plan_mode",
+              "schedule",
+              "search_web",
+              "read_url_content",
+              "execute_url",
+              "open_browser_url",
+              "call_mcp_tool",
+              "list_resources",
+              "read_resource",
+              "generate_image",
+              "mcp_.*",
+              "browser_.*"
+            ],
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --pre-tool",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/antigravity/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<geminiConfig>/hooks.json",
             "name": "review-gate",
             "shape": "antigravity",
             "event": "Stop",
             "command": "node \"<dirPath>/hooks/review-gate.mjs\"",
             "timeout": 10
+          }
+        },
+        {
+          "template": "hooks/antigravity/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<geminiConfig>/hooks.json",
+            "name": "review-gate",
+            "shape": "antigravity",
+            "event": "PostInvocation",
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --report",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/antigravity/review-gate.mjs",
+          "dest": "<dir>/hooks/review-gate.mjs",
+          "register": {
+            "file": "<geminiConfig>/hooks.json",
+            "name": "review-gate",
+            "shape": "antigravity",
+            "event": "PreInvocation",
+            "command": "node \"<dirPath>/hooks/review-gate.mjs\" --report",
+            "timeout": 5
           }
         },
         {
@@ -865,6 +1150,11 @@
           "template": "hooks/antigravity/hud.mjs",
           "dest": "<dir>/hud/hud.mjs",
           "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-accel.mjs",
+          "dest": "<dir>/hooks/review-gate-accel.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -874,7 +1164,11 @@
           "<dir>/review-gate.json",
           "<geminiConfig>/mcp_config.json",
           "<geminiConfig>/skills/advisor/SKILL.md",
+          "<geminiConfig>/agents/advisor-readonly/agent.md",
+          "<dir>/review-prompt.md",
+          "<dir>/hooks/pre-tool.mjs",
           "<dir>/hooks/review-gate.mjs",
+          "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/hud/hud.mjs"
         ],
         "forbiddenAbsent": [
@@ -934,6 +1228,9 @@
       ],
       "forbiddenFiles": [],
       "skillsDir": "<dir>/skills",
+      "agentSkills": [
+        "goose/skills/advisor"
+      ],
       "mcp": {
         "adapter": "goose-yaml",
         "file": "<dir>/config.yaml"
@@ -945,13 +1242,21 @@
           "kind": "yaml",
           "mcpMerge": true,
           "preserve": true
+        },
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
         }
       ],
       "hooks": [],
       "verify": {
         "files": [
           "<dir>/.goosehints",
-          "<dir>/config.yaml"
+          "<dir>/config.yaml",
+          "<dir>/review-prompt.md",
+          "<dir>/skills/advisor/SKILL.md"
         ]
       }
     },
@@ -1013,16 +1318,28 @@
       ],
       "forbiddenFiles": [],
       "skillsDir": "<dir>/skills",
+      "agentSkills": [
+        "roo/skills/advisor"
+      ],
       "mcp": {
         "adapter": "json-mcpServers",
         "file": "<rooSettings>/mcp_settings.json"
       },
-      "configs": [],
+      "configs": [
+        {
+          "template": "common/review-prompt.md",
+          "dest": "<dir>/review-prompt.md",
+          "kind": "markdown",
+          "preserve": true
+        }
+      ],
       "hooks": [],
       "verify": {
         "files": [
           "<dir>/rules/AGENTS.md",
-          "<rooSettings>/mcp_settings.json"
+          "<rooSettings>/mcp_settings.json",
+          "<dir>/review-prompt.md",
+          "<dir>/skills/advisor/SKILL.md"
         ]
       }
     }

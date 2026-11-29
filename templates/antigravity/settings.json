@@ -5,6 +5,6 @@
     "command": "node __AGY_HUD_PATH__",
     "enabled": true
   },
-  "toolPermission": "request-review",
+  "agentMode": "__AGY_AGENT_MODE__",
   "artifactReviewPolicy": "always-proceed"
 }

@@ -4,7 +4,11 @@
 // - tool_result: displays a compact UI/chat notification whenever a Memorix MCP tool completes.
 // - agent_end: if files were edited without a subsequent Memorix save call, sends one followUp reminder.
 interface PiContext {
+  agent?: { name?: string };
   ui?: { notify?(message: string, level?: 'info' | 'warning' | 'error'): void };
+}
+function isReadOnlyAgent(ctx?: PiContext): boolean {
+  return String(ctx?.agent?.name || '').trim().toLowerCase() === 'advisor-readonly';
 }
 interface PiInstance {
   on(event: string, handler: (event: unknown, ctx?: PiContext) => unknown): void;
@@ -47,8 +51,8 @@ export default function (pi: PiInstance) {
     blockedOnce = false;
   });
 
-  pi.on('before_agent_start', () => {
-    if (process.env.MEMORIX_GATE_ENABLED === '0' || seenStart) return;
+  pi.on('before_agent_start', (_event: unknown, ctx?: PiContext) => {
+    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true' || seenStart) return;
     seenStart = true;
     return {
       message: {
@@ -80,7 +84,7 @@ export default function (pi: PiInstance) {
   });
 
   pi.on('tool_result', (event: unknown, ctx?: PiContext) => {
-    if (process.env.MEMORIX_GATE_ENABLED === '0' || !event || typeof event !== 'object') return;
+    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true' || !event || typeof event !== 'object') return;
     const obj = event as Record<string, unknown>;
     const tool = String(obj.toolName || obj.name || '');
     if (!MEMORIX_ANY_RE.test(tool.toLowerCase())) return;
@@ -94,8 +98,8 @@ export default function (pi: PiInstance) {
     }
   });
 
-  pi.on('agent_end', () => {
-    if (process.env.MEMORIX_GATE_ENABLED === '0' || !dirty) return;
+  pi.on('agent_end', (_event: unknown, ctx?: PiContext) => {
+    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true' || !dirty) return;
     if (blockedOnce) {
       dirty = false;
       blockedOnce = false;

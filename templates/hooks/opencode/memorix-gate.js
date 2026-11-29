@@ -27,6 +27,12 @@ function summarizeOutput(raw) {
   return joined.length > 200 ? `${joined.slice(0, 197)}...` : joined;
 }
 
+function isReadOnlyAgent(event) {
+  const raw = event?.agent;
+  const name = typeof raw === 'object' && raw ? (raw.id || raw.name || '') : (raw || '');
+  return String(name).trim().toLowerCase() === 'advisor-readonly';
+}
+
 export default Plugin.define({
   id: 'memorix-gate',
   async setup(ctx) {
@@ -35,7 +41,7 @@ export default Plugin.define({
     const editState = new Map();
 
     await ctx.session.hook('context', (event) => {
-      if (process.env.MEMORIX_GATE_ENABLED === '0') return;
+      if (isReadOnlyAgent(event) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') return;
       if (!event?.sessionID) return;
       if (loadedSessions.has(event.sessionID) || remindedStart.has(event.sessionID)) return;
       remindedStart.add(event.sessionID);
@@ -47,6 +53,7 @@ export default Plugin.define({
     });
 
     await ctx.tool.hook('execute.after', async (event) => {
+      if (isReadOnlyAgent(event) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') return;
       if (event.status !== 'completed' || !event.sessionID) return;
       const tool = String(event.tool || '').toLowerCase();
       if (MEMORIX_ANY_RE.test(tool)) {
@@ -76,7 +83,7 @@ export default Plugin.define({
     });
 
     await ctx.session.hook('experimental.idle', async (event) => {
-      if (process.env.MEMORIX_GATE_ENABLED === '0') {
+      if (isReadOnlyAgent(event) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') {
         editState.delete(event.sessionID);
         return;
       }

@@ -4,6 +4,6 @@
 - **Modular rules:** `~/.claude/rules/*.md` loads with the same priority as `CLAUDE.md`; path-scoped rules use `paths:` frontmatter.
 - **Skills:** `~/.claude/skills/<name>/SKILL.md` (also read by OpenCode when Claude compatibility is enabled).
 - **MCP:** `~/.claude.json` (`mcpServers`). Settings, permissions, model aliases and env live in `~/.claude/settings.json`.
-- **Hooks:** `PreToolUse` in `settings.json`; the trash-guard handler runs through `node`.
+- **Hooks:** `PreToolUse` in `settings.json` (`Bash|PowerShell` trash-guard `pre-tool.mjs`, `review-gate.mjs`, and `memorix-gate.mjs`).
 - **Size:** keep `CLAUDE.md` under ~200 lines; move task-specific procedures into skills or rules to preserve adherence.
-- **Subagents & parallelism:** Spawn multiple `Agent`/`Task` calls in one turn for independent exploration or non-overlapping edits/tests; subagents use `CLAUDE_CODE_SUBAGENT_MODEL` (`sonnet[1m]`).
+- **Subagents & parallelism:** Spawn multiple `Agent`/`Task` calls in one turn for independent exploration or non-overlapping edits/tests; subagents use `CLAUDE_CODE_SUBAGENT_MODEL` (`sonnet[1m]`). Use `subagent_type: "advisor-readonly"` (strictly read-only `Read`/`Grep`/`Glob`, `model: inherit`, no `Bash`/edits) for post-edit Independent Reviewer checks.

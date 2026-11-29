@@ -77,14 +77,17 @@ export function trash(target, dryRun = false) {
   if (isWin) {
     const isDir = fs.statSync(target).isDirectory();
     const method = isDir ? 'DeleteDirectory' : 'DeleteFile';
-    const escaped = target.replace(/'/g, "''");
     const script = [
       'Add-Type -AssemblyName Microsoft.VisualBasic',
-      `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}('${escaped}',` +
+      `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}($env:SAC_TRASH_TARGET,` +
       `[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,` +
       `[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)`
     ].join('; ');
-    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      env: { ...process.env, SAC_TRASH_TARGET: target },
+      windowsHide: true
+    });
     if (r.status !== 0) {
       log.warn(`Khong chuyen duoc vao Recycle Bin: ${target} (${(r.stderr || '').trim()})`);
       return false;
@@ -95,9 +98,53 @@ export function trash(target, dryRun = false) {
   const trashDir = path.join(os.homedir(), '.Trash');
   ensureDir(trashDir);
   const dest = path.join(trashDir, `${path.basename(target)}.${Date.now()}`);
-  fs.renameSync(target, dest);
-  log.debug(`trash: ${target} -> ${dest}`);
-  return true;
+  try {
+    fs.renameSync(target, dest);
+    log.debug(`trash: ${target} -> ${dest}`);
+    return true;
+  } catch (err) {
+    if (err?.code !== 'EXDEV') throw err;
+    for (const [cmd, args] of [['gio', ['trash', '--', target]], ['trash-put', ['--', target]]]) {
+      const r = spawnSync(cmd, args, { encoding: 'utf8' });
+      if (r.status === 0) {
+        log.debug(`trash (${cmd}): ${target}`);
+        return true;
+      }
+    }
+    const canonicalDir = (p) => {
+      try {
+        return fs.realpathSync(p);
+      } catch {
+        return path.resolve(p);
+      }
+    };
+    const tmpBase = canonicalDir(os.tmpdir());
+    const resolvedTargetParent = canonicalDir(path.dirname(target));
+    const resolvedTarget = path.join(resolvedTargetParent, path.basename(path.resolve(target)));
+    const uidSuffix = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+    const sameFsTrash = path.join(tmpBase, `.setup-agent-code-trash-${uidSuffix}`);
+    const isInsideTmp = resolvedTarget.startsWith(`${tmpBase}${path.sep}`);
+    const isInsideSameFsTrash = resolvedTarget === sameFsTrash || resolvedTarget.startsWith(`${sameFsTrash}${path.sep}`);
+    if (isInsideTmp && !isInsideSameFsTrash) {
+      try {
+        fs.mkdirSync(sameFsTrash, { recursive: true, mode: 0o700 });
+        const st = fs.lstatSync(sameFsTrash);
+        const ownerOk = typeof process.getuid !== 'function' || st.uid === process.getuid();
+        if (!st.isDirectory() || st.isSymbolicLink() || !ownerOk) {
+          throw new Error(`Unsafe EXDEV trash dir: ${sameFsTrash}`);
+        }
+        const tmpDest = path.join(sameFsTrash, `${path.basename(target)}.${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+        fs.renameSync(resolvedTarget, tmpDest);
+        log.debug(`trash (same-fs tmp): ${target} -> ${tmpDest}`);
+        return true;
+      } catch (tmpErr) {
+        log.warn(`Khong chuyen duoc vao Trash (EXDEV fallback): ${target} (${tmpErr?.message || tmpErr})`);
+        return false;
+      }
+    }
+    log.warn(`Khong chuyen duoc vao Trash (EXDEV): ${target}`);
+    return false;
+  }
 }
 
 export function which(cmd) {

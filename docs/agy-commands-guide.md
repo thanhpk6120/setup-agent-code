@@ -182,7 +182,7 @@ Gõ `/` trong ô nhập lệnh của `agy` để mở menu gợi ý (gõ tiếp 
 - **`/plugin [list|install|uninstall|enable|disable]`** *(Alias: `/plugins`)*
   - **Chức năng:** Mở Marketplace / quản lý plugin đóng gói sẵn (skills, MCP, subagents, rules, hooks).
 - **`/advisor [inherit|flash_lite|flash|pro|<model-id>|on|off|status]`** *(Custom skill của bộ cài `setup-agent-code`)*
-  - **Chức năng:** Cấu hình model hoặc bật/tắt Stop hook `review-gate` (lưu tại `~/.gemini/antigravity-cli/review-gate.json`).
+  - **Chức năng:** Cấu hình model hoặc bật/tắt Stop hook `review-gate` (lưu tại `~/.gemini/antigravity-cli/review-gate.json`). Exact model ID chạy qua `--agent advisor-readonly` + `--settings` chỉ đọc nghiêm ngặt, tự nạp tiêu chí review tùy biến tại `~/.gemini/antigravity-cli/review-prompt.md`, đóng gói ngữ cảnh qua file tạm `--packet` (gom yêu cầu user đa lượt + danh sách file sửa, hỗ trợ `--task-file`, tự dọn vào Recycle Bin sau khi chạy), inline budget `250 KB` / patch `10 MB` / index `2,000` file ưu tiên thư mục đang sửa / user request `16 KB`, đọc không giới hạn file phụ thuộc, timeout 30 phút (`1800s`), đồng thời stream heartbeat `15s` + bước đọc/thinking theo thời gian thực ra `stderr` (tùy chỉnh qua `REVIEW_GATE_HEARTBEAT_MS` / `REVIEW_GATE_QUIET=1`).
 
 ### G. Cấu hình CLI, Model & Tài khoản
 

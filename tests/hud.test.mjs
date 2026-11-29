@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as U from '../core/lib/util.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const AGY_HUD = path.join(ROOT, 'templates', 'hooks', 'antigravity', 'hud.mjs');
@@ -15,6 +17,8 @@ function stripAnsi(str) {
 }
 
 function runHud(scriptPath, payload, homeDir) {
+  const tmpDir = path.join(homeDir, 'tmp');
+  fs.mkdirSync(tmpDir, { recursive: true });
   const res = spawnSync(process.execPath, [scriptPath], {
     input: JSON.stringify(payload),
     encoding: 'utf8',
@@ -22,6 +26,10 @@ function runHud(scriptPath, payload, homeDir) {
       ...process.env,
       HOME: homeDir,
       USERPROFILE: homeDir,
+      CLAUDE_CONFIG_DIR: path.join(homeDir, '.claude'),
+      TMP: tmpDir,
+      TEMP: tmpDir,
+      TMPDIR: tmpDir,
     },
     timeout: 10000,
   });
@@ -120,7 +128,7 @@ test('antigravity hud: tracks parallel subagents FIFO and clears on completion o
     const outRestart = runHud(AGY_HUD, payload, tmpHome);
     assert.doesNotMatch(outRestart, /agents:/);
   } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    U.trash(tmpHome);
   }
 });
 
@@ -178,7 +186,7 @@ test('claude hud: avoids false 100% when context_window missing and renders git 
     );
     assert.match(outWithCtx, /36%/);
   } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    U.trash(tmpHome);
   }
 });
 
@@ -205,7 +213,9 @@ test('hud scripts exit immediately when stdin stays open after JSON payload', as
 test('antigravity hud: renders Tier 1-3 fields, /goal lifecycle + >512KB persistence, checklist, phase, and layout', () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-t3-'));
   const sessionId = 'sess-goal-1';
-  const goalCacheFile = path.join(os.tmpdir(), `agy-hud-goal-${sessionId}.json`);
+  const tmpDir = path.join(tmpHome, 'tmp');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const goalCacheFile = path.join(tmpDir, `agy-hud-goal-${sessionId}.json`);
   try {
     const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
     const logDir = path.join(agyDir, 'brain', sessionId, '.system_generated', 'logs');
@@ -346,8 +356,8 @@ test('antigravity hud: renders Tier 1-3 fields, /goal lifecycle + >512KB persist
     assert.match(outDone2, /✓ GOAL/);
     assert.match(outDone1, /plan/);
   } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
-    fs.rmSync(goalCacheFile, { force: true });
+    U.trash(tmpHome);
+    U.trash(goalCacheFile);
   }
 });
 
@@ -429,7 +439,7 @@ test('claude hud: renders Tier 1-3 fields (cost, lines, rate_limits, cache%, Tod
     assert.match(lines[1], /5h:80% 7d:15%/);
     assert.match(lines[1], /☑ 1\/3: Implementing HUD/);
   } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    U.trash(tmpHome);
   }
 });
 
@@ -534,6 +544,651 @@ test('hud display fixes: suppresses thinking when idle, uses consistent │, ren
     );
     assert.match(outClaudeZero, /░░░░░░░░░░ 0%/);
   } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+    U.trash(tmpHome);
+  }
+});
+
+test('hud upgrades: displays request elapsed time next to session and tok/s speed in quota display', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-req-speed-'));
+  const tmpDir = path.join(tmpHome, 'tmp');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const agySid = 'sess-req-agy-1';
+  const claudeSid = 'sess-req-claude-1';
+  const cleanupPaths = [
+    path.join(tmpDir, `agy-hud-session-${agySid}.json`),
+    path.join(tmpDir, `agy-hud-goal-${agySid}.json`),
+    path.join(tmpDir, `agy-hud-req-${agySid}.json`),
+    path.join(tmpDir, `agy-hud-speed-${agySid}.json`),
+    path.join(tmpDir, `claude-hud-session-${claudeSid}.json`),
+    path.join(tmpDir, `claude-hud-req-${claudeSid}.json`),
+    path.join(tmpDir, `claude-hud-speed-${claudeSid}.json`),
+  ];
+
+  try {
+    // 1) Antigravity HUD: active req:<dur> next to session:<dur>, transcript step tok/s, idle freeze, and >512KB persistence
+    const agyLogDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', agySid, '.system_generated', 'logs');
+    fs.mkdirSync(agyLogDir, { recursive: true });
+    const agyTranscript = path.join(agyLogDir, 'transcript.jsonl');
+    const now = Date.now();
+    const sessStartIso = new Date(now - 600_000).toISOString();
+    const reqStartIso = new Date(now - 65_000).toISOString();
+    const planStartIso = new Date(now - 20_000).toISOString();
+    const genericEndIso = new Date(now - 10_000).toISOString();
+
+    const agyEntries = [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: sessStartIso, content: 'older turn' },
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: reqStartIso, content: 'current request' },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: planStartIso, output_tokens: 500 },
+      { type: 'GENERIC', created_at: genericEndIso, content: 'tool result' },
+    ];
+    fs.writeFileSync(agyTranscript, agyEntries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const agyPayload = {
+      session_id: agySid,
+      transcript_path: agyTranscript,
+      agent_state: 'working',
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+      workspace: { current_dir: ROOT },
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.92, reset_in_seconds: 3600 },
+        'gemini-weekly': { remaining_fraction: 0.7, reset_in_seconds: 86400 },
+      },
+      context_window: { used_percentage: 15, context_window_size: 1000000, current_usage: { input_tokens: 150000 } },
+    };
+
+    const agyActiveOut = runHud(AGY_HUD, agyPayload, tmpHome);
+    assert.match(agyActiveOut, /5h:92%\/1h 7d:70%\/1d 50 tok\/s/);
+    assert.match(agyActiveOut, /session:10m │ req:1m(?:0[4-9]|1\d|20)s/);
+
+    // Idle and initializing states freeze req duration at requestLastTimestamp (55s) instead of mtimeMs (now)
+    const agyIdleOut = runHud(AGY_HUD, { ...agyPayload, agent_state: 'idle' }, tmpHome);
+    assert.match(agyIdleOut, /session:10m │ req:55s/);
+    const agyInitOut = runHud(AGY_HUD, { ...agyPayload, agent_state: 'initializing' }, tmpHome);
+    assert.match(agyInitOut, /session:10m │ req:55s/);
+
+    // Explicit payload total_output_tokens + total_api_duration_ms overrides transcript speed
+    const agyApiOut = runHud(
+      AGY_HUD,
+      {
+        ...agyPayload,
+        cost: { total_usd: 0.1, total_api_duration_ms: 4000 },
+        context_window: { ...agyPayload.context_window, total_output_tokens: 400 },
+      },
+      tmpHome,
+    );
+    assert.match(agyApiOut, /5h:92%\/1h 7d:70%\/1d 100 tok\/s/);
+
+    // Explicit tokens_per_second works standalone even without quota buckets
+    const agyNoQuotaOut = runHud(
+      AGY_HUD,
+      {
+        session_id: agySid,
+        transcript_path: agyTranscript,
+        agent_state: 'working',
+        model: { display_name: 'Gemini 4 Neon (XHigh)' },
+        workspace: { current_dir: ROOT },
+        tokens_per_second: 87.6,
+      },
+      tmpHome,
+    );
+    assert.match(agyNoQuotaOut, /88 tok\/s/);
+
+    // Scroll transcript > 512 KB -> cached reqStart persists
+    const filler = JSON.stringify({ type: 'GENERIC', created_at: genericEndIso, content: 'x'.repeat(1024) });
+    fs.appendFileSync(agyTranscript, `${Array(600).fill(filler).join('\n')}\n`, 'utf8');
+    const agyScrolledOut = runHud(AGY_HUD, agyPayload, tmpHome);
+    assert.match(agyScrolledOut, /session:10m │ req:1m/);
+
+    // 2) Claude HUD: active req:<dur> ignores tool_result user msgs, freezes on turn_duration, and computes live delta tok/s
+    const cNow1 = Date.now();
+    const claudeProj = path.join(tmpHome, '.claude', 'projects', 'proj-req');
+    fs.mkdirSync(claudeProj, { recursive: true });
+    const claudeTranscript = path.join(claudeProj, `${claudeSid}.jsonl`);
+    const cReqStartIso = new Date(cNow1 - 45_000).toISOString();
+    const cToolResIso = new Date(cNow1 - 30_000).toISOString();
+    const cAsstIso = new Date(cNow1 - 20_000).toISOString();
+
+    const claudeEntries = [
+      { type: 'user', timestamp: new Date(cNow1 - 300_000).toISOString(), message: { role: 'user', content: 'first prompt' } },
+      { type: 'user', timestamp: cReqStartIso, message: { role: 'user', content: 'second prompt' } },
+      { type: 'user', timestamp: cToolResIso, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] } },
+      {
+        type: 'assistant',
+        timestamp: cAsstIso,
+        message: { id: 'msg-1', role: 'assistant', usage: { output_tokens: 300 }, content: [{ type: 'text', text: 'working' }] },
+      },
+    ];
+    fs.writeFileSync(claudeTranscript, claudeEntries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const claudeBase = {
+      session_id: claudeSid,
+      transcript_path: claudeTranscript,
+      model: { display_name: 'Claude Sonnet 4.5' },
+      workspace: { current_dir: ROOT },
+      rate_limits: { five_hour: { used_percentage: 20 }, seven_day: { used_percentage: 40 } },
+      context_window: { remaining_percentage: 80, total_output_tokens: 500 },
+      cost: { total_cost_usd: 0.25, total_api_duration_ms: 10_000 },
+    };
+
+    // First render: average 500 tok / 10s = 50 tok/s, active req:45s
+    const cOut1 = runHud(CLAUDE_HUD, claudeBase, tmpHome);
+    assert.match(cOut1, /5h:80% 7d:60% 50 tok\/s/);
+    assert.match(cOut1, /session:5m │ req:(?:4[4-9]|5\d|1m0[0-5])s/);
+
+    // Multi-chunk message.id aggregation in transcript fallback (first chunk 10 tok, final chunk 300 tok over 10s -> 30 tok/s, not 1 tok/s)
+    const multiProj = path.join(tmpHome, '.claude', 'projects', 'proj-multi');
+    fs.mkdirSync(multiProj, { recursive: true });
+    const multiTranscript = path.join(multiProj, 'sess-multi.jsonl');
+    fs.writeFileSync(
+      multiTranscript,
+      [
+        JSON.stringify({ type: 'user', timestamp: new Date(now - 20_000).toISOString(), message: { role: 'user', content: 'multi chunk' } }),
+        JSON.stringify({ type: 'assistant', timestamp: new Date(now - 18_000).toISOString(), message: { id: 'm-multi', role: 'assistant', usage: { output_tokens: 10 }, content: [{ type: 'thinking', thinking: '...' }] } }),
+        JSON.stringify({ type: 'assistant', timestamp: new Date(now - 10_000).toISOString(), message: { id: 'm-multi', role: 'assistant', usage: { output_tokens: 300 }, content: [{ type: 'text', text: 'done' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cMultiOut = runHud(
+      CLAUDE_HUD,
+      {
+        session_id: 'sess-multi',
+        transcript_path: multiTranscript,
+        model: { display_name: 'Claude Sonnet 4.5' },
+        workspace: { current_dir: ROOT },
+        rate_limits: { five_hour: { used_percentage: 20 }, seven_day: { used_percentage: 40 } },
+      },
+      tmpHome,
+    );
+    assert.match(cMultiOut, /5h:80% 7d:60% 30 tok\/s/);
+    cleanupPaths.push(
+      path.join(tmpDir, 'claude-hud-session-sess-multi.json'),
+      path.join(tmpDir, 'claude-hud-req-sess-multi.json'),
+      path.join(tmpDir, 'claude-hud-speed-sess-multi.json'),
+    );
+
+    // Second render: +200 tokens over +2s API time -> live delta 100 tok/s
+    const cOut2 = runHud(
+      CLAUDE_HUD,
+      {
+        ...claudeBase,
+        context_window: { remaining_percentage: 78, total_output_tokens: 700 },
+        cost: { total_cost_usd: 0.35, total_api_duration_ms: 12_000 },
+      },
+      tmpHome,
+    );
+    assert.match(cOut2, /5h:80% 7d:60% 100 tok\/s/);
+
+    // turn_duration freezes req time to completed duration (12s)
+    fs.appendFileSync(
+      claudeTranscript,
+      `${JSON.stringify({ type: 'system', subtype: 'turn_duration', durationMs: 12_000, timestamp: new Date().toISOString() })}\n`,
+      'utf8',
+    );
+    const cOutDone = runHud(CLAUDE_HUD, claudeBase, tmpHome);
+    assert.match(cOutDone, /session:5m │ req:12s/);
+
+    // tool_result with <system-reminder> or [Review Gate] user message does NOT reset active request timer
+    // and isSidechain: true with end_turn does NOT freeze active main turn
+    const cNow2 = Date.now();
+    const cActiveTs = new Date(cNow2 - 75_000).toISOString();
+    fs.appendFileSync(
+      claudeTranscript,
+      [
+        JSON.stringify({ type: 'user', timestamp: cActiveTs, message: { role: 'user', content: 'real prompt 3' } }),
+        JSON.stringify({ type: 'user', timestamp: new Date(cNow2 - 20_000).toISOString(), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'ok' }, { type: 'text', text: '<system-reminder>keep going</system-reminder>' }] } }),
+        JSON.stringify({ type: 'user', timestamp: new Date(cNow2 - 5_000).toISOString(), message: { role: 'user', content: '[Review Gate] review required' } }),
+        JSON.stringify({ type: 'assistant', isSidechain: true, timestamp: new Date(cNow2 - 3_000).toISOString(), message: { id: 'side-1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'sidechain done' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cOutSynthetic = runHud(CLAUDE_HUD, claudeBase, tmpHome);
+    assert.match(cOutSynthetic, /session:5m │ req:1m(?:1[4-9]|2[0-5])s/);
+
+    // Stale payload turn_started_at older than transcriptReqStart must NOT override active req time
+    const cOutStalePayload = runHud(
+      CLAUDE_HUD,
+      { ...claudeBase, turn_started_at: new Date(cNow2 - 500_000).toISOString() },
+      tmpHome,
+    );
+    assert.match(cOutStalePayload, /session:5m │ req:1m(?:1[4-9]|2[0-5])s/);
+
+    // >512 KB scrollover + end_turn without turn_duration freezes at end_turn even when trailing stop_hook_summary arrives
+    const cFiller = JSON.stringify({ type: 'assistant', timestamp: new Date(cNow2 - 50_000).toISOString(), message: { id: 'fill', role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(1024) }] } });
+    fs.appendFileSync(claudeTranscript, `${Array(600).fill(cFiller).join('\n')}\n`, 'utf8');
+    fs.appendFileSync(
+      claudeTranscript,
+      [
+        JSON.stringify({ type: 'assistant', timestamp: new Date(cNow2 - 55_000).toISOString(), message: { id: 'end-1', role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'final answer' }] } }),
+        JSON.stringify({ type: 'system', subtype: 'stop_hook_summary', timestamp: new Date(cNow2 - 1_000).toISOString() }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cOutEndTurnFrozen = runHud(CLAUDE_HUD, claudeBase, tmpHome);
+    assert.match(cOutEndTurnFrozen, /session:5m │ req:20s/);
+
+    // >512 KB cold cache (no req cache) + turn_duration freezes even with older payload turn_started_at
+    const reqCacheFile = path.join(tmpDir, `claude-hud-req-${claudeSid}.json`);
+    if (fs.existsSync(reqCacheFile)) fs.renameSync(reqCacheFile, path.join(tmpHome, 'trashed-req-cache.json'));
+    const cNow3 = Date.now();
+    fs.appendFileSync(
+      claudeTranscript,
+      `${JSON.stringify({ type: 'system', subtype: 'turn_duration', durationMs: 18_000, timestamp: new Date(cNow3 - 15_000).toISOString() })}\n`,
+      'utf8',
+    );
+    const cOutScrolledDone = runHud(
+      CLAUDE_HUD,
+      { ...claudeBase, turn_started_at: new Date(cNow3 - 400_000).toISOString() },
+      tmpHome,
+    );
+    assert.match(cOutScrolledDone, /session:5m │ req:18s/);
+
+    // Stale payload turn_started_at inside finished turn (T1, T2] must stay frozen (#15)
+    const cOutBetweenT1T2 = runHud(
+      CLAUDE_HUD,
+      { ...claudeBase, turn_started_at: new Date(cNow3 - 20_000).toISOString() },
+      tmpHome,
+    );
+    assert.match(cOutBetweenT1T2, /session:5m │ req:18s/);
+
+    // Payload turn_started_at newer than transcript overrides completed state as live active request
+    const nowLive = Date.now();
+    const cOutPayloadTurn = runHud(
+      CLAUDE_HUD,
+      { ...claudeBase, turn_started_at: new Date(nowLive - 8_000).toISOString() },
+      tmpHome,
+    );
+    assert.match(cOutPayloadTurn, /session:5m │ req:(?:[789]|1[0-5])s/);
+
+    // Antigravity HUD 300ms poll wallRate: anchor preserved across <0.5s & zero-delta polls, re-anchored on >5000 tok/s jump, cleared on idle
+    const wallSid = 'sess-wall-1';
+    const wallSpdFile = path.join(tmpDir, `agy-hud-speed-${wallSid}.json`);
+    cleanupPaths.push(
+      path.join(tmpDir, `agy-hud-session-${wallSid}.json`),
+      wallSpdFile,
+    );
+    const wallBase = {
+      session_id: wallSid,
+      agent_state: 'working',
+      model: { display_name: 'Gemini 4 Neon (XHigh)' },
+      workspace: { current_dir: tmpHome },
+      context_window: { used_percentage: 10, context_window_size: 1000000, total_output_tokens: 100 },
+    };
+    runHud(AGY_HUD, wallBase, tmpHome);
+    // < 0.5s poll with +50 tok must preserve wallTs anchor (set wallTs slightly ahead to avoid CI spawn jitter)
+    const wallInit = JSON.parse(fs.readFileSync(wallSpdFile, 'utf8'));
+    wallInit.wallTs = Date.now() + 15_000;
+    fs.writeFileSync(wallSpdFile, JSON.stringify(wallInit));
+    runHud(
+      AGY_HUD,
+      { ...wallBase, context_window: { used_percentage: 11, context_window_size: 1000000, total_output_tokens: 150 } },
+      tmpHome,
+    );
+    const afterShortPoll = JSON.parse(fs.readFileSync(wallSpdFile, 'utf8'));
+    assert.equal(afterShortPoll.wallTs, wallInit.wallTs);
+
+    // 10s window: zero-delta preserves anchor, +1000 tok yields ~100 tok/s (immune to spawn jitter)
+    afterShortPoll.wallTs = Date.now() - 10_000;
+    fs.writeFileSync(wallSpdFile, JSON.stringify(afterShortPoll));
+    runHud(
+      AGY_HUD,
+      { ...wallBase, context_window: { used_percentage: 11, context_window_size: 1000000, total_output_tokens: 100 } },
+      tmpHome,
+    );
+    const afterZeroDelta = JSON.parse(fs.readFileSync(wallSpdFile, 'utf8'));
+    assert.equal(afterZeroDelta.wallTs, afterShortPoll.wallTs);
+    afterZeroDelta.wallTs = Date.now() - 10_000;
+    fs.writeFileSync(wallSpdFile, JSON.stringify(afterZeroDelta));
+    const wallOut = runHud(
+      AGY_HUD,
+      { ...wallBase, context_window: { used_percentage: 12, context_window_size: 1000000, total_output_tokens: 1100 } },
+      tmpHome,
+    );
+    assert.match(wallOut, /\b(?:[6-9]\d|1[0-2]\d) tok\/s/);
+
+    // > 5000 tok/s jump re-anchors totalOut & wallTs without leaving a bogus spike
+    const preJump = JSON.parse(fs.readFileSync(wallSpdFile, 'utf8'));
+    preJump.wallTs = Date.now() - 1000;
+    fs.writeFileSync(wallSpdFile, JSON.stringify(preJump));
+    runHud(
+      AGY_HUD,
+      { ...wallBase, context_window: { used_percentage: 15, context_window_size: 1000000, total_output_tokens: 101100 } },
+      tmpHome,
+    );
+    const postJump = JSON.parse(fs.readFileSync(wallSpdFile, 'utf8'));
+    assert.equal(postJump.totalOut, 101100);
+    assert.ok(postJump.wallTs > preJump.wallTs);
+    assert.equal(postJump.wallRate, preJump.wallRate);
+
+    // Idle clears wallTs while preserving wallRate
+    const idleOut = runHud(
+      AGY_HUD,
+      { ...wallBase, agent_state: 'idle', context_window: { used_percentage: 15, context_window_size: 1000000, total_output_tokens: 101100 } },
+      tmpHome,
+    );
+    assert.match(idleOut, /\b(?:[6-9]\d|1[0-2]\d) tok\/s/);
+    const afterIdle = JSON.parse(fs.readFileSync(wallSpdFile, 'utf8'));
+    assert.equal(afterIdle.wallTs, undefined);
+    assert.ok(Number.isFinite(afterIdle.wallRate));
+  } finally {
+    U.trash(tmpHome);
+    for (const p of cleanupPaths) U.trash(p);
+  }
+});
+
+test('antigravity & claude hud: renders live review-gate heartbeat, thinking excerpt, finished verdict, and hides stale/dead entries', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-rg-live-test-'));
+  const tmpDir = path.join(tmpHome, 'tmp');
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const liveWs = path.join(tmpHome, 'live-ws');
+  fs.mkdirSync(liveWs, { recursive: true });
+  const realWs = fs.realpathSync(liveWs);
+  const normWs = process.platform === 'win32' ? realWs.toLowerCase() : realWs;
+  const wsKey = crypto.createHash('sha1').update(normWs).digest('hex').slice(0, 12);
+  const agyLiveFile = path.join(tmpDir, `agy-review-gate-live-${wsKey}.json`);
+  const claudeLiveFile = path.join(tmpDir, `claude-review-gate-live-${wsKey}.json`);
+  const cleanupPaths = [agyLiveFile, claudeLiveFile];
+
+  try {
+    const now = Date.now();
+    const runningRun = {
+      pid: process.pid,
+      cwd: realWs,
+      model: 'gemini-4-neon-xhigh',
+      startedAt: now - 15_000,
+      updatedAt: now,
+      reads: 5,
+      thinkingTokens: 1200,
+      thinkingChars: 420,
+      outputTokens: 300,
+      lastActivity: 'read_file hud.mjs',
+      lastThinking: 'Inspecting live bridge and timestamp guards',
+      thinkingStep: 'step #2',
+      status: 'running',
+      finishedAt: null,
+      verdict: '',
+    };
+    const deadPidRun = {
+      ...runningRun,
+      pid: 99999999,
+      model: 'dead-model',
+      lastActivity: 'should-not-appear',
+    };
+    const staleRun = {
+      ...runningRun,
+      pid: process.pid + 100000,
+      updatedAt: now - 90_000,
+      model: 'stale-model',
+    };
+    const expiredDoneRun = {
+      pid: 88888888,
+      cwd: realWs,
+      model: 'expired-model',
+      startedAt: now - 50_000,
+      updatedAt: now - 25_000,
+      status: 'done',
+      finishedAt: now - 25_000,
+      verdict: 'Old verdict',
+    };
+
+    const payloadRuns = {
+      version: 1,
+      runs: {
+        [String(process.pid)]: runningRun,
+        '99999999': deadPidRun,
+        [String(staleRun.pid)]: staleRun,
+        '88888888': expiredDoneRun,
+      },
+    };
+    fs.writeFileSync(agyLiveFile, JSON.stringify(payloadRuns), 'utf8');
+    fs.writeFileSync(claudeLiveFile, JSON.stringify({
+      ...payloadRuns,
+      runs: {
+        ...payloadRuns.runs,
+        [String(process.pid)]: { ...runningRun, model: 'claude-opus-4-6' },
+      },
+    }), 'utf8');
+
+    const agyOut = runHud(
+      AGY_HUD,
+      { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.match(agyOut, /🔍 RG neon-xhigh \d+s [♥♡] │ reads:5 │ think:1k │ read_file hud\.mjs/);
+    assert.match(agyOut, /💭 \[step #2\] Inspecting live bridge and timestamp guards/);
+    assert.doesNotMatch(agyOut, /dead-model|stale-model|expired-model/);
+
+    const claudeOut = runHud(
+      CLAUDE_HUD,
+      { model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.match(claudeOut, /🔍 RG opus-4-6 \d+s [♥♡] │ reads:5 │ think:1k │ read_file hud\.mjs/);
+    assert.match(claudeOut, /💭 \[step #2\] Inspecting live bridge and timestamp guards/);
+
+    // Finished verdict within 20s renders ✓ RG / ⚠ RG
+    const doneNow = Date.now();
+    const donePayload = {
+      version: 1,
+      runs: {
+        [String(process.pid)]: {
+          ...runningRun,
+          startedAt: doneNow - 15_000,
+          updatedAt: doneNow - 1_000,
+          status: 'done',
+          finishedAt: doneNow - 1_000,
+          verdict: 'OK — no issues',
+        },
+      },
+    };
+    fs.writeFileSync(agyLiveFile, JSON.stringify(donePayload), 'utf8');
+    const agyDoneOut = runHud(
+      AGY_HUD,
+      { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.match(agyDoneOut, /✓ RG neon-xhigh \d+s │ OK — no issues/);
+
+    // Live PID (process.pid) with stale updatedAt (>60s) must be hidden by RG_LIVE_STALE_MS on both HUDs
+    const liveStalePayload = {
+      version: 1,
+      runs: {
+        [String(process.pid)]: {
+          ...runningRun,
+          pid: process.pid,
+          updatedAt: now - 90_000,
+          model: 'stale-live-pid',
+        },
+      },
+    };
+    fs.writeFileSync(agyLiveFile, JSON.stringify(liveStalePayload), 'utf8');
+    fs.writeFileSync(claudeLiveFile, JSON.stringify(liveStalePayload), 'utf8');
+    const agyStaleOut = runHud(AGY_HUD, { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    const claudeStaleOut = runHud(CLAUDE_HUD, { model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.doesNotMatch(agyStaleOut, /stale-live-pid|🔍 RG/);
+    assert.doesNotMatch(claudeStaleOut, /stale-live-pid|🔍 RG/);
+
+    // {"version":1,"runs":null} must not crash Object.entries(null) on either HUD
+    fs.writeFileSync(agyLiveFile, JSON.stringify({ version: 1, runs: null }), 'utf8');
+    fs.writeFileSync(claudeLiveFile, JSON.stringify({ version: 1, runs: null }), 'utf8');
+    const agyNullOut = runHud(AGY_HUD, { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    const claudeNullOut = runHud(CLAUDE_HUD, { model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.match(agyNullOut, /Gemini 4 Neon/);
+    assert.match(claudeNullOut, /Claude Sonnet 4\.5/);
+
+    // showReviewGate: false hides live RG lines (fresh running payload avoids vacuous TTL pass)
+    const suppressNow = Date.now();
+    fs.writeFileSync(agyLiveFile, JSON.stringify({
+      version: 1,
+      runs: {
+        [String(process.pid)]: {
+          ...runningRun,
+          startedAt: suppressNow - 5_000,
+          updatedAt: suppressNow,
+        },
+      },
+    }), 'utf8');
+    const agyCfgDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    fs.mkdirSync(agyCfgDir, { recursive: true });
+    fs.writeFileSync(path.join(agyCfgDir, 'hud-config.json'), JSON.stringify({ showReviewGate: false }), 'utf8');
+    const agySuppressed = runHud(
+      AGY_HUD,
+      { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.doesNotMatch(agySuppressed, /OK — no issues|🔍 RG|✓ RG/);
+  } finally {
+    U.trash(tmpHome);
+    for (const p of cleanupPaths) U.trash(p);
+  }
+});
+
+test('antigravity hud resets pendingPlanner on trailing SYSTEM_MESSAGE so transcriptMtimeMs never fakes tok/s', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-sysmsg-speed-'));
+  const tmpDir = path.join(tmpHome, 'tmp');
+  const sid = 'sess-sysmsg-spd';
+  try {
+    const transcriptDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', sid, '.system_generated', 'logs');
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    const transcriptPath = path.join(transcriptDir, 'transcript.jsonl');
+    const userTs = new Date(Date.now() - 35_000).toISOString();
+    const plannerTs = new Date(Date.now() - 30_000).toISOString();
+
+    // Case 1: trailing SYSTEM_MESSAGE WITHOUT created_at keeps lastEventTs === plannerTs,
+    // proving pendingPlanner = null reset is what blocks fake transcriptMtimeMs tok/s
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: userTs, content: 'do work' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: plannerTs, output_tokens: 300 }),
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>[plan review due]</SYSTEM_MESSAGE>' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const out1 = runHud(
+      AGY_HUD,
+      { session_id: sid, transcript_path: transcriptPath, model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: tmpHome } },
+      tmpHome,
+    );
+    assert.match(out1, /session:/);
+    assert.match(out1, /req:/);
+    assert.doesNotMatch(out1, /\btok\/s/);
+    const spdFile = path.join(tmpDir, `agy-hud-speed-${sid}.json`);
+    if (fs.existsSync(spdFile)) {
+      const spd = JSON.parse(fs.readFileSync(spdFile, 'utf8'));
+      assert.equal(spd.transcriptRate, undefined);
+    }
+
+    // Case 2: trailing GENERIC after SYSTEM_MESSAGE also does not fake tok/s
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({ type: 'GENERIC', content: 'post-system event' })}\n`,
+      'utf8',
+    );
+    const out2 = runHud(
+      AGY_HUD,
+      { session_id: sid, transcript_path: transcriptPath, model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: tmpHome } },
+      tmpHome,
+    );
+    assert.match(out2, /session:/);
+    assert.doesNotMatch(out2, /\btok\/s/);
+
+    // #17: Stale turn_started_at in payload must NOT override a newer USER_EXPLICIT in transcript
+    const freshUserTs = new Date(Date.now() - 12_000).toISOString();
+    const stalePayloadTs = new Date(Date.now() - 10 * 60_000).toISOString();
+    fs.appendFileSync(
+      transcriptPath,
+      `${JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: freshUserTs, content: 'new turn' })}\n`,
+      'utf8',
+    );
+    const out3 = runHud(
+      AGY_HUD,
+      {
+        session_id: sid,
+        transcript_path: transcriptPath,
+        agent_state: 'running',
+        turn_started_at: stalePayloadTs,
+        model: { display_name: 'Gemini 4 Neon' },
+        workspace: { current_dir: tmpHome },
+      },
+      tmpHome,
+    );
+    assert.match(out3, /req:\d+s\b/);
+    assert.doesNotMatch(out3, /req:10m/);
+  } finally {
+    U.trash(tmpHome);
+  }
+});
+
+test('claude hud unfreezes req duration during Stop-hook continuation and updates on second end_turn', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-hud-cont-'));
+  const sid = 'sess-claude-cont';
+  try {
+    const projDir = path.join(tmpHome, '.claude', 'projects', 'proj-cont');
+    fs.mkdirSync(projDir, { recursive: true });
+    const tPath = path.join(projDir, `${sid}.jsonl`);
+    const t0 = Date.now() - 60_000;
+    const iso = (offsetMs) => new Date(t0 + offsetMs).toISOString();
+    fs.writeFileSync(
+      tPath,
+      [
+        JSON.stringify({ type: 'user', timestamp: iso(0), message: { role: 'user', content: 'implement feature' } }),
+        JSON.stringify({ type: 'assistant', timestamp: iso(10_000), message: { role: 'assistant', id: 'm1', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } }),
+        JSON.stringify({ type: 'user', timestamp: iso(12_000), message: { role: 'user', content: '[Review Gate] Bạn vừa sửa file...' } }),
+        JSON.stringify({ type: 'assistant', timestamp: iso(30_000), message: { role: 'assistant', id: 'm2', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'a.js' } }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const activeOut = runHud(
+      CLAUDE_HUD,
+      { session_id: sid, transcript_path: tPath, model: { display_name: 'Claude Opus 4.6' }, workspace: { current_dir: tmpHome } },
+      tmpHome,
+    );
+    assert.match(activeOut, /req:1m(?:\d{2}s)?\b/, `Active continuation req timer must not stay frozen at 10s: ${activeOut}`);
+    assert.doesNotMatch(activeOut, /req:10s/);
+
+    fs.appendFileSync(
+      tPath,
+      `${JSON.stringify({ type: 'assistant', timestamp: iso(60_000), message: { role: 'assistant', id: 'm3', stop_reason: 'end_turn', content: [{ type: 'text', text: 'fixed' }] } })}\n`,
+      'utf8',
+    );
+    const doneOut = runHud(
+      CLAUDE_HUD,
+      { session_id: sid, transcript_path: tPath, model: { display_name: 'Claude Opus 4.6' }, workspace: { current_dir: tmpHome } },
+      tmpHome,
+    );
+    assert.match(doneOut, /req:1m\b/, `Second end_turn must update req duration to 1m: ${doneOut}`);
+    assert.doesNotMatch(doneOut, /req:10s/);
+
+    // >512KB scrollover after end_turn #1 -> [Review Gate] -> end_turn #2 must NOT stay stuck on cached 10s
+    const filler = JSON.stringify({ type: 'assistant', timestamp: iso(25_000), message: { id: 'fill', role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(1024) }] } });
+    const scrollProj = path.join(tmpHome, '.claude', 'projects', 'proj-scroll');
+    fs.mkdirSync(scrollProj, { recursive: true });
+    const scrollSid = 'sess-claude-scroll';
+    const scrollPath = path.join(scrollProj, `${scrollSid}.jsonl`);
+    fs.writeFileSync(
+      scrollPath,
+      [
+        JSON.stringify({ type: 'user', timestamp: iso(0), message: { role: 'user', content: 'start' } }),
+        JSON.stringify({ type: 'assistant', timestamp: iso(10_000), message: { role: 'assistant', id: 's1', stop_reason: 'end_turn', content: [{ type: 'text', text: 'first' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const firstDone = runHud(CLAUDE_HUD, { session_id: scrollSid, transcript_path: scrollPath, model: { display_name: 'Claude Opus 4.6' }, workspace: { current_dir: tmpHome } }, tmpHome);
+    assert.match(firstDone, /req:10s\b/);
+
+    fs.appendFileSync(
+      scrollPath,
+      [
+        ...Array(600).fill(filler),
+        JSON.stringify({ type: 'user', timestamp: iso(12_000), message: { role: 'user', content: '[Review Gate] continue' } }),
+        JSON.stringify({ type: 'assistant', timestamp: iso(60_000), message: { role: 'assistant', id: 's2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'second' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const secondDone = runHud(CLAUDE_HUD, { session_id: scrollSid, transcript_path: scrollPath, model: { display_name: 'Claude Opus 4.6' }, workspace: { current_dir: tmpHome } }, tmpHome);
+    assert.match(secondDone, /req:1m\b/, `>512KB scrollover end_turn #2 must update req to 1m: ${secondDone}`);
+    assert.doesNotMatch(secondDone, /req:10s/);
+  } finally {
+    U.trash(tmpHome);
   }
 });

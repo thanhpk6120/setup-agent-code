@@ -178,7 +178,7 @@ Ghi chú quan trọng:
 
 `company-atlassian` (Jira/Confluence), `gitnexus` (code graph), `context7` (library docs), `cloakbrowser` (stealth browser), `memorix` (memory).
 
-- `agency` và `glab` **không còn trong setup**: không cài, không kiểm tra, không hỏi. Entry `mcp-agency` / `mcp-glab` đã có sẵn trong config của máy khác sẽ **được giữ nguyên** — installer không tự xoá; muốn bỏ thì xoá tay.
+- `mostlogin`, `agency`, `9remote` và `glab` **không còn trong setup**: không cài, không kiểm tra, không hỏi; riêng `mostlogin`, `agency`, `9remote` được đưa vào `retired` trong `manifest/mcp.json` để installer tự động dọn sạch (kể cả hook `9remote`) khi chạy lại, tránh lỗi kết nối/hook trên máy. Entry MCP người dùng tự thêm khác vẫn được giữ nguyên.
 
 - Cài đặt theo `manifest/mcp.json` (pin `mcp-atlassian==0.23.1`; `gitnexus`/`context7`/`memorix` qua npm).
 - Cấu hình được **sinh theo lựa chọn** cho cả 4 định dạng: JSON (`mcpServers`/`mcp`), TOML (`[mcp_servers.*]`), YAML (`- id: mcp-*`), settings Antigravity.

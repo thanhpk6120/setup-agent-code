@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
@@ -42,6 +43,9 @@ const MAX_TAIL_BYTES = 512 * 1024;
 const MAX_HEAD_BYTES = 8 * 1024;
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_AGENT_DETAIL_LINES = 5;
+const MAX_RG_LIVE_RUNS = 3;
+const RG_LIVE_STALE_MS = 60_000;
+const RG_LIVE_FINISHED_TTL_MS = 20_000;
 const THINKING_RECENCY_MS = 30_000;
 const STALE_AGENT_MS = 15 * 60_000;
 const GIT_CACHE_TTL_MS = 10_000;
@@ -53,6 +57,8 @@ const DEFAULT_HUD_CONFIG = {
   layout: "two-line",
   showCost: true,
   showQuota: true,
+  showSpeed: true,
+  showRequestTime: true,
   showReviewGate: true,
   showChecklist: true,
   showMode: true,
@@ -83,6 +89,8 @@ function loadHudConfig() {
     layout: parsed.layout === "compact" ? "compact" : "two-line",
     showCost: parsed.showCost !== false,
     showQuota: parsed.showQuota !== false,
+    showSpeed: parsed.showSpeed !== false,
+    showRequestTime: parsed.showRequestTime !== false,
     showReviewGate: parsed.showReviewGate !== false,
     showChecklist: parsed.showChecklist !== false,
     showMode: parsed.showMode !== false,
@@ -264,6 +272,70 @@ function formatSessionDuration(startTimestamp) {
   const remainderMinutes = minutes % 60;
   if (remainderMinutes === 0) return `${hours}h`;
   return `${hours}h${remainderMinutes}m`;
+}
+
+function formatRequestDuration(ms) {
+  if (!Number.isFinite(ms)) return "0s";
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const minutes = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (minutes < 60) {
+    return remSec === 0 ? `${minutes}m` : `${minutes}m${String(remSec).padStart(2, "0")}s`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMin = minutes % 60;
+  return remMin === 0 ? `${hours}h` : `${hours}h${remMin}m`;
+}
+
+function formatTokenSpeed(tokPerSec) {
+  if (!Number.isFinite(tokPerSec) || tokPerSec <= 0 || tokPerSec > 5000) return null;
+  if (tokPerSec >= 10) return `${Math.round(tokPerSec)} tok/s`;
+  return `${tokPerSec.toFixed(1)} tok/s`;
+}
+
+const STALE_CACHE_MS = 24 * 60 * 60_000;
+
+function readCachedRequest(sessionId) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId) return null;
+  const parsed = readJson(join(tmpdir(), `claude-hud-req-${safeSessionId}.json`));
+  if (!parsed || typeof parsed !== "object") return null;
+  if (Number.isFinite(parsed.updatedAt) && Date.now() - parsed.updatedAt < STALE_CACHE_MS && Number.isFinite(parsed.startedAt)) {
+    return parsed;
+  }
+  return null;
+}
+
+function writeCachedRequest(sessionId, reqState) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId || !reqState) return;
+  try {
+    writeFileSync(join(tmpdir(), `claude-hud-req-${safeSessionId}.json`), JSON.stringify({ ...reqState, updatedAt: Date.now() }));
+  } catch {
+    // Best effort.
+  }
+}
+
+function readCachedSpeed(sessionId) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId) return null;
+  const parsed = readJson(join(tmpdir(), `claude-hud-speed-${safeSessionId}.json`));
+  if (!parsed || typeof parsed !== "object") return null;
+  if (Number.isFinite(parsed.updatedAt) && Date.now() - parsed.updatedAt < STALE_CACHE_MS) {
+    return parsed;
+  }
+  return null;
+}
+
+function writeCachedSpeed(sessionId, speedState) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId || !speedState) return;
+  try {
+    writeFileSync(join(tmpdir(), `claude-hud-speed-${safeSessionId}.json`), JSON.stringify({ ...speedState, updatedAt: Date.now() }));
+  } catch {
+    // Best effort.
+  }
 }
 
 function getOrCreateSessionStart(sessionId) {
@@ -774,9 +846,58 @@ function renderAgentDetailLines(agents) {
   return detailLines;
 }
 
-function parseTranscriptSummary(transcriptPath) {
+function isSyntheticClaudeText(text) {
+  const t = String(text || "").trim();
+  if (!t) return true;
+  return (
+    t.startsWith("<local-command-")
+    || t.startsWith("<command-name>")
+    || t.startsWith("<SYSTEM_MESSAGE>")
+    || t.startsWith("<system-reminder>")
+    || t.startsWith("<task-notification>")
+    || t.startsWith("Stop hook blocked termination:")
+    || t.startsWith("[Review Gate]")
+    || t.startsWith("[Memorix Gate]")
+  );
+}
+
+function isRealClaudeUserPrompt(entry) {
+  if (!entry || entry.isMeta === true || entry.isSidechain === true) return false;
+  if (entry.type !== "user" && entry.message?.role !== "user") return false;
+  const content = entry.message?.content ?? entry.content;
+  if (typeof content === "string") {
+    return !isSyntheticClaudeText(content);
+  }
+  if (Array.isArray(content)) {
+    if (content.some((b) => b?.type === "tool_result")) return false;
+    return content.some((b) => b && b.type === "text" && typeof b.text === "string" && !isSyntheticClaudeText(b.text));
+  }
+  return false;
+}
+
+function isTurnContinuationUserEntry(entry) {
+  if (!entry || entry.isSidechain === true) return false;
+  if (entry.type !== "user" && entry.message?.role !== "user") return false;
+  if (isRealClaudeUserPrompt(entry)) return false;
+  const content = entry.message?.content ?? entry.content;
+  if (Array.isArray(content) && content.some((b) => b?.type === "tool_result")) return true;
+  const txt = extractTextContent(content).trim();
+  return (
+    txt.startsWith("Stop hook blocked termination:")
+    || txt.startsWith("[Review Gate]")
+    || txt.startsWith("[Memorix Gate]")
+    || txt.startsWith("<task-notification>")
+  );
+}
+
+function parseTranscriptSummary(transcriptPath, sessionId) {
   const summary = {
     sessionStartTimestamp: null,
+    requestStartTimestamp: null,
+    requestLastTimestamp: null,
+    requestActive: false,
+    requestCompletedDurationMs: null,
+    transcriptSpeed: null,
     toolCallCount: 0,
     agentCallCount: 0,
     skillCallCount: 0,
@@ -788,11 +909,29 @@ function parseTranscriptSummary(transcriptPath) {
   };
 
   if (!transcriptPath || !existsSync(transcriptPath)) {
+    const cachedReq = readCachedRequest(sessionId);
+    if (cachedReq) {
+      summary.requestStartTimestamp = cachedReq.startedAt;
+      summary.requestLastTimestamp = cachedReq.lastTs ?? cachedReq.startedAt;
+      summary.requestActive = Boolean(cachedReq.active);
+      summary.requestCompletedDurationMs = Number.isFinite(cachedReq.completedDurationMs) ? cachedReq.completedDurationMs : null;
+    }
+    const cachedSpd = readCachedSpeed(sessionId);
+    if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
     return summary;
   }
 
   const { head, tail } = readHeadAndTail(transcriptPath);
   if (!tail) {
+    const cachedReq = readCachedRequest(sessionId);
+    if (cachedReq) {
+      summary.requestStartTimestamp = cachedReq.startedAt;
+      summary.requestLastTimestamp = cachedReq.lastTs ?? cachedReq.startedAt;
+      summary.requestActive = Boolean(cachedReq.active);
+      summary.requestCompletedDurationMs = Number.isFinite(cachedReq.completedDurationMs) ? cachedReq.completedDurationMs : null;
+    }
+    const cachedSpd = readCachedSpeed(sessionId);
+    if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
     return summary;
   }
 
@@ -817,18 +956,86 @@ function parseTranscriptSummary(transcriptPath) {
   const pendingTaskCreates = new Map();
   let taskSeq = 0;
   let lastThinkingSeen = null;
+  let reqStartTs = null;
+  let reqLastTs = null;
+  let lastEventTs = null;
+  let reqActive = false;
+  let reqCompletedMs = null;
+  let sawTurnCompleted = false;
+  let sawTurnResumed = false;
+  let turnCompletedTs = null;
+  let stepStartTs = null;
+  const assistantSamplesByMsgId = new Map();
+  let anonSampleSeq = 0;
 
   for (const line of tail.split(/\r?\n/)) {
     if (!line.trim()) continue;
 
     try {
       const entry = JSON.parse(line);
+      const isSidechain = entry?.isSidechain === true;
       const timestamp = parseEventTimestamp(entry?.timestamp);
       if (!summary.sessionStartTimestamp && timestamp != null) {
         summary.sessionStartTimestamp = timestamp;
       }
+      if (!isSidechain && timestamp != null) {
+        lastEventTs = timestamp;
+        if (reqStartTs != null) reqLastTs = timestamp;
+      }
+
+      if (isRealClaudeUserPrompt(entry)) {
+        if (timestamp != null) {
+          reqStartTs = timestamp;
+          reqLastTs = timestamp;
+          reqActive = true;
+          reqCompletedMs = null;
+          sawTurnCompleted = false;
+          sawTurnResumed = false;
+          turnCompletedTs = null;
+          stepStartTs = timestamp;
+        }
+      } else if (!isSidechain && entry?.type === "system" && entry?.subtype === "turn_duration") {
+        reqActive = false;
+        sawTurnCompleted = true;
+        sawTurnResumed = false;
+        if (timestamp != null) turnCompletedTs = timestamp;
+        const durMs = toFiniteNumber(entry?.durationMs);
+        if (durMs != null && durMs >= 0) reqCompletedMs = durMs;
+      } else if (isTurnContinuationUserEntry(entry)) {
+        reqActive = true;
+        sawTurnCompleted = false;
+        sawTurnResumed = true;
+        turnCompletedTs = null;
+        reqCompletedMs = null;
+        if (timestamp != null) {
+          stepStartTs = timestamp;
+        }
+      }
+
       const content = entry?.message?.content;
       if (!Array.isArray(content)) continue;
+
+      if (!isSidechain && entry?.type === "assistant" && entry?.message?.role === "assistant") {
+        if (entry?.message?.stop_reason !== "end_turn") {
+          reqActive = true;
+          sawTurnCompleted = false;
+          sawTurnResumed = true;
+          turnCompletedTs = null;
+          reqCompletedMs = null;
+        }
+        const msgId = entry.message?.id || entry.uuid || null;
+        const outTok = toFiniteNumber(entry.message?.usage?.output_tokens);
+        if (outTok != null && outTok > 0 && timestamp != null && stepStartTs != null) {
+          const sampleKey = msgId ? `id:${msgId}` : `anon:${++anonSampleSeq}`;
+          const existing = assistantSamplesByMsgId.get(sampleKey);
+          if (existing) {
+            existing.endTs = Math.max(existing.endTs, timestamp);
+            existing.tokens = Math.max(existing.tokens, outTok);
+          } else {
+            assistantSamplesByMsgId.set(sampleKey, { startTs: stepStartTs, endTs: timestamp, tokens: outTok });
+          }
+        }
+      }
 
       for (const block of content) {
         if (THINKING_PART_TYPES.has(block?.type) && timestamp != null) {
@@ -928,6 +1135,19 @@ function parseTranscriptSummary(transcriptPath) {
           }
         }
       }
+      if (!isSidechain && entry?.type === "assistant" && entry?.message?.stop_reason === "end_turn") {
+        const refNow = timestamp ?? Date.now();
+        const stillRunning = [...agentMap.values()].some((a) => a.status === "running" && refNow - a.startTime < STALE_AGENT_MS);
+        if (!stillRunning) {
+          reqActive = false;
+          sawTurnCompleted = true;
+          sawTurnResumed = false;
+          if (timestamp != null) turnCompletedTs = timestamp;
+          if (reqStartTs != null && timestamp != null) {
+            reqCompletedMs = Math.max(0, timestamp - reqStartTs);
+          }
+        }
+      }
     } catch {
       // Skip malformed lines.
     }
@@ -941,6 +1161,75 @@ function parseTranscriptSummary(transcriptPath) {
   summary.agents = runningAgents;
   if (lastThinkingSeen != null) {
     summary.thinkingActive = now - lastThinkingSeen <= THINKING_RECENCY_MS;
+  }
+
+  if (reqStartTs != null) {
+    summary.requestStartTimestamp = reqStartTs;
+    summary.requestLastTimestamp = reqLastTs ?? reqStartTs;
+    summary.requestActive = reqActive;
+    summary.requestCompletedDurationMs = reqCompletedMs;
+    writeCachedRequest(sessionId, {
+      startedAt: reqStartTs,
+      lastTs: summary.requestLastTimestamp,
+      active: reqActive,
+      completedDurationMs: reqCompletedMs,
+      completedTs: turnCompletedTs,
+    });
+  } else {
+    const cachedReq = readCachedRequest(sessionId);
+    if (cachedReq) {
+      const updatedLastTs = lastEventTs ?? cachedReq.lastTs ?? cachedReq.startedAt;
+      const resolvedActive = sawTurnCompleted ? false : (sawTurnResumed ? true : Boolean(cachedReq.active));
+      const frozenEndTs = sawTurnCompleted ? (turnCompletedTs ?? cachedReq.completedTs ?? updatedLastTs) : updatedLastTs;
+      const sameCompletion = !cachedReq.active
+        && Number.isFinite(cachedReq.completedDurationMs)
+        && (turnCompletedTs == null || (Number.isFinite(cachedReq.completedTs) && turnCompletedTs === cachedReq.completedTs));
+      const resolvedCompletedMs = sawTurnCompleted
+        ? (reqCompletedMs ?? (sameCompletion
+          ? cachedReq.completedDurationMs
+          : Math.max(0, frozenEndTs - cachedReq.startedAt)))
+        : (sawTurnResumed ? null : (Number.isFinite(cachedReq.completedDurationMs) ? cachedReq.completedDurationMs : null));
+      const resolvedCompletedTs = sawTurnCompleted ? frozenEndTs : (sawTurnResumed ? null : (cachedReq.completedTs ?? null));
+      summary.requestStartTimestamp = cachedReq.startedAt;
+      summary.requestLastTimestamp = sawTurnCompleted ? frozenEndTs : updatedLastTs;
+      summary.requestActive = resolvedActive;
+      summary.requestCompletedDurationMs = resolvedCompletedMs;
+      if (lastEventTs != null || sawTurnCompleted || sawTurnResumed) {
+        writeCachedRequest(sessionId, {
+          startedAt: cachedReq.startedAt,
+          lastTs: summary.requestLastTimestamp,
+          active: resolvedActive,
+          completedDurationMs: resolvedCompletedMs,
+          completedTs: resolvedCompletedTs,
+        });
+      }
+    } else if (sawTurnCompleted && reqCompletedMs != null) {
+      summary.requestActive = false;
+      summary.requestCompletedDurationMs = reqCompletedMs;
+      summary.requestLastTimestamp = turnCompletedTs ?? lastEventTs;
+    }
+  }
+
+  const speedSamples = [];
+  for (const s of assistantSamplesByMsgId.values()) {
+    const dtSec = (s.endTs - s.startTs) / 1000;
+    if (dtSec >= 0.5 && dtSec <= 600 && s.tokens > 0) {
+      speedSamples.push({ tokens: s.tokens, seconds: dtSec });
+    }
+  }
+  if (speedSamples.length > 0) {
+    const recent = speedSamples.slice(-3);
+    const sumTok = recent.reduce((acc, s) => acc + s.tokens, 0);
+    const sumSec = recent.reduce((acc, s) => acc + s.seconds, 0);
+    const rate = sumSec > 0 ? sumTok / sumSec : null;
+    if (rate != null && rate > 0 && rate <= 5000) {
+      summary.transcriptSpeed = rate;
+      const prevSpd = readCachedSpeed(sessionId) || {};
+      writeCachedSpeed(sessionId, { ...prevSpd, transcriptRate: rate });
+    }
+  } else {
+    const cachedSpd = readCachedSpeed(sessionId);
+    if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
   }
 
   return summary;
@@ -1047,6 +1336,14 @@ function formatPermissionMode(mode) {
   return `${ANSI.cyan}${trimmed}${ANSI.reset}`;
 }
 
+function shortenModelName(modelId) {
+  if (!modelId || typeof modelId !== "string") return "";
+  return modelId
+    .trim()
+    .replace(/^(?:gemini-[0-9.]+-|claude-|gpt-)/i, "")
+    .slice(0, 22);
+}
+
 function readReviewGateBadge() {
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   const cfg = readJson(join(configDir, "review-gate.json"));
@@ -1055,6 +1352,135 @@ function readReviewGateBadge() {
   const model = typeof cfg.model === "string" ? cfg.model.trim() : "";
   if (!model || model === "inherit") return null;
   return `${ANSI.dim}RG:${model.slice(0, 18)}${ANSI.reset}`;
+}
+
+function computeLiveWorkspaceKey(dirPath) {
+  if (!dirPath || typeof dirPath !== "string") return "";
+  let resolved = resolve(dirPath);
+  try {
+    resolved = realpathSync(resolved);
+  } catch {
+    // Keep resolved path if target does not exist yet.
+  }
+  const norm = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return createHash("sha1").update(norm).digest("hex").slice(0, 12);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function readReviewGateLiveRuns(workspacePath, livePrefix) {
+  const dirs = [workspacePath];
+  const gitRoot = workspacePath ? findGitHead(workspacePath)?.repoRoot : null;
+  if (gitRoot) dirs.push(gitRoot);
+
+  const seenKeys = new Set();
+  const byPid = new Map();
+  const now = Date.now();
+
+  for (const dir of dirs) {
+    const key = computeLiveWorkspaceKey(dir);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const livePath = join(tmpdir(), `${livePrefix}-${key}.json`);
+    try {
+      const st = lstatSync(livePath);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (process.platform !== "win32" && typeof process.getuid === "function" && st.uid !== process.getuid()) continue;
+    } catch {
+      continue;
+    }
+    const data = readJson(livePath);
+    if (!data || !data.runs || typeof data.runs !== "object" || Array.isArray(data.runs)) continue;
+    for (const [rawKey, entry] of Object.entries(data.runs)) {
+      if (!entry || typeof entry !== "object") continue;
+      const pid = Number(entry.pid ?? rawKey);
+      if (!Number.isInteger(pid) || pid <= 0) continue;
+      const pidKey = String(pid);
+      const isRunning = entry.status === "running";
+      const validRunning = isRunning
+        && Number.isFinite(entry.updatedAt)
+        && now - entry.updatedAt < RG_LIVE_STALE_MS
+        && isPidAlive(pid);
+      const validFinished = !isRunning
+        && (entry.status === "done" || entry.status === "error")
+        && Number.isFinite(entry.finishedAt)
+        && now >= entry.finishedAt
+        && now - entry.finishedAt <= RG_LIVE_FINISHED_TTL_MS;
+      if (!validRunning && !validFinished) continue;
+      const prev = byPid.get(pidKey);
+      if (!prev || (Number(entry.updatedAt) || 0) > (Number(prev.updatedAt) || 0)) {
+        byPid.set(pidKey, entry);
+      }
+    }
+  }
+
+  return [...byPid.values()]
+    .sort((a, b) => {
+      const aRun = a.status === "running" ? 1 : 0;
+      const bRun = b.status === "running" ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      if (aRun) return (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0);
+      return (Number(b.finishedAt) || 0) - (Number(a.finishedAt) || 0);
+    })
+    .slice(0, MAX_RG_LIVE_RUNS);
+}
+
+function renderReviewGateLiveLines(workspacePath, terminalWidth) {
+  const runs = readReviewGateLiveRuns(workspacePath, "claude-review-gate-live");
+  if (runs.length === 0) return [];
+  const now = Date.now();
+  const maxThinkWidth = Math.max(48, Math.min(160, (Number.isFinite(terminalWidth) && terminalWidth > 20 ? terminalWidth : 120) - 10));
+  const lines = [];
+
+  runs.forEach((run, idx) => {
+    const isLast = idx === runs.length - 1;
+    const prefix = isLast ? "└─" : "├─";
+    const contPrefix = isLast ? "  " : "│ ";
+    const shortModel = shortenModelName(run.model) || "review";
+
+    if (run.status === "running") {
+      const elapsed = formatRequestDuration(Math.max(0, now - (Number(run.startedAt) || now)));
+      const pulse = Math.floor(now / 1000) % 2 === 0 ? "♥" : "♡";
+      const reads = Number(run.reads) || 0;
+      const thinkTok = Number(run.thinkingTokens) || 0;
+      const thinkChars = Number(run.thinkingChars) || 0;
+      const thinkStr = thinkTok > 0
+        ? `think:${formatCompactTokens(thinkTok) || thinkTok}`
+        : (thinkChars > 0 ? `think:${thinkChars}c` : "");
+      const activity = String(run.lastActivity || "analyzing").replace(/[\r\n]+/g, " ").trim().slice(0, 48);
+      const segments = [
+        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.magenta}🔍 RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.red}${pulse}${ANSI.reset}`,
+        `reads:${reads}`,
+      ];
+      if (thinkStr) segments.push(`${ANSI.cyan}${thinkStr}${ANSI.reset}`);
+      segments.push(`${ANSI.dim}${activity}${ANSI.reset}`);
+      lines.push(segments.join(` ${ANSI.dim}│${ANSI.reset} `));
+
+      const rawThink = typeof run.lastThinking === "string" ? run.lastThinking.replace(/[\r\n]+/g, " ").trim() : "";
+      if (rawThink) {
+        const stepTag = run.thinkingStep ? `[${String(run.thinkingStep).trim()}] ` : "";
+        const avail = Math.max(24, maxThinkWidth - stepTag.length);
+        const excerpt = rawThink.length > avail ? `${rawThink.slice(0, avail - 3)}...` : rawThink;
+        lines.push(`${ANSI.dim}${contPrefix}${ANSI.reset}  ${ANSI.cyan}💭${ANSI.reset} ${ANSI.dim}${stepTag}${excerpt}${ANSI.reset}`);
+      }
+    } else {
+      const dur = formatRequestDuration(Math.max(0, (Number(run.finishedAt) || now) - (Number(run.startedAt) || now)));
+      const verdict = String(run.verdict || (run.status === "error" ? "Error" : "Done")).replace(/[\r\n]+/g, " ").trim().slice(0, 80);
+      const isOk = run.status === "done" && /^OK\s*(?:—|--|-)\s*no issues/i.test(verdict);
+      const icon = run.status === "error" ? `${ANSI.red}✖${ANSI.reset}` : (isOk ? `${ANSI.green}✓${ANSI.reset}` : `${ANSI.yellow}⚠${ANSI.reset}`);
+      lines.push(`${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.magenta}RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.dim}${dur} │${ANSI.reset} ${verdict}`);
+    }
+  });
+
+  return lines;
 }
 
 function formatWorkspacePath(workspacePath, terminalWidth) {
@@ -1115,6 +1541,53 @@ function deriveRemainingPercentage(data, stdinCache) {
   return null;
 }
 
+function deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId) {
+  const direct = toFiniteNumber(
+    data?.speed?.tokens_per_second
+    ?? data?.tokens_per_second
+    ?? data?.output_tokens_per_second
+    ?? data?.context_window?.tokens_per_second
+  );
+  if (direct != null && direct > 0 && direct <= 5000) return direct;
+
+  const cw = data?.context_window || activeStdinCache?.context_window;
+  const cost = data?.cost || activeStdinCache?.cost;
+  const totalOut = toFiniteNumber(cw?.total_output_tokens);
+  const apiMs = toFiniteNumber(cost?.total_api_duration_ms);
+  const prevSpd = readCachedSpeed(sessionId);
+  if (totalOut != null && totalOut > 0 && apiMs != null && apiMs > 0) {
+    let rate = null;
+    if (
+      prevSpd
+      && Number.isFinite(prevSpd.totalOut)
+      && Number.isFinite(prevSpd.apiMs)
+      && totalOut > prevSpd.totalOut
+      && apiMs > prevSpd.apiMs
+    ) {
+      const dTok = totalOut - prevSpd.totalOut;
+      const dSec = (apiMs - prevSpd.apiMs) / 1000;
+      if (dSec >= 0.2 && dTok / dSec <= 5000) rate = dTok / dSec;
+    }
+    if (rate == null && prevSpd && prevSpd.totalOut === totalOut && Number.isFinite(prevSpd.apiRate)) {
+      rate = prevSpd.apiRate;
+    }
+    if (rate == null) {
+      const avg = totalOut / (apiMs / 1000);
+      if (avg > 0 && avg <= 5000) rate = avg;
+    }
+    if (rate != null) {
+      writeCachedSpeed(sessionId, { ...(prevSpd || {}), totalOut, apiMs, apiRate: rate });
+      return rate;
+    }
+  }
+
+  if (Number.isFinite(transcriptSummary?.transcriptSpeed) && transcriptSummary.transcriptSpeed > 0) {
+    return transcriptSummary.transcriptSpeed;
+  }
+
+  return null;
+}
+
 function renderFromPayload(data) {
   if (!data || typeof data !== "object") return null;
 
@@ -1139,6 +1612,7 @@ function renderFromPayload(data) {
   const sessionId = data?.session_id || resolvedSessionMeta.sessionId;
   const transcriptSummary = parseTranscriptSummary(
     deriveTranscriptPath(workspacePath, sessionId, activeStdinCache, data),
+    sessionId,
   );
   const sessionStart = resolvedSessionMeta.sessionStartTimestamp
     || transcriptSummary.sessionStartTimestamp
@@ -1150,6 +1624,34 @@ function renderFromPayload(data) {
   const modeBadge = formatPermissionMode(data?.permission_mode) || formatPermissionMode(data?.cycle_mode);
   const costText = cfg.showCost ? formatCostAndLines(data?.cost) : null;
   const rateText = cfg.showQuota ? formatRateLimits(data?.rate_limits, data?.quota) : null;
+  const speedVal = cfg.showSpeed ? deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId) : null;
+  const speedStr = speedVal != null ? formatTokenSpeed(speedVal) : null;
+  const rateWithSpeed = [rateText, speedStr ? `${ANSI.cyan}${speedStr}${ANSI.reset}` : null]
+    .filter(Boolean)
+    .join(" ");
+  let requestBadge = null;
+  if (cfg.showRequestTime) {
+    const payloadReqStart = parseEventTimestamp(
+      data?.turn_started_at ?? data?.request_started_at ?? data?.current_request_started_at,
+    );
+    const transcriptReqStart = transcriptSummary.requestStartTimestamp;
+    const latestTranscriptTs = (transcriptReqStart != null && transcriptSummary.requestLastTimestamp != null)
+      ? Math.max(transcriptReqStart, transcriptSummary.requestLastTimestamp)
+      : (transcriptReqStart ?? transcriptSummary.requestLastTimestamp);
+    const payloadIsNewer = payloadReqStart != null && (latestTranscriptTs == null || payloadReqStart > latestTranscriptTs);
+    const reqStart = payloadIsNewer ? payloadReqStart : (transcriptReqStart ?? payloadReqStart);
+    if (payloadIsNewer || (transcriptSummary.requestActive && reqStart != null)) {
+      const elapsedMs = Math.max(0, Date.now() - reqStart);
+      const dur = formatRequestDuration(elapsedMs);
+      const reqColor = elapsedMs >= 300_000 ? ANSI.red : elapsedMs >= 120_000 ? ANSI.yellow : ANSI.cyan;
+      requestBadge = `${reqColor}req:${dur}${ANSI.reset}`;
+    } else if (transcriptSummary.requestCompletedDurationMs != null) {
+      requestBadge = `${ANSI.dim}req:${formatRequestDuration(transcriptSummary.requestCompletedDurationMs)}${ANSI.reset}`;
+    } else if (reqStart != null) {
+      const endTs = transcriptSummary.requestLastTimestamp ?? reqStart;
+      requestBadge = `${ANSI.dim}req:${formatRequestDuration(Math.max(0, endTs - reqStart))}${ANSI.reset}`;
+    }
+  }
   const rgBadge = cfg.showReviewGate ? readReviewGateBadge() : null;
 
   const modelColor = getModelTierColor(model);
@@ -1184,8 +1686,9 @@ function renderFromPayload(data) {
     line2Parts.push(formatContext(remainingPercentage, contextDetails));
   }
   if (costText) line2Parts.push(costText);
-  if (rateText) line2Parts.push(rateText);
+  if (rateWithSpeed) line2Parts.push(rateWithSpeed);
   if (sessionDuration) line2Parts.push(`${ANSI.cyan}session:${sessionDuration}${ANSI.reset}`);
+  if (requestBadge) line2Parts.push(requestBadge);
   if (transcriptSummary.thinkingActive) line2Parts.push(`${ANSI.cyan}thinking${ANSI.reset}`);
   if (skillName) line2Parts.push(`${ANSI.cyan}skill:${skillName}${ANSI.reset}`);
 
@@ -1210,7 +1713,8 @@ function renderFromPayload(data) {
     header = `${line1Parts.join(sepPipe)}\n${line2Parts.join(sepPipe)}`;
   }
 
-  const detailLines = renderAgentDetailLines(transcriptSummary.agents);
+  const rgLiveLines = cfg.showReviewGate ? renderReviewGateLiveLines(workspacePath, Number(data?.terminal_width)) : [];
+  const detailLines = [...renderAgentDetailLines(transcriptSummary.agents), ...rgLiveLines];
   return detailLines.length > 0 ? `${header}\n${detailLines.join("\n")}` : header;
 }
 

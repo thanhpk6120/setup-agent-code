@@ -2,9 +2,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { stripTomlInlineComment, tomlHeaderSegments } from './render.mjs';
 import { exists, isWin, readText, spawnAdapter, versionGte, versionOf, which } from './util.mjs';
 
 const READY = new Set(['PASS', 'WARN', 'SKIP']);
+const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function hasTomlMcpTable(text, id) {
+  for (const rawLine of String(text || '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith('[')) continue;
+    const segs = tomlHeaderSegments(stripTomlInlineComment(trimmed).trim());
+    if (segs && segs.length === 2 && segs[0] === 'mcp_servers' && segs[1] === id) return true;
+  }
+  return false;
+}
 
 export function result(check, status, detail = '') {
   return { check, status, detail };
@@ -77,12 +89,20 @@ export function verifyConfigEntries(agent, tokens, selectedIds) {
     }
     const excluded = new Set(cfg.mcpExclude || []);
     for (const id of selectedIds.filter((one) => !excluded.has(one))) {
+      const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
       const present = cfg.kind === 'toml'
-        ? text.includes(`[mcp_servers.${id}]`)
+        ? hasTomlMcpTable(text, id)
         : cfg.kind === 'yaml'
-          ? (agent.mcp?.adapter === 'goose-yaml' ? new RegExp(`^  ${id}:`, 'm').test(text) : text.includes(`- id: mcp-${id}`))
-          : Object.hasOwn(servers, id) && servers[id] !== null && typeof servers[id] === 'object' && !Array.isArray(servers[id]);
-      rows.push(result(`mcp:${id}`, present ? 'PASS' : 'FAIL', path.basename(file)));
+          ? (agent.mcp?.adapter === 'goose-yaml'
+            ? new RegExp(`^  ${escapeRe(id)}:\\s*(?:#.*)?$`, 'm').test(text)
+            : new RegExp(`^\\s*-\\s+id:\\s*["']?mcp-${escapeRe(id)}["']?\\s*(?:#.*)?$`, 'm').test(text))
+          : (Object.hasOwn(servers, id) && isPlainObj(servers[id]));
+      const legacyOpenCode = !present && cfg.kind === 'json' && agent.mcp?.adapter === 'opencode-json'
+        && isPlainObj(servers.servers) && Object.hasOwn(servers.servers, id) && isPlainObj(servers.servers[id]);
+      const detail = legacyOpenCode
+        ? `${path.basename(file)} (legacy mcp.servers.${id} - chay lai installer de migrate sang mcp.${id})`
+        : path.basename(file);
+      rows.push(result(`mcp:${id}`, present ? 'PASS' : 'FAIL', detail));
     }
   }
   return rows;

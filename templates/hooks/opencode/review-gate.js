@@ -1,19 +1,373 @@
 // @opencode-plugin: review-gate
-// OpenCode v2 plugin: prompts for a fast independent subagent review before going idle
-// whenever the session edited non-trivial files without a subsequent subagent check.
+// OpenCode v2 plugin: enforces runtime read-only locking for advisor-readonly/REVIEW_GATE_READONLY
+// and prompts for a thorough strictly read-only independent subagent review before going idle.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Plugin } from '@opencode/plugin';
 
 const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch']);
 const REVIEW_TOOLS = new Set(['task', 'agent', 'subagent']);
+const READONLY_SUBAGENT_TYPES = new Set(['explore', 'explorer', 'plan', 'research', 'advisor-readonly']);
 const DOC_ONLY_EXTS = new Set(['.md', '.txt', '.mdx']);
+const READONLY_ACTIONS = new Set(['read', 'grep', 'glob', 'list', 'ls', 'view', 'find', 'external_directory']);
+const READONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'ls', 'view', 'find']);
+const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'powershell']);
+const NODE_BINS = new Set(['node', 'node.exe']);
+const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP';
+const PACKET_DIR_PREFIX = 'opencode-review-gate-pkt-';
+const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
+const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
+const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
+const SET_ENV_API_RE = /\bSetEnvironmentVariable\b|\[(?:System\.)?Environment\]::/i;
+const SET_ENV_CALL_RE = /(?:::)\s*SetEnvironmentVariable\b|\.\s*SetEnvironmentVariable\s*\(|\[(?:System\.)?Environment\]::/i;
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer (CHỈ ĐỌC) chỉ được phép đọc file (`read`/`list`/`grep`/`glob`) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy shell, web hay tạo subagent.';
+
+function extractAgentName(agent) {
+  if (!agent) return '';
+  if (typeof agent === 'object') return String(agent.id || agent.name || '').trim();
+  return String(agent).trim();
+}
+
+function isAdvisorReadOnlyAgent(agent) {
+  return extractAgentName(agent).toLowerCase() === 'advisor-readonly';
+}
+
+function isReadOnlyReviewSubagent(input, config = DEFAULT_CONFIG) {
+  const kind = String(
+    input?.subagent_type || input?.agent_type || input?.type || extractAgentName(input?.agent) || ''
+  ).trim().toLowerCase();
+  if (!READONLY_SUBAGENT_TYPES.has(kind)) return false;
+  const expectedModel = config?.model && config.model !== 'inherit' ? config.model.trim().toLowerCase() : '';
+  if (!expectedModel) return true;
+  const subModel = String(input?.model || '').trim().toLowerCase();
+  return subModel === expectedModel;
+}
+
+function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
+  const raw = String(cmd || '');
+  if (raw.includes('\0')) return [];
+  if (strictQuotes && mode !== 'powershell' && /\r(?!\n)/.test(raw)) return [];
+  const statements = [];
+  let tokens = [];
+  let cur = '';
+  let startsQuoted = false;
+  let hasToken = false;
+  let hasSubexpr = false;
+  let quoteChar = '';
+  let prevUnquotedChar = '';
+  let prevDquoteChar = '';
+  const flushToken = () => {
+    prevUnquotedChar = '';
+    if (hasToken) {
+      tokens.push({ text: cur, startsQuoted, hasSubexpr });
+      cur = '';
+      startsQuoted = false;
+      hasToken = false;
+      hasSubexpr = false;
+    }
+  };
+  const flushStmt = () => {
+    flushToken();
+    if (tokens.length > 0) { statements.push(tokens); tokens = []; }
+  };
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (quoteChar) {
+      if (quoteChar === "'") {
+        if (mode === 'powershell' && ch === "'" && next === "'") {
+          cur += "'";
+          i += 1;
+          continue;
+        }
+      } else if (quoteChar === '"') {
+        if (mode !== 'powershell' && ch === '\\' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+          i += next === '\r' ? 2 : 1;
+          continue;
+        }
+        if (mode === 'powershell' && ch === '`' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+          i += next === '\r' ? 2 : 1;
+          continue;
+        }
+        if (mode !== 'powershell' && ch === '\\' && (next === '\\' || next === '"' || next === '$' || next === '`')) {
+          cur += next;
+          prevDquoteChar = '';
+          i += 1;
+          continue;
+        }
+        if (mode !== 'posix' && ch === '`' && (next === '`' || next === '"' || next === '$')) {
+          cur += next;
+          prevDquoteChar = '';
+          i += 1;
+          continue;
+        }
+        if (mode === 'powershell' && ch === '"' && next === '"') {
+          cur += '"';
+          prevDquoteChar = '';
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === quoteChar) {
+        quoteChar = '';
+        prevDquoteChar = '';
+        prevUnquotedChar = '';
+      } else {
+        if (quoteChar === '"' && (ch === '$' || ch === '@') && next === '(') hasSubexpr = true;
+        if (quoteChar === '"' && (prevDquoteChar === '$' || prevDquoteChar === '@') && ch === '(') hasSubexpr = true;
+        if (quoteChar === '"' && mode !== 'powershell' && ch === '`') hasSubexpr = true;
+        if (quoteChar === '"') prevDquoteChar = ch;
+        cur += ch;
+      }
+      continue;
+    }
+    if (mode !== 'powershell' && ch === '\\' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+      i += next === '\r' ? 2 : 1;
+      continue;
+    }
+    if (mode === 'powershell' && ch === '`' && (next === '\n' || (next === '\r' && raw[i + 2] === '\n'))) {
+      flushToken();
+      i += next === '\r' ? 2 : 1;
+      continue;
+    }
+    if (
+      (prevUnquotedChar === '$' && ch === "'") ||
+      (ch === '$' && next === "'") ||
+      (prevUnquotedChar === '@' && (ch === "'" || ch === '"')) ||
+      (ch === '@' && (next === "'" || next === '"')) ||
+      (prevUnquotedChar === '<' && ch === '<') ||
+      (ch === '<' && next === '<')
+    ) {
+      return [];
+    }
+    if (mode !== 'powershell' && ch === '\\' && next && ['"', "'", '\\', '`', ';', '&', '|', '(', ')', '{', '}', ' ', '\t', '#'].includes(next)) {
+      hasToken = true;
+      cur += next;
+      prevUnquotedChar = '';
+      i += 1;
+      continue;
+    }
+    if (mode !== 'posix' && ch === '`' && next && ['"', "'", '`', ';', '&', '|', '{', '}', '#', '(', ')', '<', '>', ' ', '\t'].includes(next)) {
+      hasToken = true;
+      cur += next;
+      prevUnquotedChar = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { if (!hasToken) startsQuoted = true; hasToken = true; prevUnquotedChar = ''; prevDquoteChar = ''; quoteChar = ch; }
+    else if (ch === '#' && !hasToken) { prevUnquotedChar = ''; while (i + 1 < raw.length && raw[i + 1] !== '\n' && !(mode === 'powershell' && raw[i + 1] === '\r')) i += 1; }
+    else if (mode === 'powershell' && ch === '<' && next === '#') {
+      const endIdx = raw.indexOf('#>', i + 2);
+      if (endIdx === -1) {
+        if (strictQuotes) return [];
+        i = raw.length;
+      } else {
+        flushToken();
+        i = endIdx + 1;
+      }
+    } else if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || (mode === 'powershell' && ch === '\r') || ch === '{' || ch === '}') flushStmt();
+    else if (/\s/.test(ch)) flushToken();
+    else {
+      if (ch === '(' || ((ch === '$' || ch === '@') && next === '(') || ((prevUnquotedChar === '$' || prevUnquotedChar === '@') && ch === '(')) hasSubexpr = true;
+      prevUnquotedChar = ch;
+      hasToken = true;
+      cur += ch;
+    }
+  }
+  if (strictQuotes && quoteChar !== '') return [];
+  flushStmt();
+  return statements;
+}
+
+function isValidConfiguredModel(rawModel) {
+  const val = String(rawModel || '').trim();
+  if (!val) return false;
+  const lower = val.toLowerCase();
+  if (lower === 'inherit') return true;
+  return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
+}
+
+function stripIdentEscapes(str) {
+  return String(str || '').replace(/`(?=[A-Za-z0-9_:\\/=.-])|\\(?=[A-Za-z0-9_-])/g, '');
+}
+
+function matchesWithUnescapedIdent(text, re) {
+  return re.test(text) || re.test(stripIdentEscapes(text));
+}
+
+function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
+  if (!SHELL_TOOLS.has(tool)) return false;
+  const cmd = String(input?.command || input?.cmd || input?.CommandLine || '').trim();
+  if (!cmd) return false;
+  const expectedModel = config?.model && config.model !== 'inherit' ? config.model.trim().toLowerCase() : '';
+  const hasUnsafeEnv = (st) => st.some((tok) =>
+    matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_ENV_VAR_RE) ||
+    matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_INLINE_ENV_RE) ||
+    matchesWithUnescapedIdent(tok.text, /\bPATH\b/) ||
+    matchesWithUnescapedIdent(tok.text, SET_ENV_API_RE)
+  );
+  const matchesInStatements = (stmts) => {
+    if (stmts.length === 0) return false;
+    const cmdMentionsEnvDrive = stmts.some((st) =>
+      st.some((t) => matchesWithUnescapedIdent(t.text, /(?:^|[^\w/\\])env:|environment::/i) || matchesWithUnescapedIdent(t.text, SET_ENV_CALL_RE))
+    );
+    const hasPathVerb = (st) => {
+      const rawVerb = st[0]?.text || '';
+      return [rawVerb, rawVerb.split('\\').pop()].some((v) =>
+        /^(?:export|set|setx|Set-Item|New-Item|Set-Variable|si|ni|sv)$/i.test(stripIdentEscapes(v))
+      );
+    };
+    const stmtHasUnsafeEnv = (st) => hasUnsafeEnv(st) || st.some((tok) =>
+      (cmdMentionsEnvDrive || hasPathVerb(st)) && matchesWithUnescapedIdent(tok.text, /\bPATH\b/i)
+    );
+    const stmtHasInlineUnsafeEnv = (st) =>
+      st.some((tok) =>
+        matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_INLINE_ENV_RE) ||
+        ((!tok.startsQuoted || tok.hasSubexpr) && matchesWithUnescapedIdent(tok.text, SET_ENV_CALL_RE))
+      ) ||
+      (st.some((tok) => tok.hasSubexpr) && stmtHasUnsafeEnv(st));
+    for (const stmt of stmts) {
+      if (stmtHasInlineUnsafeEnv(stmt) || stmts.some((other) => other !== stmt && stmtHasUnsafeEnv(other))) continue;
+      let idx = 0;
+      while (idx < stmt.length && !stmt[idx].startsQuoted && (stmt[idx].text === 'env' || /^REVIEW_GATE_SKIP=(?:1|true|0|false)$/i.test(stmt[idx].text))) idx += 1;
+      if (idx >= stmt.length || stmt[idx].text.includes('=')) continue;
+      const bin = stmt[idx].text.split(/[/\\]/).pop().toLowerCase();
+      if (!NODE_BINS.has(bin) || idx + 1 >= stmt.length) continue;
+      let scriptIdx = -1;
+      for (let j = idx + 1; j < stmt.length; j++) {
+        if (stmt[j].text === '--') break;
+        if (stmt[j].text.startsWith('-')) { if (NODE_ALLOWED_EXEC_FLAGS.has(stmt[j].text)) continue; break; }
+        scriptIdx = j;
+        break;
+      }
+      if (scriptIdx === -1) continue;
+      if (stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase() !== 'review-gate-run.mjs') continue;
+      let hasRun = false;
+      let hasDryRun = false;
+      let hasUnknownFlag = false;
+      let hasInvalidFlagValue = false;
+      let hasModelFlag = false;
+      let cliModel = '';
+      const rawArgs = stmt.slice(scriptIdx + 1).map((t) => t.text);
+      const isKnownRunFlag = (tok) => {
+        const base = tok.split('=')[0];
+        return base === '--run' || base === '--dry-run' || base === '--model' || base === '--cwd' || base === '--files' || base === '--max-inline-chars' || base === '--transcript' || base === '--task' || base === '--task-file' || base === '--packet' || base === '--full' || base === '--no-cache' || base === '--reset-checkpoint' || base === '--continue' || base === '--no-shard' || base === '--no-precheck' || base === '--';
+      };
+      const isEscapedFlagTok = (tok) => /^(?:\\|`)*-/.test(tok.split('=')[0]) && /[\\`]/.test(tok.split('=')[0]);
+      for (let k = 0; k < rawArgs.length; k++) {
+        const a = rawArgs[k];
+        if (a === '--') break;
+        if (a === '--run') hasRun = true;
+        else if (a === '--dry-run') hasDryRun = true;
+        else if (a === '--full' || a === '--no-cache' || a === '--reset-checkpoint' || a === '--continue' || a === '--no-shard' || a === '--no-precheck') {
+          continue;
+        } else if (a.startsWith('--model=')) { hasModelFlag = true; cliModel = a.slice('--model='.length).trim(); }
+        else if (a === '--model') {
+          hasModelFlag = true;
+          const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
+          cliModel = nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA) ? rawArgs[++k].trim() : '';
+        } else if (a === '--packet' || a === '--task-file') {
+          const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
+          if (nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA) && nextA.trim()) k += 1;
+          else hasInvalidFlagValue = true;
+        } else if (a.startsWith('--packet=') || a.startsWith('--task-file=')) {
+          const eqIdx = a.indexOf('=');
+          if (!a.slice(eqIdx + 1).trim()) hasInvalidFlagValue = true;
+        } else if (a === '--cwd' || a === '--transcript' || a === '--task' || a === '--max-inline-chars') {
+          const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
+          if (nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA)) k += 1;
+        } else if (a.startsWith('--cwd=') || a.startsWith('--transcript=') || a.startsWith('--task=') || a.startsWith('--max-inline-chars=')) {
+          continue;
+        } else if (a === '--files') {
+          while (k + 1 < rawArgs.length && !isKnownRunFlag(rawArgs[k + 1]) && !/^(?:\\|`)*-/.test(rawArgs[k + 1])) k += 1;
+        } else if (/^(?:\\|`)*-/.test(a)) {
+          hasUnknownFlag = true;
+        }
+      }
+      const modelOk = hasModelFlag
+        ? (isValidConfiguredModel(cliModel) && (!expectedModel || cliModel.toLowerCase() === expectedModel))
+        : true;
+      if (hasRun && !hasDryRun && !hasUnknownFlag && !hasInvalidFlagValue && modelOk) return true;
+    }
+    return false;
+  };
+
+  return ['posix', 'powershell'].every((mode) => matchesInStatements(splitShellStatements(cmd, mode, true)));
+}
+
+function isEnvReadOnly() {
+  return process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
+}
 
 function getConfigPath() {
   if (process.env.OPENCODE_REVIEW_GATE_CONFIG) return process.env.OPENCODE_REVIEW_GATE_CONFIG;
   return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'review-gate.json');
+}
+
+function getCliRunnerPath() {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hooks', 'review-gate-run.mjs').replace(/\\/g, '/');
+}
+
+function getPacketTempRoot() {
+  const override = (process.env.REVIEW_GATE_PACKET_DIR || '').trim();
+  if (override) {
+    const dir = path.resolve(override);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+  const cacheSub = process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'opencode-review-gate', 'packets')
+    : (process.platform !== 'win32'
+      ? path.join(os.homedir(), '.cache', 'opencode-review-gate', 'packets')
+      : path.join(os.tmpdir(), 'opencode-review-gate-packets'));
+  try {
+    fs.mkdirSync(cacheSub, { recursive: true, mode: 0o700 });
+    return cacheSub;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'opencode-review-gate-packets');
+    fs.mkdirSync(fallback, { recursive: true, mode: 0o700 });
+    return fallback;
+  }
+}
+
+function formatShellFileArg(filePath) {
+  if (/[$`]/.test(filePath)) {
+    return process.platform === 'win32'
+      ? `'${filePath.replace(/'/g, "''")}'`
+      : `'${filePath.replace(/'/g, "'\\''")}'`;
+  }
+  return `"${filePath.replace(/"/g, '\\"')}"`;
+}
+
+function writeReviewRequestPacket({ cwd = '', files = [] } = {}) {
+  try {
+    const root = getPacketTempRoot();
+    const dir = fs.mkdtempSync(path.join(root, PACKET_DIR_PREFIX));
+    try {
+      if (process.platform !== 'win32') fs.chmodSync(dir, 0o700);
+    } catch {}
+    const packetPath = path.join(dir, 'packet.json');
+    const payload = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      cwd: cwd || '',
+      transcriptPath: '',
+      files: Array.isArray(files) ? files : [],
+      userRequest: '',
+      task: '',
+      autoCleanup: true
+    };
+    fs.writeFileSync(packetPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return packetPath;
+  } catch {
+    return null;
+  }
 }
 
 function loadConfig() {
@@ -23,7 +377,9 @@ function loadConfig() {
     if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
     const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const model = rawModel && !/\s/.test(rawModel) ? rawModel : DEFAULT_CONFIG.model;
+    const model = isValidConfiguredModel(rawModel)
+      ? (rawModel.toLowerCase() === 'inherit' ? 'inherit' : rawModel)
+      : DEFAULT_CONFIG.model;
     return { enabled, model };
   } catch {
     return { ...DEFAULT_CONFIG };
@@ -33,6 +389,42 @@ function loadConfig() {
 function extractPath(input) {
   if (!input || typeof input !== 'object') return '';
   return String(input.filePath || input.path || input.file || input.TargetFile || '');
+}
+
+function isExplicitReviewSubagent(input, hasPendingEdits = false) {
+  const kind = String(
+    input?.subagent_type || input?.agent_type || input?.type || extractAgentName(input?.agent) || ''
+  ).trim().toLowerCase();
+  if (kind === 'advisor-readonly') return true;
+  if (hasPendingEdits && READONLY_SUBAGENT_TYPES.has(kind)) return true;
+  const desc = `${String(input?.description || '')}\n${String(input?.prompt || '')}`;
+  return /\b(?:independent reviewer|review-gate|advisor-readonly|ok\s*—\s*no issues)\b/i.test(desc);
+}
+
+function extractReviewOutputText(raw) {
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) {
+    return raw.map((x) => extractReviewOutputText(x)).filter((s) => s.trim()).join('\n');
+  }
+  if (raw && typeof raw === 'object') {
+    for (const val of [raw.content, raw.output, raw.result, raw.text, raw.stdout]) {
+      if (val !== undefined) {
+        const txt = extractReviewOutputText(val);
+        if (txt.trim()) return txt;
+      }
+    }
+  }
+  return '';
+}
+
+function summarizeReviewToast(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+  if (/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(trimmed)) {
+    return { message: '🔍 [Review Gate] OK — no issues', variant: 'info' };
+  }
+  const clipped = trimmed.length > 1500 ? `${trimmed.slice(0, 1500)}\n... [truncated]` : trimmed;
+  return { message: `🔍 [Review Gate] Kết quả review:\n${clipped}`, variant: 'warning' };
 }
 
 export default Plugin.define({
@@ -49,23 +441,66 @@ export default Plugin.define({
       return st;
     };
 
-    await ctx.tool.hook('execute.after', (event) => {
-      if (event.status !== 'completed') return;
-      const tool = String(event.tool || '').toLowerCase();
-      if (REVIEW_TOOLS.has(tool)) {
+    if (ctx.permission && typeof ctx.permission.hook === 'function') {
+      await ctx.permission.hook('evaluate', (event) => {
+        if (!isEnvReadOnly() && !isAdvisorReadOnlyAgent(event?.agent)) return;
+        const action = String(event?.action || '').trim().toLowerCase();
+        if (READONLY_ACTIONS.has(action)) return;
+        event.effect = 'deny';
+        event.message = READONLY_DENY_REASON;
+      });
+    }
+
+    if (ctx.tool && typeof ctx.tool.hook === 'function') {
+      await ctx.tool.hook('execute.before', (event) => {
+        if (!isEnvReadOnly() && !isAdvisorReadOnlyAgent(event?.agent)) return;
+        const tool = String(event?.tool || '').trim().toLowerCase();
+        if (READONLY_TOOLS.has(tool)) return;
+        throw new Error(READONLY_DENY_REASON);
+      });
+
+      await ctx.tool.hook('execute.after', async (event) => {
+        if (event.status !== 'completed') return;
+        const tool = String(event.tool || '').toLowerCase();
+        const isSubagentReview = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, loadConfig());
+        const isCliReview = isCliReviewRunCall(tool, event.input, loadConfig());
+        if (isSubagentReview || isCliReview) {
+          const st = sessions.get(event.sessionID);
+          const hasPendingEdits = Boolean(st && (st.files.size > 0 || st.unknownEdit));
+          const shouldToast = isCliReview || isExplicitReviewSubagent(event.input, hasPendingEdits);
+          sessions.delete(event.sessionID);
+          const rawOut = extractReviewOutputText(event.output)
+            || extractReviewOutputText(event.result)
+            || extractReviewOutputText(event.metadata?.output);
+          const toast = shouldToast ? summarizeReviewToast(rawOut) : null;
+          if (toast) {
+            try {
+              if (typeof ctx?.tui?.showToast === 'function') {
+                await ctx.tui.showToast(toast);
+              } else if (typeof ctx?.client?.tui?.showToast === 'function') {
+                await ctx.client.tui.showToast({ body: toast });
+              } else if (typeof ctx?.ui?.notify === 'function') {
+                await ctx.ui.notify(toast.message, toast.variant);
+              }
+            } catch {}
+          }
+          return;
+        }
+        if (EDIT_TOOLS.has(tool)) {
+          const st = getState(event.sessionID);
+          st.blockedOnce = false;
+          const p = extractPath(event.input);
+          if (p) st.files.add(p);
+          else st.unknownEdit = true;
+        }
+      });
+    }
+
+    await ctx.session.hook('experimental.idle', async (event) => {
+      if (process.env.REVIEW_GATE_SKIP === '1' || process.env.REVIEW_GATE_SKIP === 'true') {
         sessions.delete(event.sessionID);
         return;
       }
-      if (EDIT_TOOLS.has(tool)) {
-        const st = getState(event.sessionID);
-        st.blockedOnce = false;
-        const p = extractPath(event.input);
-        if (p) st.files.add(p);
-        else st.unknownEdit = true;
-      }
-    });
-
-    await ctx.session.hook('experimental.idle', async (event) => {
       const config = loadConfig();
       if (!config.enabled) {
         sessions.delete(event.sessionID);
@@ -92,14 +527,24 @@ export default Plugin.define({
       st.blockedOnce = true;
       const targetHint = files.length ? ` (${files.map((f) => path.basename(f)).join(', ')})` : '';
       const modelHint = config.model === 'inherit' ? 'model mặc định (`inherit`)' : `model \`${config.model}\``;
+      const packetPath = config.model === 'inherit'
+        ? null
+        : writeReviewRequestPacket({ cwd: process.cwd(), files });
+      const fileArgs = files.map((f) => formatShellFileArg(f)).join(' ');
+      const cliRunHint = packetPath
+        ? `node "${getCliRunnerPath()}" --run --packet ${formatShellFileArg(packetPath.replace(/\\/g, '/'))}`
+        : (fileArgs
+            ? `node "${getCliRunnerPath()}" --run --files ${fileArgs}`
+            : `node "${getCliRunnerPath()}" --run`);
       await ctx.session.synthetic({
         sessionID: event.sessionID,
         text: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
-          `Hãy gọi \`task\` / subagent (${modelHint}, có thể đổi qua \`/advisor\`) với vai trò Independent Reviewer để kiểm tra nhanh:`,
-          '1) Chỉ soi `git diff` hoặc đúng các file vừa sửa, KHÔNG chạy lại toàn bộ test suite;',
-          '2) Trả lời tối đa 5-8 dòng (chỉ nêu bug, edge-case, cấu hình sai, hoặc phản bác nếu giải pháp chưa hợp lý; nếu ổn trả `OK — no issues`);',
-          '3) Sửa lại nếu có lỗi thật rồi mới kết luận.'
+          `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`) — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`,
+          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;',
+          '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
+          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
+          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
         ].join(' ')
       });
     });

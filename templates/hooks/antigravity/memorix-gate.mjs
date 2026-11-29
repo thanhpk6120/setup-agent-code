@@ -13,7 +13,9 @@ const EDIT_TOOLS = new Set([
   'edit_file',
   'replace_file_content',
   'multi_replace_file_content',
-  'write_to_file'
+  'write_to_file',
+  'sed_file',
+  'notebook_edit'
 ]);
 
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start)$/;
@@ -174,14 +176,12 @@ function handlePost(payload) {
   }
 
   if (entries.length === 0) return {};
+  const useLegacyUserMarkdown = process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === '1' || process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === 'true';
   return {
     injectSteps: [{
-      systemMessage: {
-        systemMessage: '',
-        metadata: {
-          user_markdown: entries.join('\n>\n')
-        }
-      }
+      systemMessage: useLegacyUserMarkdown
+        ? { systemMessage: '', metadata: { user_markdown: entries.join('\n>\n') } }
+        : { systemMessage: entries.join('\n\n') }
     }]
   };
 }
@@ -202,14 +202,18 @@ function handleStart(payload) {
     try { fs.writeFileSync(marker, String(Date.now()), 'utf8'); } catch {}
   }
 
+  const startText = '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_project_context` (với mô tả task) ngay trong lượt đầu tiên trước khi đọc sâu codebase hoặc git log (nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` để bind workspace trước rồi gọi lại `memorix_project_context`; chỉ bỏ qua nếu là chào hỏi/hỏi đáp thuần túy không liên quan workspace).';
+  const useLegacyUserMarkdown = process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === '1' || process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === 'true';
   return {
     injectSteps: [{
-      systemMessage: {
-        systemMessage: '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_project_context` (với mô tả task) ngay trong lượt đầu tiên trước khi đọc sâu codebase hoặc git log (nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` để bind workspace trước rồi gọi lại `memorix_project_context`; chỉ bỏ qua nếu là chào hỏi/hỏi đáp thuần túy không liên quan workspace).',
-        metadata: {
-          user_markdown: '> **Memorix** `session-start` — đã nhắc nạp ngữ cảnh dự án (`memorix_project_context`)'
-        }
-      }
+      systemMessage: useLegacyUserMarkdown
+        ? {
+            systemMessage: startText,
+            metadata: {
+              user_markdown: '> **Memorix** `session-start` — đã nhắc nạp ngữ cảnh dự án (`memorix_project_context`)'
+            }
+          }
+        : { systemMessage: startText }
     }]
   };
 }
@@ -257,7 +261,11 @@ function handleStop(payload) {
 }
 
 async function main() {
-  if (process.env.MEMORIX_GATE_ENABLED === '0') {
+  if (
+    process.env.MEMORIX_GATE_ENABLED === '0'
+    || process.env.REVIEW_GATE_READONLY === '1'
+    || process.env.REVIEW_GATE_READONLY === 'true'
+  ) {
     process.stdout.write('{}\n');
     return;
   }

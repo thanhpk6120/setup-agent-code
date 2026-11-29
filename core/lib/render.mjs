@@ -47,6 +47,29 @@ export function mergeKeepExisting(base, overlay) {
   return overlay;
 }
 
+export function getByPath(obj, dotted) {
+  const parts = dotted.split('.');
+  let cursor = obj;
+  for (const part of parts) {
+    if (!cursor || typeof cursor !== 'object') return undefined;
+    cursor = cursor[part];
+  }
+  return cursor;
+}
+
+export function setByPath(obj, dotted, value) {
+  const parts = dotted.split('.');
+  let cursor = obj;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const part = parts[i];
+    if (!cursor[part] || typeof cursor[part] !== 'object' || Array.isArray(cursor[part])) {
+      cursor[part] = {};
+    }
+    cursor = cursor[part];
+  }
+  cursor[parts[parts.length - 1]] = value;
+}
+
 export function deleteByPath(obj, dotted) {
   const parts = dotted.split('.');
   let cursor = obj;
@@ -164,7 +187,7 @@ export function yamlGooseExtensions(servers) {
 export function mergeGooseConfig(existingText, servers, managedIds = new Set()) {
   if (existingText.includes('# <<GOOSE_EXTENSIONS>>')) {
     const extBlock = servers.length ? `extensions:\n${yamlGooseExtensions(servers)}` : 'extensions: {}';
-    return existingText.replace('# <<GOOSE_EXTENSIONS>>', extBlock);
+    return existingText.replace('# <<GOOSE_EXTENSIONS>>', () => extBlock);
   }
   const extMatch = existingText.match(/^extensions:\s*(?:\{\})?\s*(?:#.*)?$/m);
   if (!extMatch) {
@@ -378,6 +401,24 @@ export function renderTemplate(root, templateRel, vars, options = {}) {
 
 /** Register a hook into a JSON settings object (idempotent). */
 export function registerJsonHook(settings, hook) {
+  const upsertHandlerInGroup = (group, newHandler) => {
+    const prevHooks = Array.isArray(group?.hooks) ? group.hooks : [];
+    const nextHooks = [];
+    let replaced = false;
+    for (const h of prevHooks) {
+      if (h && h.command === hook.command) {
+        if (!replaced) {
+          nextHooks.push(newHandler);
+          replaced = true;
+        }
+      } else {
+        nextHooks.push(h);
+      }
+    }
+    if (!replaced) nextHooks.push(newHandler);
+    return nextHooks;
+  };
+
   if (hook.shape === 'antigravity') {
     // agy's Go unmarshaler parses every top-level key in hooks.json as a JSONHookSpec;
     // a numeric `version` field causes it to reject the entire file.
@@ -387,7 +428,7 @@ export function registerJsonHook(settings, hook) {
       ? settings[name]
       : { enabled: true };
     if (!('enabled' in entry)) entry.enabled = true;
-    const list = Array.isArray(entry[hook.event]) ? entry[hook.event] : [];
+    let list = Array.isArray(entry[hook.event]) ? [...entry[hook.event]] : [];
     if (hook.matcher == null) {
       // Flat lifecycle events (Stop, SessionStart, PreInvocation, PostInvocation) have no matcher wrapper.
       const handler = { type: 'command', command: hook.command, timeout: hook.timeout ?? 15 };
@@ -396,11 +437,23 @@ export function registerJsonHook(settings, hook) {
       else list.push(handler);
     } else {
       const matchers = Array.isArray(hook.matcher) ? hook.matcher : [hook.matcher];
+      const matcherSet = new Set(matchers);
+      const newHandler = { type: 'command', command: hook.command, timeout: hook.timeout ?? 15 };
+      list = list.flatMap((x) => {
+        if (!x || typeof x !== 'object' || matcherSet.has(x.matcher)) return [x];
+        if (!Array.isArray(x.hooks)) return x.command === hook.command ? [] : [x];
+        const remaining = x.hooks.filter((h) => !(h && h.command === hook.command));
+        if (remaining.length === x.hooks.length) return [x];
+        if (remaining.length === 0) return [];
+        return [{ ...x, hooks: remaining }];
+      });
       for (const matcher of matchers) {
-        const item = { matcher, hooks: [{ type: 'command', command: hook.command, timeout: hook.timeout ?? 15 }] };
         const existingIndex = list.findIndex((x) => x && x.matcher === matcher && Array.isArray(x.hooks) && x.hooks.some((h) => h && h.command === hook.command));
-        if (existingIndex >= 0) list[existingIndex] = item;
-        else list.push(item);
+        if (existingIndex >= 0) {
+          list[existingIndex] = { ...list[existingIndex], matcher, hooks: upsertHandlerInGroup(list[existingIndex], newHandler) };
+        } else {
+          list.push({ matcher, hooks: [newHandler] });
+        }
       }
     }
     entry[hook.event] = list;
@@ -408,7 +461,7 @@ export function registerJsonHook(settings, hook) {
     return settings;
   }
   settings.hooks = settings.hooks || {};
-  const list = Array.isArray(settings.hooks[hook.event]) ? settings.hooks[hook.event] : [];
+  let list = Array.isArray(settings.hooks[hook.event]) ? [...settings.hooks[hook.event]] : [];
   // Claude Code nests the handler list; other agents accept a flat entry.
   const shape = hook.shape === 'claude' ? 'claude' : 'flat';
   const commandsOf = (entry) => {
@@ -417,23 +470,44 @@ export function registerJsonHook(settings, hook) {
     return entry.command ? [entry.command] : [];
   };
   if (hook.matcher == null) {
+    const newHandler = { type: 'command', command: hook.command, timeout: hook.timeout ?? 15 };
     const entry = shape === 'claude'
-      ? { hooks: [{ type: 'command', command: hook.command, timeout: hook.timeout ?? 15 }] }
+      ? { hooks: [newHandler] }
       : { command: hook.command, timeout: hook.timeout ?? 15 };
     const existingIndex = list.findIndex((item) => item && item.matcher == null && commandsOf(item).includes(hook.command));
-    if (existingIndex >= 0) list[existingIndex] = entry;
-    else list.push(entry);
+    if (existingIndex >= 0) {
+      list[existingIndex] = (shape === 'claude' && Array.isArray(list[existingIndex].hooks))
+        ? { ...list[existingIndex], hooks: upsertHandlerInGroup(list[existingIndex], newHandler) }
+        : entry;
+    } else {
+      list.push(entry);
+    }
     settings.hooks[hook.event] = list;
     return settings;
   }
   const matchers = Array.isArray(hook.matcher) ? hook.matcher : [hook.matcher];
+  const matcherSet = new Set(matchers);
+  const newHandler = { type: 'command', command: hook.command, timeout: hook.timeout ?? 15 };
+  list = list.flatMap((item) => {
+    if (!item || typeof item !== 'object' || matcherSet.has(item.matcher)) return [item];
+    if (!Array.isArray(item.hooks)) return item.command === hook.command ? [] : [item];
+    const remaining = item.hooks.filter((h) => !(h && h.command === hook.command));
+    if (remaining.length === item.hooks.length) return [item];
+    if (remaining.length === 0) return [];
+    return [{ ...item, hooks: remaining }];
+  });
   for (const matcher of matchers) {
     const entry = shape === 'claude'
-      ? { matcher, hooks: [{ type: 'command', command: hook.command, timeout: hook.timeout ?? 15 }] }
+      ? { matcher, hooks: [newHandler] }
       : { matcher, command: hook.command, timeout: hook.timeout ?? 15 };
     const existingIndex = list.findIndex((item) => item && item.matcher === matcher && commandsOf(item).includes(hook.command));
-    if (existingIndex >= 0) list[existingIndex] = entry;
-    else list.push(entry);
+    if (existingIndex >= 0) {
+      list[existingIndex] = (shape === 'claude' && Array.isArray(list[existingIndex].hooks))
+        ? { ...list[existingIndex], matcher, hooks: upsertHandlerInGroup(list[existingIndex], newHandler) }
+        : entry;
+    } else {
+      list.push(entry);
+    }
   }
   settings.hooks[hook.event] = list;
   return settings;
@@ -456,7 +530,7 @@ export function resolveBareHookCommands(obj, bareName, resolvedPath) {
     }
     if (!node || typeof node !== 'object') return;
     if (typeof node.command === 'string' && pattern.test(node.command)) {
-      const next = node.command.replace(pattern, quoted);
+      const next = node.command.replace(pattern, () => quoted);
       if (next !== node.command) {
         node.command = next;
         changed = true;
@@ -468,13 +542,32 @@ export function resolveBareHookCommands(obj, bareName, resolvedPath) {
   return changed;
 }
 
+export function stripTomlInlineComment(line) {
+  let out = '';
+  let quote = '';
+  let escaped = false;
+  for (const ch of String(line || '')) {
+    if (quote) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (quote === '"' && ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+    } else {
+      if (ch === '#') break;
+      if (ch === '"' || ch === "'") quote = ch;
+      out += ch;
+    }
+  }
+  return out;
+}
+
 /**
  * Canonical table key for a TOML header line, or null when this line-based parser
  * cannot safely reason about the header. Quoted segments are legal TOML and are how
  * Codex writes ids such as [mcp_servers."9remote"], so they are unquoted before
  * comparison. An escape or an empty segment is refused rather than guessed.
  */
-export function tomlHeaderKey(headerText) {
+export function tomlHeaderSegments(headerText) {
   const m = String(headerText).trim().match(/^\[([^\]]*)\]$/);
   if (!m || !m[1].trim()) return null;
   // Split on unquoted dots only: quoted ids such as 'C:\\Users\\me\\.codex\\x.json:stop'
@@ -520,7 +613,12 @@ export function tomlHeaderKey(headerText) {
       parts.push(literal[1]);
     } else return null;
   }
-  return parts.join('.');
+  return parts;
+}
+
+export function tomlHeaderKey(headerText) {
+  const segs = tomlHeaderSegments(headerText);
+  return segs ? segs.join('.') : null;
 }
 
 
@@ -538,7 +636,7 @@ export function tomlHeaderKey(headerText) {
  *    the template only fills keys the live file is missing. Re-running the
  *    installer therefore never rewrites a working configuration.
  */
-export function mergeToml(existingText, templateText, { ownedHeaders = [] } = {}) {
+export function mergeToml(existingText, templateText, { ownedHeaders = [], preserveTableKeys = [] } = {}) {
   // ponytail: Reject TOML outside this line-based parser's subset; use a lossless parser to expand it.
   for (const text of [existingText, templateText]) {
     const seen = new Set();
@@ -547,8 +645,9 @@ export function mergeToml(existingText, templateText, { ownedHeaders = [] } = {}
       if (!trimmed || trimmed.startsWith('#')) continue;
       if (trimmed.startsWith('[')) {
         // Quoted segments are legal TOML and are how Codex writes ids such as
-        // [mcp_servers."9remote"], so headers are compared by canonical table key.
-        const key = tomlHeaderKey(trimmed);
+        // [mcp_servers."9remote"], so headers are compared by canonical segments.
+        const segs = tomlHeaderSegments(stripTomlInlineComment(trimmed).trim());
+        const key = segs ? JSON.stringify(segs) : null;
         if (!key || seen.has(key)) throw new Error('Cannot safely merge unsupported TOML table');
         seen.add(key);
       } else if (!/^(?:[A-Za-z_][\w-]*|"(?:[^"\\]|\\.)*"|'[^']*')\s*=/.test(trimmed) || /(?:"""|''')/.test(trimmed)) {
@@ -578,55 +677,74 @@ export function mergeToml(existingText, templateText, { ownedHeaders = [] } = {}
     }
   }
   const headerOf = (line) => {
-    const m = line.match(/^\s*(\[[^\]]+\])\s*$/);
-    return m ? m[1] : null;
+    const clean = stripTomlInlineComment(line).trim();
+    return /^\[[^\]]+\]$/.test(clean) ? clean : null;
   };
   const split = (text) => {
     const top = [];
     const blocks = new Map();
+    const segments = new Map();
     let current = null;
     for (const line of text.split(/\r?\n/)) {
       const header = headerOf(line);
       if (header) {
-        const key = tomlHeaderKey(header);
-        if (!key) throw new Error('Cannot safely merge unsupported TOML table');
-        current = key;
-        blocks.set(key, [line]);
+        const segs = tomlHeaderSegments(header);
+        const id = segs ? JSON.stringify(segs) : null;
+        if (!id) throw new Error('Cannot safely merge unsupported TOML table');
+        current = id;
+        blocks.set(id, [line]);
+        segments.set(id, segs);
         continue;
       }
       if (current) blocks.get(current).push(line);
       else top.push(line);
     }
-    return { top, blocks };
+    return { top, blocks, segments };
   };
   const scalarOf = (line) => {
     const m = line.match(/^\s*([A-Za-z_][\w-]*)\s*=\s*(.*?)\s*$/);
     return m ? { key: m[1], value: m[2] } : null;
   };
-  const isEmpty = (value) => value === '""' || value === "''" || value === '';
+  const isEmpty = (value) => {
+    const clean = stripTomlInlineComment(value).trim();
+    return clean === '""' || clean === "''" || clean === '';
+  };
 
   const live = split(existingText);
   const tpl = split(templateText);
   // ownedHeaders accepts both spellings, so they are canonicalised the same way as live headers.
   const owned = new Set([...tpl.blocks.keys()]);
-  for (const header of ownedHeaders) {
-    const key = tomlHeaderKey(header);
-    if (key) owned.add(key);
+  const ownedMcpIds = new Set();
+  for (const segs of tpl.segments.values()) {
+    if (segs.length === 2 && segs[0] === 'mcp_servers') ownedMcpIds.add(segs[1]);
   }
+  for (const header of ownedHeaders) {
+    const segs = tomlHeaderSegments(header);
+    if (!segs) continue;
+    owned.add(JSON.stringify(segs));
+    if (segs.length === 2 && segs[0] === 'mcp_servers') ownedMcpIds.add(segs[1]);
+  }
+  const isOwnedTable = (id, segs) => owned.has(id) || Boolean(segs && segs.length >= 2 && segs[0] === 'mcp_servers' && ownedMcpIds.has(segs[1]));
+  const strip9RemoteMarkers = ownedMcpIds.has('9remote') && !tpl.blocks.has(JSON.stringify(['mcp_servers', '9remote']));
+  const filterRetiredMarkers = (lines) => (
+    strip9RemoteMarkers ? lines.filter((l) => !/^\s*#\s*\/?9Remote MCP\b/i.test(l)) : lines
+  );
   const liveTopKeys = new Set();
   for (const line of live.top) {
     const s = scalarOf(line);
     if (s) liveTopKeys.add(s.key);
   }
 
-  const top = [...live.top.filter((line) => line.trim() !== '')];
+  const top = [...filterRetiredMarkers(live.top).filter((line) => line.trim() !== '')];
   for (const line of tpl.top) {
     const s = scalarOf(line);
     if (!s || liveTopKeys.has(s.key)) continue;
     top.push(line);
   }
 
-  const mergeBlock = (liveLines, tplLines) => {
+  const preserveSet = new Set(preserveTableKeys);
+
+  const mergeBlock = (liveLines, tplLines, tableKey) => {
     const liveByKey = new Map();
     for (const line of liveLines) {
       const s = scalarOf(line);
@@ -642,19 +760,23 @@ export function mergeToml(existingText, templateText, { ownedHeaders = [] } = {}
       }
       seen.add(s.key);
       const liveLine = liveByKey.get(s.key);
-      out.push(isEmpty(s.value) && liveLine ? liveLine : line);
+      const liveScalar = liveLine ? scalarOf(liveLine) : null;
+      const liveNonEmpty = Boolean(liveScalar && !isEmpty(liveScalar.value));
+      const shouldPreserve = liveNonEmpty && (isEmpty(s.value) || preserveSet.has(`${tableKey}.${s.key}`));
+      out.push(shouldPreserve ? liveLine : line);
     }
     for (const [key, line] of liveByKey) if (!seen.has(key)) out.push(line);
     return out.join('\n');
   };
 
   const parts = [top.join('\n').replace(/\s+$/, '')];
-  for (const [header, lines] of live.blocks) {
-    if (owned.has(header) && tpl.blocks.has(header)) parts.push(mergeBlock(lines, tpl.blocks.get(header)));
-    else if (!owned.has(header)) parts.push(lines.join('\n'));
+  for (const [id, lines] of live.blocks) {
+    const segs = live.segments.get(id);
+    if (isOwnedTable(id, segs) && tpl.blocks.has(id)) parts.push(mergeBlock(lines, tpl.blocks.get(id), (segs || []).join('.')));
+    else if (!isOwnedTable(id, segs)) parts.push(filterRetiredMarkers(lines).join('\n'));
   }
-  for (const [header, lines] of tpl.blocks) {
-    if (!live.blocks.has(header)) parts.push(lines.join('\n'));
+  for (const [id, lines] of tpl.blocks) {
+    if (!live.blocks.has(id)) parts.push(lines.join('\n'));
   }
   return `${parts.map((p) => p.replace(/\s+$/, '')).filter(Boolean).join('\n\n')}\n`;
 }

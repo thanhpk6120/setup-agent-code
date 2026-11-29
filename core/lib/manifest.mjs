@@ -133,6 +133,16 @@ export function validateManifests(m) {
     }
     if (server.postInstall && !server.postInstall.type) errors.push(`${server.id}: postInstall thieu type`);
   }
+  if (m.mcp.retired !== undefined) {
+    if (!Array.isArray(m.mcp.retired)) {
+      errors.push('mcp.retired phai la array');
+    } else {
+      for (const rId of m.mcp.retired) {
+        if (typeof rId !== 'string' || !rId.trim()) errors.push('mcp.retired chua id khong hop le');
+        else if (mcpIds.has(rId)) errors.push(`mcp.retired trung voi server dang hoat dong: ${rId}`);
+      }
+    }
+  }
   const promptKeys = new Set();
   for (const prompt of m.prompts.prompts) {
     if (!prompt.key) errors.push('prompt thieu key');

@@ -142,7 +142,7 @@ async function createContext(opts, manifests, mode) {
     const answer = await prompt.ask('[?] Su dung lai cau hinh cu? [Y/n]: ');
     reuse = !answer || /^y/i.test(answer);
   }
-  const vars = reuse ? { ...resume, ...env } : { ...env, ...Object.fromEntries(Object.keys(resume).map((k) => [k, ''])) };
+  const vars = reuse ? { ...resume, ...env } : { ...Object.fromEntries(Object.keys(resume).map((k) => [k, ''])), ...env };
   // Values the operator actually supplied (.env file or remembered answers), as opposed
   // to prompt defaults. Used to decide whether a re-run may rewrite a live config value.
   const explicitVars = new Set(Object.entries(vars).filter(([, value]) => value !== '' && value != null).map(([key]) => key));
@@ -276,8 +276,12 @@ const PHASE_IMPL = {
       }
       const suffix = promptDef.default ? ` [${promptDef.default}]` : '';
       const answer = await ctx.prompt.ask(`[?] ${promptDef.label}${suffix}: `);
-      ctx.vars[key] = answer || promptDef.default || '';
-      U.saveEnvValue(RESUME_FILE, key, ctx.vars[key]);
+      const trimmed = (answer || '').trim();
+      if (trimmed) {
+        ctx.explicitVars.add(key);
+        U.saveEnvValue(RESUME_FILE, key, trimmed);
+      }
+      ctx.vars[key] = trimmed || promptDef.default || '';
     }
   },
 
@@ -493,23 +497,49 @@ const PHASE_IMPL = {
         // Merge whenever a live file exists: `--overwrite-all` must not delete
         // user data (hooks, MCP servers) the template does not know about.
         if (existing) obj = R.mergeKeepExisting(existing, obj);
+        if (existing && cfg.preserveFromExisting) {
+          for (const [dotted, varName] of Object.entries(cfg.preserveFromExisting)) {
+            if (ctx.explicitVars.has(varName)) continue;
+            const liveVal = R.getByPath(existing, dotted);
+            if (typeof liveVal === 'string' && liveVal !== '') R.setByPath(obj, dotted, liveVal);
+          }
+        }
         // `stripKeys` always applies (keys a new config version retired);
         // `stripKeysUnix` only drops settings that make no sense off Windows.
         for (const dotted of cfg.stripKeys || []) R.deleteByPath(obj, dotted);
         for (const dotted of (!isWindows() ? cfg.stripKeysUnix || [] : [])) R.deleteByPath(obj, dotted);
         if (cfg.hooks) applyHookRegistrations(obj, c);
-        if (cfg.mcpMerge) attachMcp(obj, c.agent.mcp.adapter, servers, knownMcpIds(c));
+        if (cfg.mcpMerge) {
+          if (existing) {
+            const mcpKey = c.agent.mcp.adapter === 'opencode-json' ? 'mcp' : 'mcpServers';
+            obj[mcpKey] = (existing[mcpKey] && typeof existing[mcpKey] === 'object' && !Array.isArray(existing[mcpKey]))
+              ? { ...existing[mcpKey] }
+              : {};
+          }
+          attachMcp(obj, c.agent.mcp.adapter, servers, knownMcpIds(c));
+        }
         writes.push({ dest, kind: 'json', content: `${JSON.stringify(obj, null, 2)}\n`, preserve: cfg.preserve });
       } else if (cfg.kind === 'toml') {
         let text = rendered;
-        if (cfg.mcpMerge) text = text.replace('# <<MCP_SERVERS>>', R.tomlMcpBlocks(servers));
+        if (cfg.mcpMerge) text = text.replace('# <<MCP_SERVERS>>', () => R.tomlMcpBlocks(servers));
         if (U.exists(dest)) {
           // The installer owns the MCP tables it can generate, so a de-selected
           // server disappears; every other table stays the user's.
           const headers = [];
           for (const id of knownMcpIds(c)) headers.push(`[mcp_servers.${id}]`, `[mcp_servers."${id}"]`);
+          const preserveTableKeys = Object.entries(cfg.preserveFromExisting || {})
+            .filter(([, varName]) => !ctx.explicitVars.has(varName))
+            .map(([key]) => key);
+          if (cfg.mcpMerge) {
+            for (const srv of servers) {
+              for (const [envKey, varName] of (srv.configurableEnv || new Map()).entries()) {
+                if (!ctx.explicitVars.has(varName)) preserveTableKeys.push(`mcp_servers.${srv.id}.env.${envKey}`);
+              }
+            }
+          }
           text = R.mergeToml(U.readText(dest), ensureTrailingNewline(text), {
-            ownedHeaders: [...(cfg.ownedHeaders || []), ...headers]
+            ownedHeaders: [...(cfg.ownedHeaders || []), ...headers],
+            preserveTableKeys
           });
         }
         writes.push({ dest, kind: 'toml', content: ensureTrailingNewline(text), preserve: false });
@@ -517,13 +547,17 @@ const PHASE_IMPL = {
         let text = rendered;
         if (cfg.mcpMerge) {
           if (c.agent.mcp?.adapter === 'goose-yaml') {
-            text = R.mergeGooseConfig(U.exists(dest) ? U.readText(dest) : text, servers, knownMcpIds(c));
+            const liveText = U.exists(dest) ? U.readText(dest) : text;
+            const gooseServers = preserveServerEnvSecrets(servers, extractGooseMcpEnvs(liveText));
+            text = R.mergeGooseConfig(liveText, gooseServers, knownMcpIds(c));
           } else {
+            const liveYaml = U.exists(dest) ? U.readText(dest) : '';
+            const dshServers = preserveServerEnvSecrets(servers, extractDshMcpEnvs(liveYaml));
             text = text.replace(/^[ \t]*# <<MCP_SERVERS>>[ \t]*$/m, (match) => {
               const pad = (match.match(/^[ \t]*/) || [''])[0];
               // A server the home layer owns (memorix) must not be duplicated here.
               const exclude = new Set(cfg.mcpExclude || []);
-              return R.yamlMcpBlocks(servers.filter((server) => !exclude.has(server.id)), pad.length);
+              return R.yamlMcpBlocks(dshServers.filter((server) => !exclude.has(server.id)), pad.length);
             });
           }
         }
@@ -533,8 +567,7 @@ const PHASE_IMPL = {
           // Preserve live values the operator did not explicitly re-supply.
           for (const [placeholder, varName] of Object.entries(cfg.preserveFromExisting || {})) {
             if (ctx.explicitVars.has(varName)) continue;
-            const current = previous.match(new RegExp(`^\\s*${placeholder}:\\s*(\\S+)\\s*$`, 'm'));
-            if (current) text = text.replace(new RegExp(`^(\\s*${placeholder}:\\s*)\\S+\\s*$`, 'm'), `$1${current[1]}`);
+            text = preserveYamlScalar(previous, text, placeholder);
           }
           text = R.mergeYamlLayer(previous, text, {
             managedMcpIds: cfg.mcpMerge ? [...knownMcpIds(c)] : [],
@@ -552,7 +585,15 @@ const PHASE_IMPL = {
     const mcpFile = M.resolveToken(c.agent.mcp.file, c.tokens);
     const coveredByConfig = (c.agent.configs || []).some((cfg) => M.resolveToken(cfg.dest, c.tokens) === mcpFile);
     if (!coveredByConfig && c.agent.mcp.adapter !== 'codex-toml' && c.agent.mcp.adapter !== 'dsh-yaml' && c.agent.mcp.adapter !== 'goose-yaml') {
-      const existing = R.readJsonIfExists(mcpFile, { fallbackOnInvalid: policy === 'overwrite' || policy === 'skip' }) || {};
+      const parsedExisting = R.readJsonIfExists(mcpFile, { fallbackOnInvalid: policy === 'overwrite' || policy === 'skip' });
+      if (parsedExisting !== null && (typeof parsedExisting !== 'object' || Array.isArray(parsedExisting))) {
+        if (policy === 'overwrite' || policy === 'skip') {
+          U.log.warn(`File JSON khong phai object (${mcpFile}) -> dung {} moi.`);
+        } else {
+          throw new Error(`File JSON khong hop le (khong phai object): ${mcpFile}`);
+        }
+      }
+      const existing = (parsedExisting && typeof parsedExisting === 'object' && !Array.isArray(parsedExisting)) ? parsedExisting : {};
       attachMcp(existing, c.agent.mcp.adapter, servers, knownMcpIds(c));
       writes.push({ dest: mcpFile, kind: 'json', content: `${JSON.stringify(existing, null, 2)}\n`, preserve: false });
     }
@@ -570,7 +611,7 @@ const PHASE_IMPL = {
       if (U.isWin && c.agent.id === 'dsh' && write.dest.endsWith('cordis.patch.yml') && write.dest.includes('profiles')) {
         const desktopProfileDir = path.join(process.env.APPDATA || '', 'dsh-desktop', 'harness', 'profiles', 'web');
         const desktopPatch = path.join(desktopProfileDir, 'cordis.patch.yml');
-        if (U.exists(desktopProfileDir) && path.resolve(desktopPatch) !== path.resolve(write.dest)) {
+        if (U.exists(desktopProfileDir) && path.resolve(desktopPatch).toLowerCase() !== path.resolve(write.dest).toLowerCase()) {
           let desktopText = write.content;
           if (U.exists(desktopPatch)) {
             const rawDesktop = U.readText(desktopPatch);
@@ -578,15 +619,37 @@ const PHASE_IMPL = {
             const markerIdx = rawDesktop.indexOf(marker);
             const baseText = markerIdx !== -1 ? rawDesktop.slice(0, markerIdx) : rawDesktop;
             const legacyPresets = markerIdx !== -1 ? rawDesktop.slice(markerIdx) : '';
+            const desktopCfg = (c.agent.configs || []).find((one) => one.mcpMerge);
+            if (desktopCfg) {
+              const cliEnvs = extractDshMcpEnvs(write.content);
+              const desktopEnvs = extractDshMcpEnvs(baseText);
+              const mergedEnvs = new Map(cliEnvs);
+              for (const [id, envMap] of desktopEnvs) {
+                mergedEnvs.set(id, { ...(mergedEnvs.get(id) || {}), ...envMap });
+              }
+              const desktopServers = preserveServerEnvSecrets(servers, mergedEnvs);
+              const exclude = new Set(desktopCfg.mcpExclude || []);
+              const renderedDesktop = R.renderTemplate(ROOT, desktopCfg.template, vars, { json: false });
+              desktopText = ensureTrailingNewline(renderedDesktop.replace(/^[ \t]*# <<MCP_SERVERS>>[ \t]*$/m, (match) => {
+                const pad = (match.match(/^[ \t]*/) || [''])[0];
+                return R.yamlMcpBlocks(desktopServers.filter((server) => !exclude.has(server.id)), pad.length);
+              }));
+              for (const [placeholder, varName] of Object.entries(desktopCfg.preserveFromExisting || {})) {
+                if (ctx.explicitVars.has(varName)) continue;
+                const sourceText = extractYamlScalar(baseText, placeholder) !== null ? baseText : write.content;
+                desktopText = preserveYamlScalar(sourceText, desktopText, placeholder);
+              }
+            }
             try {
               const mergedBase = R.mergeYamlLayer(baseText, desktopText, {
                 managedMcpIds: [...knownMcpIds(c)],
-                managedInsertIds: ['llm-retry'],
-                ownIds: ['llm-pi-ai', 'agent-preset-registry', 'agent-default-model', 'subagent-model-selection-settings', 'subagent', 'permission']
+                managedInsertIds: desktopCfg?.managedInserts || [],
+                ownIds: desktopCfg?.ownIds || []
               });
               desktopText = legacyPresets ? `${mergedBase.trimEnd()}\n\n${legacyPresets}` : mergedBase;
-            } catch {
-              desktopText = legacyPresets ? `${desktopText.trimEnd()}\n\n${legacyPresets}` : desktopText;
+            } catch (err) {
+              U.log.warn(`Bo qua dong bo DSH Desktop ${desktopPatch} (fail-closed): ${err.message}`);
+              continue;
             }
           }
           await writeConfig(c, { dest: desktopPatch, kind: 'yaml', content: ensureTrailingNewline(desktopText), preserve: false }, policy);
@@ -635,10 +698,12 @@ const PHASE_IMPL = {
         if (fs.existsSync(target)) continue;
         U.copyDir(path.join(source, name), target);
       }
+      const refreshManagedAgentSkills = Boolean(ctx.opts.force || ctx.opts['overwrite-all']);
       for (const relSkill of c.agent.agentSkills || []) {
         const srcSkill = path.join(ROOT, 'templates', relSkill);
         const target = path.join(dest, path.basename(srcSkill));
-        if (!U.exists(srcSkill) || fs.existsSync(target)) continue;
+        if (!U.exists(srcSkill)) continue;
+        if (fs.existsSync(target) && !refreshManagedAgentSkills) continue;
         U.copyDir(srcSkill, target);
       }
       U.log.ok(`skills -> ${dest} (${U.listDirs(dest).length} skills)`);
@@ -679,6 +744,7 @@ const PHASE_IMPL = {
           const command = M.resolveToken(hook.register.command, { ...c.tokens, dirPath: c.paths.dir.split(path.sep).join('/') });
           R.registerJsonHook(obj, { name: hook.register.name, event: hook.register.event, matcher: hook.register.matcher, command, shape: hook.register.shape, timeout: hook.register.timeout });
         }
+        stripRetiredHooks(obj);
         R.writeJson(file, obj, ctx.mode !== 'install');
         U.log.ok(`hook ${hook.register.event || hook.register.key} -> ${file}`);
       }
@@ -692,21 +758,6 @@ const PHASE_IMPL = {
     await ensureAgentNpmDeps(c);
     // Memorix runs MCP-only across all agents; do not install CLI lifecycle hooks
     // because spawning `memorix hook` per prompt/tool adds multi-second latency.
-    if (U.isWin && !ctx.opts['skip-install'] && ctx.selectedMcp.has('memorix') && !ctx.blockedMcp.has('memorix')) {
-      const memorixBin = U.which('memorix');
-      if (memorixBin) {
-        const hookFiles = new Set((c.agent.hooks || []).filter((h) => h.register?.file).map((h) => M.resolveToken(h.register.file, c.tokens)));
-        if (c.agent.id === 'claude-code') hookFiles.add(path.join(c.paths.dir, 'settings.json'));
-        if (c.agent.id === 'codex-cli') hookFiles.add(path.join(c.paths.dir, 'hooks.json'));
-        for (const file of hookFiles) {
-          const obj = R.readJsonIfExists(file);
-          if (obj && R.resolveBareHookCommands(obj, 'memorix', memorixBin)) {
-            R.writeJson(file, obj, ctx.mode !== 'install');
-            U.log.ok(`memorix hook path -> ${file}`);
-          }
-        }
-      }
-    }
   },
 
   P11: async (c) => {
@@ -718,6 +769,13 @@ const PHASE_IMPL = {
       const configuredMcp = inferConfiguredMcp(c);
       activeMcp = configuredMcp || [];
       if (configuredMcp && !configuredMcp.length) rows.push(V.result('mcp', 'SKIP', 'chua co MCP nao duoc cau hinh'));
+      const retiredSet = new Set(ctx.manifests?.mcp?.retired || []);
+      for (const rId of activeMcp) {
+        if (retiredSet.has(rId)) {
+          rows.push(V.result(`mcp-retired:${rId}`, 'WARN', 'con ton tai MCP da go bo — chay lai installer de don sach'));
+        }
+      }
+      activeMcp = activeMcp.filter((id) => !retiredSet.has(id));
     }
     rows.push(...V.verifyFiles(c.agent, c.tokens));
     rows.push(...V.verifyBinary(c.agent, { skipInstall: Boolean(ctx.opts["skip-install"]), mode: ctx.mode }));
@@ -732,8 +790,10 @@ const PHASE_IMPL = {
         const text = U.readText(desktopPatch);
         const hasMock = /acc-mock/i.test(text);
         rows.push(V.result('desktop:cordis.patch.yml', hasMock ? 'FAIL' : 'PASS', hasMock ? 'chua test artifact acc-mock' : desktopPatch));
-        for (const id of activeMcp) {
-          const present = text.includes(`- id: mcp-${id}`);
+        const desktopExcluded = new Set((c.agent.configs || []).find((cfg) => cfg.mcpMerge)?.mcpExclude || []);
+        for (const id of activeMcp.filter((one) => !desktopExcluded.has(one))) {
+          const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const present = new RegExp(`^\\s*-\\s+id:\\s*["']?mcp-${escapedId}["']?\\s*(?:#.*)?$`, 'm').test(text);
           rows.push(V.result(`desktop-mcp:${id}`, present ? 'PASS' : 'FAIL', 'desktop/cordis.patch.yml'));
         }
         const hasSafeFs = text.includes('- id: safe-fs-replace');
@@ -810,10 +870,31 @@ function inferConfiguredMcp(c) {
   const text = U.readText(file);
   const adapter = c.agent.mcp.adapter;
   if (adapter === 'codex-toml') {
-    return [...text.matchAll(/^\[mcp_servers\.([A-Za-z0-9-]+)\]$/gm)].map((match) => match[1]);
+    const names = [];
+    const seen = new Set();
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith('[')) continue;
+      const segs = R.tomlHeaderSegments(R.stripTomlInlineComment(trimmed).trim());
+      if (!segs || segs.length !== 2 || segs[0] !== 'mcp_servers' || !segs[1]) continue;
+      if (!seen.has(segs[1])) {
+        seen.add(segs[1]);
+        names.push(segs[1]);
+      }
+    }
+    return names;
   }
   if (adapter === 'dsh-yaml') {
-    return [...text.matchAll(/^\s*- id: mcp-([A-Za-z0-9-]+)$/gm)].map((match) => match[1]);
+    const names = [];
+    const seen = new Set();
+    for (const line of text.split(/\r?\n/)) {
+      const m = line.match(/^\s*-\s+id:\s*["']?mcp-([A-Za-z0-9_-]+)["']?\s*(?:#.*)?$/);
+      if (m && !seen.has(m[1])) {
+        seen.add(m[1]);
+        names.push(m[1]);
+      }
+    }
+    return names;
   }
   if (adapter === 'goose-yaml') {
     const extMatch = text.match(/^extensions:\s*(?:\{\})?\s*(?:#.*)?$/m);
@@ -834,7 +915,15 @@ function inferConfiguredMcp(c) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
     const servers = obj[adapter === 'opencode-json' ? 'mcp' : 'mcpServers'];
     if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return null;
-    return Object.keys(servers);
+    if (adapter !== 'opencode-json') return Object.keys(servers);
+    const names = new Set();
+    for (const key of Object.keys(servers)) {
+      if (key !== 'servers') names.add(key);
+    }
+    if (servers.servers && typeof servers.servers === 'object' && !Array.isArray(servers.servers)) {
+      for (const key of Object.keys(servers.servers)) names.add(key);
+    }
+    return [...names];
   } catch { return null; }
 }
 
@@ -884,6 +973,7 @@ function buildVars(c) {
     CONFLUENCE_PERSONAL_TOKEN: ctx.vars.CONFLUENCE_PERSONAL_TOKEN || '',
     CONTEXT7_API_KEY: ctx.vars.CONTEXT7_API_KEY || '',
     AGY_MODEL: ctx.vars.AGY_MODEL || 'custom/claude-sonnet-5',
+    AGY_AGENT_MODE: ctx.vars.AGY_AGENT_MODE || 'accept-edits',
     GITNEXUS_PATH: gitnexus ? gitnexus.spec.command === 'cmd' ? gitnexus.spec.args[1] : gitnexus.spec.command : 'gitnexus',
     CONTEXT7_PATH: context7 ? context7.spec.args[0] : '',
     CLOAKBROWSER_SCRIPT: cloak ? cloak.spec.args[0] : '',
@@ -900,8 +990,40 @@ function buildVars(c) {
   };
 }
 
+const YAML_SCALAR_PATTERN = '"(?:[^"\\\\]|\\\\.)*"|\'(?:[^\']|\'\')*\'|[^\\s#]+';
+
+function extractYamlScalar(text, placeholder) {
+  const escaped = String(placeholder).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = String(text || '').match(new RegExp(`^[ \\t]*${escaped}:[ \\t]*(${YAML_SCALAR_PATTERN})[ \\t]*(?:#.*)?$`, 'm'));
+  if (!match) return null;
+  const val = match[1];
+  return unquoteYamlScalar(val) === '' ? null : val;
+}
+
+function preserveYamlScalar(previousText, targetText, placeholder) {
+  const val = extractYamlScalar(previousText, placeholder);
+  if (val === null) return targetText;
+  const escaped = String(placeholder).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return String(targetText || '').replace(
+    new RegExp(`^([ \\t]*${escaped}:[ \\t]*)(?:${YAML_SCALAR_PATTERN})`, 'm'),
+    (_, prefix) => `${prefix}${val}`
+  );
+}
+
+function configurableEnvVarMap(server) {
+  const out = new Map();
+  const promptEnv = new Set(Array.isArray(server?.env) ? server.env : []);
+  for (const [envKey, rawVal] of Object.entries(server?.spec?.env || {})) {
+    const m = String(rawVal || '').match(/^\$\{([A-Z0-9_]+)\}$/);
+    if (m && (promptEnv.size === 0 || promptEnv.has(m[1]))) {
+      out.set(envKey, m[1]);
+    }
+  }
+  return out;
+}
+
 function buildSelectedSpecs(c) {
-  if (ctx.selectedMcp.has('memorix') && !ctx.blockedMcp.has('memorix') && !ctx.dryRun) {
+  if (ctx.selectedMcp.has('memorix') && !ctx.blockedMcp.has('memorix') && ctx.mode === 'install') {
     installMemorixWrapper();
   }
   const resolvers = {
@@ -916,33 +1038,263 @@ function buildSelectedSpecs(c) {
     const server = ctx.manifests.mcp.servers.find((s) => s.id === id);
     if (!server) continue;
     const spec = M.buildServerSpec(server, resolvers);
+    const configurableEnv = configurableEnvVarMap(server);
     for (const [key, value] of Object.entries(spec.env)) {
       spec.env[key] = String(value).replace(/\$\{([A-Z0-9_]+)\}/g, (_, name) => ctx.vars[name] ?? '');
     }
-    specs.push({ id, spec, server });
+    specs.push({ id, spec, server, configurableEnv });
   }
   return specs;
 }
 
 function knownMcpIds(c) {
-  // Only servers the manifest still ships are owned by the installer.
-  return new Set(ctx.manifests.mcp.servers.map((s) => s.id));
+  // Include retired server IDs so re-running the installer strips deprecated/problematic entries.
+  return new Set([
+    ...ctx.manifests.mcp.servers.map((s) => s.id),
+    ...(ctx.manifests.mcp.retired || [])
+  ]);
 }
 
 /**
  * Replace the manifest-owned MCP entries and keep user-added servers untouched.
  * `knownIds` are the ids the installer manages: only those can be removed.
  */
-function attachMcp(obj, adapter, servers, knownIds) {
+function attachMcp(obj, adapter, servers, knownIds, explicitVars = ctx.explicitVars) {
   const generated = R.jsonMcpObject(adapter, servers);
+  const serverById = new Map(servers.map((s) => [s.id, s]));
   const managed = knownIds || new Set(Object.keys(generated));
   const key = adapter === 'opencode-json' ? 'mcp' : 'mcpServers';
-  const current = obj[key] || {};
-  const next = { ...current, ...generated };
+  const envKey = adapter === 'opencode-json' ? 'environment' : 'env';
+  const rawCurrent = obj[key];
+  const current = (rawCurrent && typeof rawCurrent === 'object' && !Array.isArray(rawCurrent)) ? rawCurrent : {};
+  const merged = {};
+  for (const [id, spec] of Object.entries(generated)) {
+    const legacyEntry = (adapter === 'opencode-json' && current.servers && typeof current.servers === 'object' && !Array.isArray(current.servers))
+      ? current.servers[id]
+      : null;
+    const prevEnvSources = adapter === 'opencode-json'
+      ? [legacyEntry?.env, legacyEntry?.environment, current[id]?.env, current[id]?.[envKey]]
+      : [current[id]?.[envKey]];
+    const prevEnv = {};
+    for (const src of prevEnvSources) {
+      if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
+      for (const [k, val] of Object.entries(src)) {
+        if (typeof val === 'string' && val !== '') prevEnv[k] = val;
+      }
+    }
+    const nextEnv = spec?.[envKey];
+    if (Object.keys(prevEnv).length > 0 && nextEnv && typeof nextEnv === 'object') {
+      const configurableEnv = serverById.get(id)?.configurableEnv;
+      const preservedEnv = { ...nextEnv };
+      for (const [k, v] of Object.entries(preservedEnv)) {
+        const varName = configurableEnv?.get(k);
+        if (typeof prevEnv[k] === 'string' && prevEnv[k] !== '' && (v === '' || (varName && !explicitVars.has(varName)))) {
+          preservedEnv[k] = prevEnv[k];
+        }
+      }
+      merged[id] = { ...spec, [envKey]: preservedEnv };
+    } else {
+      merged[id] = spec;
+    }
+  }
+  const next = { ...current, ...merged };
   for (const id of Object.keys(next)) {
     if (managed.has(id) && !(id in generated)) delete next[id];
   }
+  if (adapter === 'opencode-json' && next.servers && typeof next.servers === 'object' && !Array.isArray(next.servers)) {
+    const nextServers = { ...next.servers };
+    for (const [id, legacySpec] of Object.entries(nextServers)) {
+      if (managed.has(id)) {
+        delete nextServers[id];
+      } else if (legacySpec && typeof legacySpec === 'object' && !Array.isArray(legacySpec)) {
+        if (!(id in next)) {
+          const migrated = { ...legacySpec };
+          if (migrated.env && typeof migrated.env === 'object' && !Array.isArray(migrated.env)) {
+            const existingEnv = (migrated.environment && typeof migrated.environment === 'object' && !Array.isArray(migrated.environment))
+              ? migrated.environment
+              : {};
+            migrated.environment = { ...migrated.env, ...existingEnv };
+            delete migrated.env;
+          }
+          next[id] = migrated;
+        }
+        delete nextServers[id];
+      }
+    }
+    if (Object.keys(nextServers).length === 0) delete next.servers;
+    else next.servers = nextServers;
+  }
   obj[key] = next;
+  return obj;
+}
+
+function unquoteYamlScalar(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const dbl = s.match(/^"((?:[^"\\]|\\.)*)"(?:\s+#.*)?$/);
+  if (dbl) {
+    try { return JSON.parse(`"${dbl[1]}"`); } catch { return dbl[1]; }
+  }
+  const sgl = s.match(/^'((?:[^']|'')*)'(?:\s+#.*)?$/);
+  if (sgl) return sgl[1].replace(/''/g, "'");
+  const bare = s.replace(/\s+#.*$/, '').trim();
+  if (!bare || bare === '{}' || bare === 'null' || bare === '~') return '';
+  return bare;
+}
+
+function extractDshMcpEnvs(yamlText) {
+  const out = new Map();
+  if (!yamlText) return out;
+  let curId = null;
+  let curIdIndent = -1;
+  let envIndent = -1;
+  for (const line of String(yamlText).split(/\r?\n/)) {
+    const idMatch = line.match(/^(\s*)-\s+id:\s*["']?mcp-([A-Za-z0-9_-]+)["']?\s*(?:#.*)?$/);
+    if (idMatch) {
+      curId = idMatch[2];
+      curIdIndent = idMatch[1].length;
+      envIndent = -1;
+      if (!out.has(curId)) out.set(curId, {});
+      continue;
+    }
+    if (!curId) continue;
+    if (line.trim() && !/^\s*#/.test(line)) {
+      const indent = (line.match(/^(\s*)/) || ['', ''])[1].length;
+      if (indent <= curIdIndent) {
+        curId = null;
+        curIdIndent = -1;
+        envIndent = -1;
+        continue;
+      }
+    }
+    const envHeader = line.match(/^(\s+)env:\s*(?:#.*)?$/);
+    if (envHeader) {
+      envIndent = envHeader[1].length;
+      continue;
+    }
+    if (envIndent >= 0) {
+      if (!line.trim() || /^\s*#/.test(line)) continue;
+      const indent = (line.match(/^(\s*)/) || ['', ''])[1].length;
+      if (indent <= envIndent) {
+        envIndent = -1;
+        continue;
+      }
+      const kv = line.match(/^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
+      if (kv) {
+        const val = unquoteYamlScalar(kv[2]);
+        if (val !== '') out.get(curId)[kv[1]] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function extractGooseMcpEnvs(yamlText) {
+  const out = new Map();
+  if (!yamlText) return out;
+  const extMatch = String(yamlText).match(/^extensions:\s*(?:\{\})?\s*(?:#.*)?$/m);
+  if (!extMatch) return out;
+  const after = String(yamlText).slice(extMatch.index + extMatch[0].length);
+  let curId = null;
+  let envIndent = -1;
+  for (const line of after.split(/\r?\n/)) {
+    if (/^[^\s#]/.test(line)) break;
+    const idMatch = line.match(/^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/);
+    if (idMatch) {
+      curId = idMatch[1];
+      envIndent = -1;
+      if (!out.has(curId)) out.set(curId, {});
+      continue;
+    }
+    if (!curId) continue;
+    const envHeader = line.match(/^(\s+)envs:\s*(?:#.*)?$/);
+    if (envHeader) {
+      envIndent = envHeader[1].length;
+      continue;
+    }
+    if (envIndent >= 0) {
+      if (!line.trim() || /^\s*#/.test(line)) continue;
+      const indent = (line.match(/^(\s*)/) || ['', ''])[1].length;
+      if (indent <= envIndent) {
+        envIndent = -1;
+        continue;
+      }
+      const kv = line.match(/^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/);
+      if (kv) {
+        const val = unquoteYamlScalar(kv[2]);
+        if (val !== '') out.get(curId)[kv[1]] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function preserveServerEnvSecrets(servers, existingEnvById, explicitVars = ctx.explicitVars) {
+  if (!existingEnvById || existingEnvById.size === 0) return servers;
+  return servers.map((srv) => {
+    const prevEnv = existingEnvById.get(srv.id);
+    const nextEnv = srv.spec?.env;
+    if (!prevEnv || !nextEnv || typeof nextEnv !== 'object') return srv;
+    let changed = false;
+    const mergedEnv = { ...nextEnv };
+    for (const [k, v] of Object.entries(mergedEnv)) {
+      const varName = srv.configurableEnv?.get(k);
+      if (typeof prevEnv[k] === 'string' && prevEnv[k] !== '' && (v === '' || (varName && !explicitVars.has(varName)))) {
+        mergedEnv[k] = prevEnv[k];
+        changed = true;
+      }
+    }
+    if (!changed) return srv;
+    return { ...srv, spec: { ...srv.spec, env: mergedEnv } };
+  });
+}
+
+const RETIRED_HOOK_CMD_RE = /NINE_REMOTE_SESSION_ID|(?:localhost|127\.0\.0\.1):2208\/api\/notify|\b9remote\b|(?:^|[\s"'\\/])memorix(?:\.(?:cmd|bat|exe|ps1))?["']?\s+hook\b/i;
+
+function stripRetiredHookEntries(eventsMap) {
+  if (!eventsMap || typeof eventsMap !== 'object' || Array.isArray(eventsMap)) return false;
+  let removed = false;
+  for (const [evName, list] of Object.entries(eventsMap)) {
+    if (!Array.isArray(list)) continue;
+    let removedInEvent = false;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const group = list[i];
+      if (!group || typeof group !== 'object') continue;
+      if (Array.isArray(group.hooks)) {
+        const before = group.hooks.length;
+        group.hooks = group.hooks.filter((h) => !RETIRED_HOOK_CMD_RE.test(String(h?.command || '')));
+        if (group.hooks.length !== before) {
+          removedInEvent = true;
+          if (group.hooks.length === 0) list.splice(i, 1);
+        }
+      } else if (typeof group.command === 'string' && RETIRED_HOOK_CMD_RE.test(group.command)) {
+        list.splice(i, 1);
+        removedInEvent = true;
+      }
+    }
+    if (removedInEvent) {
+      removed = true;
+      if (list.length === 0) delete eventsMap[evName];
+    }
+  }
+  return removed;
+}
+
+function stripRetiredHooks(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj;
+  if (obj.hooks && typeof obj.hooks === 'object' && !Array.isArray(obj.hooks)) {
+    stripRetiredHookEntries(obj.hooks);
+  }
+  for (const [key, val] of Object.entries(obj)) {
+    if (key === 'hooks') continue;
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const removed = stripRetiredHookEntries(val);
+      if (removed) {
+        const hasRemaining = Object.values(val).some((v) => Array.isArray(v) && v.length > 0);
+        if (!hasRemaining) delete obj[key];
+      }
+    }
+  }
   return obj;
 }
 
@@ -957,6 +1309,7 @@ function applyHookRegistrations(obj, c) {
     });
     R.registerJsonHook(obj, { name: hook.register.name, event: hook.register.event, matcher: hook.register.matcher, command, shape: hook.register.shape, timeout: hook.register.timeout });
   }
+  stripRetiredHooks(obj);
 }
 
 let writePolicyPromise = null;
@@ -1016,7 +1369,7 @@ function installMemorixWrapper() {
   copyTemplateIfChanged(path.join(ROOT, 'templates', 'memorix', 'ensure-serve-http.mjs'), ensureDest);
   copyTemplateIfChanged(path.join(ROOT, 'templates', 'memorix', 'prune-snapshots.mjs'), path.join(memorixDir, 'prune-snapshots.mjs'));
 
-  if (U.isWin && !ctx.dryRun && ctx.home === os.homedir()) {
+  if (U.isWin && ctx.mode === 'install' && ctx.home === os.homedir()) {
     const startupDir = path.join(ctx.home, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
     const vbsPath = path.join(startupDir, 'memorix-serve-http.vbs');
     if (!U.exists(vbsPath)) {
