@@ -1366,6 +1366,7 @@ function installMemorixWrapper() {
   );
   const memorixDir = path.join(ctx.home, '.memorix');
   const ensureDest = path.join(memorixDir, 'ensure-serve-http.mjs');
+  copyTemplateIfChanged(path.join(ROOT, 'templates', 'memorix', 'patch-memorix.mjs'), path.join(memorixDir, 'patch-memorix.mjs'));
   copyTemplateIfChanged(path.join(ROOT, 'templates', 'memorix', 'ensure-serve-http.mjs'), ensureDest);
   copyTemplateIfChanged(path.join(ROOT, 'templates', 'memorix', 'prune-snapshots.mjs'), path.join(memorixDir, 'prune-snapshots.mjs'));
 

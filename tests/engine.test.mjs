@@ -1997,6 +1997,8 @@ test('omp and opencode install memorix-recall.mjs under hooks/, flag misplaced l
   assert.equal(fs.existsSync(ocMisplaced), false);
   assert.equal(fs.existsSync(path.join(home, '.omp', 'agent', 'hooks', 'memorix-recall.mjs')), true);
   assert.equal(fs.existsSync(path.join(home, '.config', 'opencode', 'hooks', 'memorix-recall.mjs')), true);
+  assert.equal(fs.existsSync(path.join(home, '.memorix', 'patch-memorix.mjs')), true, 'installMemorixWrapper must sync ~/.memorix/patch-memorix.mjs for ensure-serve-http auto-heal');
+  assert.equal(fs.existsSync(path.join(home, '.memorix', 'ensure-serve-http.mjs')), true);
   for (const target of ['omp', 'opencode']) {
     const cleanDoc = runEngine(['--doctor', '--target', target], home);
     assert.doesNotMatch(cleanDoc.stdout, /FAIL\s+forbidden:memorix-recall\.mjs/);

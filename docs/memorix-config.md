@@ -89,13 +89,17 @@ Memorix đặt `DEFAULT_FORMATION_TIMEOUT_MS = 12000` (12 giây) và yêu cầu 
 
 ## 4. Lưu ý vận hành `memorix-mcp-wrapper`, `serve-http` & tránh phình RAM/DB
 
-1. **Wrapper mặc định, `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1` & `MEMORIX_FASTEMBED_CACHE_DIR`:**
+1. **Wrapper mặc định, `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1`, `MEMORIX_FASTEMBED_CACHE_DIR` & timeout riêng cho write tool:**
    - `ensure-serve-http.mjs` và `memorix-mcp-wrapper.mjs` mặc định truyền `MEMORIX_ORAMA_HYDRATION_THRESHOLD=1` và `MEMORIX_FASTEMBED_CACHE_DIR=~/.memorix/models` cho tiến trình Memorix.
-   - Điều này giúp `serve-http` luôn chạy **persistent hybrid search** (LanceDB `semantic-index` 384d + SQLite FTS5 RRF) cho cả `scope: "project"` lẫn `scope: "global"`, vừa **vá lỗi lệch ngưỡng `10,000`** (khi tổng DB >10k observations nhưng project hiện tại <10k làm `memorix_search` trả 0 kết quả), vừa **giữ RAM `serve-http` ~500 MB** (đã gồm ONNX model, giảm mạnh so với >3.2 GB của Orama in-memory), đồng thời không sinh thư mục rác `./local_cache/` trong repo dự án.
+   - `memorix-mcp-wrapper.mjs` dùng timeout mặc định `30s` cho read tool (`MEMORIX_HTTP_TIMEOUT_MS`) và **`60s`** cho write tool như `memorix_store`/`memorix_session_end` (`MEMORIX_HTTP_WRITE_TIMEOUT_MS`), tránh timeout khi ghi đồng thời với `git post-commit` hoặc LLM enrichment.
+   - Điều này giúp `serve-http` luôn chạy **persistent hybrid search** (LanceDB `semantic-index` 384d + SQLite FTS5 RRF) cho cả `scope: "project"` lẫn `scope: "global"`, vừa **vá lỗi lệch ngưỡng `10,000`** (khi tổng DB >10k observations nhưng project hiện tại <10k làm `memorix_search` trả 0 kết quả), vừa **giữ RAM `serve-http` ổn định ~400–550 MB**, đồng thời không sinh thư mục rác `./local_cache/` trong repo dự án.
 2. **Nạp lại cấu hình khi đang chạy `serve-http`:** Nếu sửa `~/.memorix/config.toml`, hãy khởi động lại tiến trình `memorix serve-http` để nạp config mới.
-3. **Sửa `fastembed` + `hybrid` tự động trong `scripts/setup-memorix.mjs`:**
-   - `fastembed@2.1.0` lỗi `TAR_BAD_ARCHIVE` do GCS bucket `qdrant-fastembed` trả `AccessDenied`. `setup-memorix.mjs` tự động cài/nâng cấp lên **`fastembed@^3.0.0`** (tải chuẩn từ HuggingFace Hub `@huggingface/hub`, `--allow-scripts=onnxruntime-node`).
-   - Đồng thời áp dụng patch idempotent cho `memorix@1.10.5` (`patchMemorixHybridSupport`): đưa `cacheDir` về `~/.memorix/models`, cho phép `allowNetworkProbe: false` nạp model ONNX đã cache trên đĩa (0 network call), kích hoạt lazy hybrid trong `searchObservationsDetailed`, và mở khóa ghi vector LanceDB trong `upgradeVectorSchemaAfterFirstEmbedding` dưới `largeCorpusLazyMode`. Nếu muốn chạy thuần FTS5 không cần ONNX, truyền `--skip-fastembed`.
+3. **Tự động cài `fastembed@3` + tự phục hồi patch (`~/.memorix/patch-memorix.mjs`):**
+   - `fastembed@2.1.0` lỗi `TAR_BAD_ARCHIVE` do GCS bucket `qdrant-fastembed` trả `AccessDenied`. `setup-memorix.mjs` tự động cài/nâng cấp lên **`fastembed@3`** (tải chuẩn từ HuggingFace Hub `@huggingface/hub`, `--allow-scripts=onnxruntime-node`).
+   - Module dùng chung **`~/.memorix/patch-memorix.mjs`** được gọi cả khi cài (`scripts/setup-memorix.mjs`) lẫn **tự động trước mỗi lần khởi động `serve-http`** (`ensure-serve-http.mjs`) nên vẫn tự phục hồi kể cả sau khi bạn chạy `npm i -g memorix@latest` hoặc `fastembed@latest` (tự bỏ qua an toàn nếu upstream đã sửa):
+     - **`patchMemorixHybridSupport`:** đưa `cacheDir` về `~/.memorix/models`, cho phép `allowNetworkProbe: false` nạp model ONNX đã cache trên đĩa (0 network call), kích hoạt lazy hybrid trong `searchObservationsDetailed`, mở khóa ghi vector LanceDB trong `upgradeVectorSchemaAfterFirstEmbedding`, nâng SQLite `busy_timeout = 15000`, giãn nhịp `vector-backfill` (`delayMs: 2000`), và chỉ backfill các observation `status = 'active'` không phải rác `hook` (bật lại bằng `MEMORIX_BACKFILL_HOOK_TRACES=1`), chấm dứt vòng lặp backfill vô tận cho `resolved`/`archived`.
+     - **`patchFastembedMemory`:** đặt `enableCpuMemArena: false`, `enableMemPattern: false`, `intraOpNumThreads: 2` cho `onnxruntime-node` và `.dispose()` toàn bộ input/output tensor ngay trong `finally` trước `yield` (chặn leak RAM native >4 GB).
+   - Nếu muốn chạy thuần FTS5 không cần ONNX, truyền `--skip-fastembed`.
 4. **Tắt LLM Formation nếu muốn chạy 100% offline/nhanh hơn:** Đổi `formation = "passive"` hoặc xóa `[agent]` / `[memory.llm]`.
 
 ---

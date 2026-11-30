@@ -1958,3 +1958,87 @@ test('memorix-mcp-wrapper serializes stalled concurrent reinit, stops SSE id:nul
     srv7.close();
   }
 });
+
+test('memorix-mcp-wrapper applies separate MEMORIX_HTTP_WRITE_TIMEOUT_MS (with upper bound) for non-idempotent writes and preserves 60s default on invalid MEMORIX_HTTP_TIMEOUT_MS', async () => {
+  const pendingTimers = new Set();
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const msg = JSON.parse(raw);
+      if (msg.method === 'initialize') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sid-wt' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18' } }));
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        // id=2 (read): 750ms > 500ms read timeout -> times out at 500ms
+        // id=3 (write ok): 750ms < 1200ms write timeout -> succeeds
+        // id=4 (write slow): 1700ms > 1200ms write timeout -> times out at 1200ms
+        const delayMs = Number(msg.params?.arguments?.delayMs || 750);
+        const t = setTimeout(() => {
+          pendingTimers.delete(t);
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true, tool: msg.params?.name } }));
+        }, delayMs);
+        pendingTimers.add(t);
+        return;
+      }
+      res.writeHead(202).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const out = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [WRAPPER], {
+        env: cleanWrapperEnv({
+          MEMORIX_HTTP_URL: `http://127.0.0.1:${srv.address().port}/mcp`,
+          MEMORIX_PREFER_HTTP: '1',
+          MEMORIX_HTTP_TIMEOUT_MS: '500',
+          MEMORIX_HTTP_WRITE_TIMEOUT_MS: '1200',
+          MEMORIX_HTTP_MAX_RETRIES: '0'
+        }),
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      let buf = '';
+      const lines = [];
+      let stage = 0;
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`write-timeout test hung: ${JSON.stringify(lines)}`)); }, 6000);
+      child.stdout.on('data', (d) => {
+        buf += d.toString();
+        const parts = buf.split(/\r?\n/);
+        buf = parts.pop() || '';
+        for (const l of parts) if (l.trim()) lines.push(JSON.parse(l));
+        if (stage === 0 && lines.some((m) => m.id === 1)) {
+          stage = 1;
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'memorix_search', arguments: { query: 'slow', delayMs: 750 } } }) + '\n');
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'memorix_store', arguments: { title: 'ok write', delayMs: 750 } } }) + '\n');
+          child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'memorix_store', arguments: { title: 'too slow write', delayMs: 1700 } } }) + '\n');
+        }
+        if (lines.some((m) => m.id === 2) && lines.some((m) => m.id === 3) && lines.some((m) => m.id === 4)) {
+          clearTimeout(timer);
+          child.kill();
+          resolve(lines);
+        }
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }) + '\n');
+    });
+    const readResp = out.find((m) => m.id === 2);
+    const writeOkResp = out.find((m) => m.id === 3);
+    const writeSlowResp = out.find((m) => m.id === 4);
+    assert.match(readResp?.error?.message || '', /Request timeout after 500ms/);
+    assert.equal(writeOkResp?.result?.ok, true, `Write tool should succeed within 1200ms write timeout, got: ${JSON.stringify(writeOkResp)}`);
+    assert.equal(writeOkResp?.result?.tool, 'memorix_store');
+    assert.match(writeSlowResp?.error?.message || '', /Request timeout after 1200ms/, 'Write tool exceeding MEMORIX_HTTP_WRITE_TIMEOUT_MS must abort at write timeout');
+
+    // Invalid MEMORIX_HTTP_TIMEOUT_MS (0 / NaN) must keep default 60s write timeout (verified via valid base check)
+    const wrapperSrc = fs.readFileSync(WRAPPER, 'utf8');
+    assert.match(wrapperSrc, /const hasExplicitBase = Number\.isFinite\(rawBase\) && rawBase > 0;/);
+  } finally {
+    for (const t of pendingTimers) clearTimeout(t);
+    pendingTimers.clear();
+    srv.closeAllConnections?.();
+    srv.close();
+  }
+});

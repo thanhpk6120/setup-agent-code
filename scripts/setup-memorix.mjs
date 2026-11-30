@@ -13,7 +13,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnAdapter } from '../core/lib/util.mjs';
+import { spawnAdapter, trash } from '../core/lib/util.mjs';
+import { patchFastembedMemory, patchMemorixHybridSupport } from '../templates/memorix/patch-memorix.mjs';
+
+export { patchFastembedMemory, patchMemorixHybridSupport };
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -110,17 +113,123 @@ function getNpmRootG() {
   return cachedNpmRootG;
 }
 
-function findGlobalModuleDir(pkgName) {
-  const npmRoot = getNpmRootG();
-  if (npmRoot) {
-    const dir = path.join(npmRoot, pkgName);
-    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+function normalizeRootDir(p) {
+  if (!p) return '';
+  let resolved = path.resolve(p);
+  if (fs.existsSync(resolved)) {
+    try { resolved = fs.realpathSync(resolved); } catch {}
   }
-  for (const root of getGlobalNodeModulesDirs()) {
+  return resolved;
+}
+
+function samePath(a, b) {
+  if (!a || !b) return false;
+  const na = normalizeRootDir(a);
+  const nb = normalizeRootDir(b);
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
+}
+
+export function getEsmNodeModulesRoots(pkgDir) {
+  if (!pkgDir) return [];
+  const roots = [];
+  const seen = new Set();
+  let cur = normalizeRootDir(pkgDir);
+  while (cur) {
+    const base = path.basename(cur);
+    const isNm = process.platform === 'win32' ? base.toLowerCase() === 'node_modules' : base === 'node_modules';
+    const candidate = normalizeRootDir(isNm ? cur : path.join(cur, 'node_modules'));
+    const key = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+    if (candidate && !seen.has(key)) {
+      seen.add(key);
+      roots.push(candidate);
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return roots;
+}
+
+export function findPackageInRoots(pkgName, roots = [], markerRel = 'package.json') {
+  const seen = new Set();
+  for (const raw of roots) {
+    const root = normalizeRootDir(raw);
+    if (!root) continue;
+    const key = process.platform === 'win32' ? root.toLowerCase() : root;
+    if (seen.has(key)) continue;
+    seen.add(key);
     const dir = path.join(root, pkgName);
-    if (fs.existsSync(path.join(dir, 'package.json'))) return dir;
+    if (fs.existsSync(path.join(dir, 'package.json')) && fs.existsSync(path.join(dir, markerRel))) {
+      return dir;
+    }
   }
   return '';
+}
+
+export function findGlobalModuleDir(pkgName, extraRoots = [], markerRel = 'package.json') {
+  const candidates = [...extraRoots];
+  const npmRoot = getNpmRootG();
+  if (npmRoot) candidates.push(npmRoot);
+  candidates.push(...getGlobalNodeModulesDirs());
+  return findPackageInRoots(pkgName, candidates, markerRel);
+}
+
+export function resolvePostUpgradeFastembed({
+  memorixPkgDir = '',
+  fastembedRoots = null,
+  dryRun = false,
+  initialMajor = 0,
+  findDir = null,
+  trashFn = trash
+} = {}) {
+  if (dryRun && initialMajor < 3) {
+    return { ready: true, dir: '', major: 3, skippedPatchReason: 'dry-run-pending-upgrade', trashedNested: '' };
+  }
+  const hasExplicitScope = Boolean(memorixPkgDir) || Array.isArray(fastembedRoots);
+  const roots = Array.isArray(fastembedRoots)
+    ? fastembedRoots
+    : (memorixPkgDir ? getEsmNodeModulesRoots(memorixPkgDir) : []);
+  const lookup = findDir || ((pkg, r) => (hasExplicitScope ? findPackageInRoots(pkg, r) : findGlobalModuleDir(pkg)));
+
+  let resolvedDir = lookup('fastembed', roots);
+  let resolvedMajor = getPackageMajorVersion(resolvedDir);
+  let trashedNested = '';
+
+  // If an outdated fastembed (<3) is nested directly inside memorix/node_modules, soft-delete it to Trash
+  // ONLY when an ESM-reachable fastembed@3+ exists in the remaining ancestor node_modules roots.
+  const nestedFastembed = memorixPkgDir ? path.join(memorixPkgDir, 'node_modules', 'fastembed') : '';
+  if (!dryRun && resolvedDir && resolvedMajor < 3 && nestedFastembed && samePath(resolvedDir, nestedFastembed)) {
+    const remainingRoots = roots.filter((r) => !samePath(r, path.dirname(nestedFastembed)));
+    const fallbackDir = lookup('fastembed', remainingRoots);
+    const fallbackMajor = getPackageMajorVersion(fallbackDir);
+    if (fallbackDir && fallbackMajor >= 3) {
+      let trashed = false;
+      try {
+        trashed = Boolean(trashFn(resolvedDir));
+      } catch {
+        trashed = false;
+      }
+      if (trashed) {
+        trashedNested = resolvedDir;
+        resolvedDir = lookup('fastembed', roots);
+        resolvedMajor = getPackageMajorVersion(resolvedDir);
+      }
+    }
+  }
+
+  if (!resolvedDir || resolvedMajor < 3) {
+    return { ready: false, dir: resolvedDir, major: resolvedMajor, shadowPath: resolvedDir, trashedNested };
+  }
+  return { ready: true, dir: resolvedDir, major: resolvedMajor, trashedNested };
+}
+
+export function applyPatchSafely(patchFn, pkgDir, { dryRun = false, label = '', warnFn = console.warn } = {}) {
+  try {
+    return patchFn(pkgDir, { dryRun });
+  } catch (err) {
+    warnFn(`[warn] failed to patch ${label || 'package'} under ${pkgDir}: ${err?.message || err}; continuing setup.`);
+    return { checked: 0, patched: 0, files: [], error: err };
+  }
 }
 
 function getPackageMajorVersion(pkgDir) {
@@ -132,64 +241,6 @@ function getPackageMajorVersion(pkgDir) {
   } catch {
     return 0;
   }
-}
-
-const MEMORIX_DIST_REL_FILES = [
-  'dist/index.js',
-  'dist/cli/index.js',
-  'dist/maintenance-runner.js',
-  'dist/vector-backfill-runner.js',
-  'dist/sdk.js',
-  'dist/media-audio-runner.js',
-  'dist/media-video-runner.js'
-];
-
-/**
- * Idempotent compatibility patch for memorix (e.g. v1.10.5) so fastembed@^3.0.0 + persistent hybrid search
- * work reliably with MEMORIX_ORAMA_HYDRATION_THRESHOLD=1:
- *  1. Centralizes fastembed cacheDir to MEMORIX_FASTEMBED_CACHE_DIR || ~/.memorix/models (never ./local_cache in repos).
- *  2. Allows searchObservationsDetailed to lazily initialize fastembed when startup used allowNetworkProbe: false.
- *  3. Fixes upgradeVectorSchemaAfterFirstEmbedding under largeCorpusLazyMode (observations.length === 0) so new
- *     observations persist 384d vectors into LanceDB.
- *  4. Allows getEmbeddingProvider({ allowNetworkProbe: false }) to load already-cached local fastembed ONNX without network.
- */
-export function patchMemorixHybridSupport(memorixPkgDir, { dryRun = false } = {}) {
-  const result = { checked: 0, patched: 0, files: [] };
-  if (!memorixPkgDir || !fs.existsSync(memorixPkgDir)) return result;
-
-  for (const rel of MEMORIX_DIST_REL_FILES) {
-    const full = path.join(memorixPkgDir, rel);
-    if (!fs.existsSync(full)) continue;
-    result.checked++;
-    const orig = fs.readFileSync(full, 'utf8');
-    let next = orig;
-
-    next = next.replace(
-      /FlagEmbedding\.init\(\{\s*model: EmbeddingModel\.BGESmallENV15\s*\}\)/g,
-      'FlagEmbedding.init({\n          model: EmbeddingModel.BGESmallENV15,\n          cacheDir: process.env.MEMORIX_FASTEMBED_CACHE_DIR || (await import("node:path")).default.join((await import("node:os")).default.homedir(), ".memorix", "models")\n        })'
-    );
-    next = next.replace(
-      /if \(quality !== "fast" && embeddingEnabled && hasQuery && tier !== "fast"\)/g,
-      'if (quality !== "fast" && (embeddingEnabled || !isEmbeddingExplicitlyDisabled()) && hasQuery && tier !== "fast")'
-    );
-    next = next.replace(
-      /if \(getVectorDimensions\(\) === null && observations\.length > 0\) await reindexObservations\(\);/g,
-      'if (getVectorDimensions() === null) { if (observations.length > 0) await reindexObservations(); else { await resetDb(); await getDb(); } }'
-    );
-    next = next.replace(
-      /if \(options\.allowNetworkProbe === false\) \{\s*const mode = (getEmbeddingMode\d*)\(\);\s*if \(mode !== "api" && !\(mode === "auto" && hasAPIEmbeddingConfig\(\)\)\) \{\s*return null;\s*\}/g,
-      'if (options.allowNetworkProbe === false) {\n    const mode = $1();\n    if (mode !== "api" && !(mode === "auto" && hasAPIEmbeddingConfig())) {\n      if (mode === "fastembed" || mode === "auto") {\n        const _fs = (await import("node:fs")).default;\n        const _path = (await import("node:path")).default;\n        const _os = (await import("node:os")).default;\n        const _cacheDir = process.env.MEMORIX_FASTEMBED_CACHE_DIR || _path.join(_os.homedir(), ".memorix", "models");\n        if (_fs.existsSync(_path.join(_cacheDir, "Qdrant_bge-small-en-v1.5-onnx-Q", "model_optimized.onnx"))) {\n          const _init = await createFastEmbedProvider();\n          if (_init) {\n            provider = markProviderReady(_init);\n            warnOnce(`[memorix] Embedding provider: ${provider.name} (${provider.dimensions}d)`);\n            return provider;\n          }\n        }\n      }\n      return null;\n    }'
-    );
-
-    if (next !== orig) {
-      result.patched++;
-      result.files.push(rel);
-      if (!dryRun) {
-        fs.writeFileSync(full, next, 'utf8');
-      }
-    }
-  }
-  return result;
 }
 
 function escapeTomlStringValue(val, label) {
@@ -310,22 +361,45 @@ function main() {
 
   let fastembedReady = opts.withFastembed && !opts.skipFastembed;
 
+  const memorixCliRel = path.join('dist', 'cli', 'index.js');
+
   if (!opts.skipInstall) {
-    let memorixPkgDir = findGlobalModuleDir('memorix');
+    let memorixPkgDir = findGlobalModuleDir('memorix', [], memorixCliRel);
     if (!memorixPkgDir) {
       console.log('[step] Installing memorix globally...');
       if (!runNpm(['install', '-g', 'memorix', '--allow-scripts=better-sqlite3'], opts.dryRun)) {
         console.error('[error] Failed to install memorix.');
         process.exit(1);
       }
-      memorixPkgDir = findGlobalModuleDir('memorix');
+      memorixPkgDir = findGlobalModuleDir('memorix', [], memorixCliRel);
     } else {
       console.log('[ok] memorix already installed.');
     }
 
+    if (memorixPkgDir) {
+      const patchRes = applyPatchSafely(patchMemorixHybridSupport, memorixPkgDir, { dryRun: opts.dryRun, label: 'memorix' });
+      if (patchRes.error) {
+        // warning already logged by applyPatchSafely
+      } else if (patchRes.checked === 0) {
+        console.warn(`[warn] memorix dist files not found under ${memorixPkgDir}; skipped hybrid/stability patch.`);
+      } else if (patchRes.patched > 0) {
+        console.log(
+          opts.dryRun
+            ? `[dry-run] patch memorix hybrid/stability support in ${patchRes.patched} dist file(s)`
+            : `[ok] patched memorix hybrid/stability support in ${patchRes.patched} dist file(s)`
+        );
+      } else {
+        console.log('[ok] memorix hybrid/stability support already up to date.');
+      }
+    }
+
     if (fastembedReady) {
-      const fastembedDir = findGlobalModuleDir('fastembed');
+      const fastembedRoots = memorixPkgDir ? getEsmNodeModulesRoots(memorixPkgDir) : null;
+      let fastembedDir = fastembedRoots
+        ? findPackageInRoots('fastembed', fastembedRoots)
+        : findGlobalModuleDir('fastembed');
       const fastembedMajor = getPackageMajorVersion(fastembedDir);
+      let skipFastembedPatch = false;
       if (!fastembedDir || fastembedMajor < 3) {
         console.log(
           fastembedDir
@@ -335,21 +409,48 @@ function main() {
         if (!runNpm(['install', '-g', 'fastembed@3', '--allow-scripts=onnxruntime-node'], opts.dryRun)) {
           fastembedReady = false;
           console.warn('[warn] fastembed installation failed; continuing with SQLite FTS5 fallback (provider = "off").');
+        } else {
+          const resolved = resolvePostUpgradeFastembed({
+            memorixPkgDir,
+            fastembedRoots,
+            dryRun: opts.dryRun,
+            initialMajor: fastembedMajor
+          });
+          if (resolved.trashedNested) {
+            console.log(`[ok] moved shadowed nested fastembed v2 to Trash: ${resolved.trashedNested}`);
+          }
+          if (resolved.skippedPatchReason === 'dry-run-pending-upgrade') {
+            skipFastembedPatch = true;
+            console.log('[dry-run] skipping fastembed ONNX patch until fastembed@3 is installed.');
+          } else if (!resolved.ready) {
+            fastembedReady = false;
+            console.warn(
+              resolved.shadowPath
+                ? `[warn] fastembed still resolves to shadowed v${resolved.major || '?'} at ${resolved.shadowPath}; falling back to SQLite FTS5 (provider = "off").`
+                : '[warn] fastembed@3 not found after installation; falling back to SQLite FTS5 (provider = "off").'
+            );
+          } else {
+            fastembedDir = resolved.dir;
+          }
         }
       } else {
         console.log(`[ok] fastembed v${fastembedMajor}.x already installed.`);
       }
 
-      if (fastembedReady && memorixPkgDir) {
-        const patchRes = patchMemorixHybridSupport(memorixPkgDir, { dryRun: opts.dryRun });
-        if (patchRes.patched > 0) {
+      if (fastembedReady && fastembedDir && !skipFastembedPatch) {
+        const fePatch = applyPatchSafely(patchFastembedMemory, fastembedDir, { dryRun: opts.dryRun, label: 'fastembed' });
+        if (fePatch.error) {
+          // warning already logged by applyPatchSafely
+        } else if (fePatch.checked === 0) {
+          console.warn(`[warn] fastembed lib files not found under ${fastembedDir}; skipped ONNX memory patch.`);
+        } else if (fePatch.patched > 0) {
           console.log(
             opts.dryRun
-              ? `[dry-run] patch memorix hybrid/fastembed support in ${patchRes.patched} dist file(s)`
-              : `[ok] patched memorix hybrid/fastembed support in ${patchRes.patched} dist file(s)`
+              ? `[dry-run] patch fastembed ONNX memory/tensor disposal in ${fePatch.patched} file(s)`
+              : `[ok] patched fastembed ONNX memory/tensor disposal in ${fePatch.patched} file(s)`
           );
         } else {
-          console.log('[ok] memorix hybrid/fastembed support already up to date.');
+          console.log('[ok] fastembed ONNX memory/tensor disposal already up to date.');
         }
       }
     }
@@ -359,10 +460,12 @@ function main() {
 
   const memorixDir = path.join(opts.home, '.memorix');
   const wrapperDest = path.join(opts.home, 'mcp-servers', 'memorix', 'memorix-mcp-wrapper.mjs');
+  const patcherDest = path.join(memorixDir, 'patch-memorix.mjs');
   const ensureDest = path.join(memorixDir, 'ensure-serve-http.mjs');
   const pruneDest = path.join(memorixDir, 'prune-snapshots.mjs');
 
   copyFileSynced(path.join(ROOT, 'templates', 'hooks', 'memorix-mcp-wrapper.mjs'), wrapperDest, opts.dryRun);
+  copyFileSynced(path.join(ROOT, 'templates', 'memorix', 'patch-memorix.mjs'), patcherDest, opts.dryRun);
   copyFileSynced(path.join(ROOT, 'templates', 'memorix', 'ensure-serve-http.mjs'), ensureDest, opts.dryRun);
   copyFileSynced(path.join(ROOT, 'templates', 'memorix', 'prune-snapshots.mjs'), pruneDest, opts.dryRun);
 

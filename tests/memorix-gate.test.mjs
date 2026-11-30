@@ -831,3 +831,65 @@ test('antigravity PreInvocation allows repeated short context-gap after 1-step p
   assert.equal(turn3.injectSteps?.length, 1);
   assert.match(turn3.injectSteps[0].systemMessage.systemMessage, /context-gap/);
 });
+
+test('memorix-recall excludes memorix@1.10.5 source=agent + sourceDetail=hook noise rows in SQL before LIMIT 24', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const wsDir = fs.mkdtempSync(path.join(TMP_ROOT, 'ws-source-detail-'));
+  const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-db-sd-'));
+  const db = new DatabaseSync(path.join(dataDir, 'memorix.db'));
+  db.exec(`
+    CREATE TABLE observations (
+      id INTEGER PRIMARY KEY,
+      entityName TEXT,
+      type TEXT,
+      title TEXT,
+      narrative TEXT,
+      facts TEXT,
+      filesModified TEXT,
+      concepts TEXT,
+      attachments TEXT,
+      createdAt TEXT,
+      projectId TEXT,
+      status TEXT,
+      source TEXT,
+      sourceDetail TEXT,
+      visibility TEXT
+    );
+    CREATE VIRTUAL TABLE observations_fts USING fts5(
+      entityName, title, narrative, facts, filesModified, concepts, attachments,
+      content='observations', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE TRIGGER observations_fts_ai AFTER INSERT ON observations BEGIN
+      INSERT INTO observations_fts(rowid, entityName, title, narrative, facts, filesModified, concepts, attachments)
+      VALUES (new.id, new.entityName, new.title, new.narrative, new.facts, new.filesModified, new.concepts, new.attachments);
+    END;
+  `);
+  const projectId = `local/${path.basename(wsDir)}`;
+  const ins = db.prepare(`
+    INSERT INTO observations (id, entityName, type, title, narrative, facts, filesModified, concepts, attachments, createdAt, projectId, status, source, sourceDetail, visibility)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'active', ?, ?, 'project')
+  `);
+  // Clean rows match the FTS prompt ONLY in narrative (weak BM25) and are OLDER than the 30 hook rows
+  ins.run(1, 'payments', 'decision', 'Idempotency key rule', 'Prevent duplicate charges during Stripe billing retry.', '', '["src/billing.mjs"]', 'payments', '2026-11-28T10:00:00Z', projectId, 'agent', 'explicit');
+  ins.run(2, 'payments', 'what-changed', 'Webhook replay guard', 'Legacy git observation for Stripe billing retry with NULL sourceDetail.', '', '["src/webhook.mjs"]', 'payments', '2026-11-28T11:00:00Z', projectId, 'git', null);
+  // Clean row that does NOT match FTS prompt at all, testing that runRecent is not crowded out of LIMIT 24 by 30 newer hook rows
+  ins.run(3, 'deploy', 'decision', 'Blue green rollout checklist', 'Verify database migrations before switching traffic.', '', '["deploy/rollout.md"]', 'deploy', '2026-11-28T09:00:00Z', projectId, 'git', null);
+  // Insert 30 newer memorix@1.10.5-style hook rows (source='agent', sourceDetail='hook') with STRONG BM25 match (entityName + title + concepts)
+  // that would crowd out both runFts and runRecent LIMIT 24 if not excluded in SQL
+  for (let i = 0; i < 30; i++) {
+    ins.run(10 + i, 'stripe billing retry', 'discovery', `Stripe billing retry hook trace #${i}`, 'Auto-captured hook trace for Stripe billing retry', '', '["src/billing.mjs"]', 'stripe billing retry', '2026-11-29T10:00:00Z', projectId, 'agent', 'hook');
+  }
+  db.close();
+
+  const res = await recallProjectMemories({ cwd: wsDir, prompt: 'fix Stripe billing retry', reason: 'session-start', dataDir });
+  assert.equal(res.ok, true);
+  assert.equal(res.matchedCount, 2, 'runFts must return both weak-BM25 clean rows instead of being crowded out by 30 stronger hook rows');
+  assert.equal(res.recentCount, 1, 'runRecent must return the older unrelated clean row instead of being crowded out by 30 newer hook rows');
+  const [matchedSection, recentSection = ''] = res.text.split('### Ngữ cảnh gần nhất của dự án');
+  assert.match(matchedSection, /### Liên quan đến yêu cầu hiện tại/);
+  assert.match(matchedSection, /obs:1/, 'Weak-BM25 clean observation must appear in matched (runFts) section');
+  assert.match(matchedSection, /obs:2/, 'Observations with sourceDetail IS NULL must appear in matched (runFts) section');
+  assert.doesNotMatch(matchedSection, /obs:3/);
+  assert.match(recentSection, /obs:3/, 'Older clean observation must appear in recent (runRecent) section');
+  assert.doesNotMatch(res.text, /Stripe billing retry hook trace/);
+});

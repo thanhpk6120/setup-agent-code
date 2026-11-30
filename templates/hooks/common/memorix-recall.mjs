@@ -320,6 +320,16 @@ export async function recallProjectMemories({
     const placeholders = projectIds.map(() => '?').join(', ');
     const terms = extractSearchTerms(prompt, 8);
     const ftsQuery = buildFtsQuery(terms);
+    let hasSourceDetail = false;
+    try {
+      const cols = db.prepare('PRAGMA table_info(observations)').all();
+      hasSourceDetail = cols.some((c) => c && c.name === 'sourceDetail');
+    } catch {}
+    const excludeHookClause = (prefix = '') => (
+      hasSourceDetail
+        ? `AND (${prefix}source IS NULL OR ${prefix}source != 'hook') AND (${prefix}sourceDetail IS NULL OR ${prefix}sourceDetail != 'hook')`
+        : `AND (${prefix}source IS NULL OR ${prefix}source != 'hook')`
+    );
 
     let cleanRecentAll = [];
     const runRecent = (excludeHooks) => db.prepare(`
@@ -329,7 +339,7 @@ export async function recallProjectMemories({
         AND (status IS NULL OR status = 'active')
         AND (type IS NULL OR type != 'probe')
         AND (entityName IS NULL OR entityName != 'user-profile')
-        ${excludeHooks ? "AND (source IS NULL OR source != 'hook')" : ''}
+        ${excludeHooks ? excludeHookClause() : ''}
       ORDER BY id DESC
       LIMIT 24
     `).all(...projectIds);
@@ -355,7 +365,7 @@ export async function recallProjectMemories({
               AND (o.status IS NULL OR o.status = 'active')
               AND (o.type IS NULL OR o.type != 'probe')
               AND (o.entityName IS NULL OR o.entityName != 'user-profile')
-              ${excludeHooks ? "AND (o.source IS NULL OR o.source != 'hook')" : ''}
+              ${excludeHooks ? excludeHookClause('o.') : ''}
             ORDER BY rank ASC, o.id DESC
             LIMIT 24
           `).all(ftsQuery, ...projectIds);

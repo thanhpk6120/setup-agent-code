@@ -49,6 +49,17 @@ function resolveRequestTimeoutMs() {
   return Math.max(500, Math.min(180_000, Math.floor(raw)));
 }
 
+function resolveWriteTimeoutMs(baseTimeoutMs) {
+  const explicitWrite = Number(process.env.MEMORIX_HTTP_WRITE_TIMEOUT_MS);
+  if (Number.isFinite(explicitWrite) && explicitWrite > 0) {
+    return Math.max(500, Math.min(180_000, Math.floor(explicitWrite)));
+  }
+  const rawBase = Number(process.env.MEMORIX_HTTP_TIMEOUT_MS);
+  const hasExplicitBase = Number.isFinite(rawBase) && rawBase > 0;
+  if (hasExplicitBase) return baseTimeoutMs;
+  return Math.max(baseTimeoutMs, 60_000);
+}
+
 function resolveMaxRetries() {
   const rawStr = process.env.MEMORIX_HTTP_MAX_RETRIES;
   if (rawStr === undefined || String(rawStr).trim() === '') return 2;
@@ -422,6 +433,8 @@ async function emitSseMessages(bodyStream, reqMsg, { onNegotiated, canReinit = f
 async function runHttpBridge(httpUrl) {
   const projectRoot = process.cwd();
   const requestTimeoutMs = resolveRequestTimeoutMs();
+  const writeTimeoutMs = resolveWriteTimeoutMs(requestTimeoutMs);
+  const timeoutForMsg = (msg) => (isNonIdempotentRequest(msg) ? writeTimeoutMs : requestTimeoutMs);
   const maxRetries = resolveMaxRetries();
   let projectHandle = '';
   let sessionId = '';
@@ -465,6 +478,7 @@ async function runHttpBridge(httpUrl) {
   };
 
   const fetchWithTimeout = async (msg, rawBody, sidOverride = sessionId, hdrOpts = undefined) => {
+    const effectiveTimeoutMs = timeoutForMsg(msg);
     const attemptAc = new AbortController();
     let timedOut = false;
     let keepAbortListener = false;
@@ -486,7 +500,7 @@ async function runHttpBridge(httpUrl) {
       timer = setTimeout(() => {
         timedOut = true;
         attemptAc.abort();
-      }, requestTimeoutMs);
+      }, effectiveTimeoutMs);
     };
     armTimer();
 
@@ -508,7 +522,7 @@ async function runHttpBridge(httpUrl) {
       if (res.status === 202 || res.status === 204) {
         try { await res.body?.cancel?.(); } catch {}
         clearDeadline();
-        return { res, ct, text: '', cleanup: () => {}, signal: attemptAc.signal, isTimedOut: () => timedOut };
+        return { res, ct, text: '', cleanup: () => {}, signal: attemptAc.signal, isTimedOut: () => timedOut, timeoutMs: effectiveTimeoutMs };
       }
       if (ct.includes('text/event-stream')) {
         if (ac.signal.aborted) {
@@ -517,15 +531,15 @@ async function runHttpBridge(httpUrl) {
           throw new Error('Bridge closed');
         }
         keepAbortListener = true;
-        return { res, ct, text: null, cleanup, clearDeadline, resetDeadline: armTimer, signal: attemptAc.signal, isTimedOut: () => timedOut };
+        return { res, ct, text: null, cleanup, clearDeadline, resetDeadline: armTimer, signal: attemptAc.signal, isTimedOut: () => timedOut, timeoutMs: effectiveTimeoutMs };
       }
       const text = await res.text();
       clearDeadline();
-      return { res, ct, text, cleanup: () => {}, signal: attemptAc.signal, isTimedOut: () => timedOut };
+      return { res, ct, text, cleanup: () => {}, signal: attemptAc.signal, isTimedOut: () => timedOut, timeoutMs: effectiveTimeoutMs };
     } catch (err) {
       clearDeadline();
       if (timedOut && !ac.signal.aborted) {
-        const timeoutErr = new Error(`Request timeout after ${requestTimeoutMs}ms`);
+        const timeoutErr = new Error(`Request timeout after ${effectiveTimeoutMs}ms`);
         timeoutErr.isTimeout = true;
         throw timeoutErr;
       }
@@ -922,7 +936,7 @@ async function runHttpBridge(httpUrl) {
     } catch (err) {
       if (ac.signal.aborted) return;
       const errMsg = checkTimedOut?.()
-        ? `Request timeout after ${requestTimeoutMs}ms`
+        ? `Request timeout after ${timeoutForMsg(msg)}ms`
         : (err instanceof Error ? err.message : String(err));
       if (hasRequestId(msg) && !respondedToRequest) {
         emitJsonRpc({
