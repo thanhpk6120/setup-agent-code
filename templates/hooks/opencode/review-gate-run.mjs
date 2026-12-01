@@ -13,9 +13,15 @@ const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
 const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
 const accel = await import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_CONFIG = {
+  enabled: true,
+  model: 'inherit',
+  models: ['inherit'],
+  cooldownMinutes: 30,
+  parallel: { ...accel.DEFAULT_PARALLEL_CONFIG }
+};
 const DEFAULT_COOLDOWN_MINUTES = 30;
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -81,7 +87,7 @@ function loadConfig() {
       normalizeModel: normalizeConfiguredModel
     });
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...accel.DEFAULT_PARALLEL_CONFIG } };
   }
 }
 
@@ -1519,7 +1525,8 @@ async function runCliReview(opts) {
     diffLength: (changes.text || '').length,
     forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
     isContinue: Boolean(prevSessionId),
-    isIncremental: incrementalPlan.mode === 'incremental'
+    isIncremental: incrementalPlan.mode === 'incremental',
+    parallelConfig: cfg.parallel
   });
 function buildOpenCodeDisableMcpEnv() {
   let existingContent = {};
@@ -1573,6 +1580,7 @@ function buildOpenCodeDisableMcpEnv() {
       models: candidateModels,
       skippedModels: modelPlan.skipped,
       cooldownMinutes: cfg.cooldownMinutes,
+      parallel: cfg.parallel,
       agent: agentName || 'explore',
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -1596,7 +1604,9 @@ function buildOpenCodeDisableMcpEnv() {
         precheckWarnings: prechecks?.warnings?.length || 0,
         precheckFailures: prechecks?.failures?.length || 0,
         sharded: shardPlan.enabled,
+        strategy: shardPlan.strategy || 'single',
         shardCount: shardPlan.shards.length,
+        synthesis: shardPlan.synthesis !== false,
         continueSessionId: prevSessionId || null,
         mcpDisabledEnv: !keepMcp
       },
@@ -1678,44 +1688,53 @@ function buildOpenCodeDisableMcpEnv() {
     };
 
     if (shardPlan.enabled) {
-      if (!quiet) {
-        process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
-      }
       const shardQueue = [...shardPlan.shards];
       const shardOutputs = new Array(shardPlan.shards.length);
-      const concurrency = Math.min(3, shardQueue.length);
+      const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
+      if (!quiet) {
+        process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+      }
       const workers = Array.from({ length: concurrency }, async () => {
         while (shardQueue.length > 0) {
           const shard = shardQueue.shift();
           if (!shard) break;
           const shardIdx = shardPlan.shards.indexOf(shard);
-          const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
-          const shardChanges = collectChanges({
-            cwd: effectiveCwd,
-            files: shardRealFiles,
-            maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS
-          });
-          if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
-          const shardPrepacked = accel.collectPrepackedContext({
-            cwd: effectiveCwd,
-            gitRoot: shardChanges.gitRoot,
-            changedFiles: shardChanges.changedFiles,
-            fileMap: shardChanges.changedFileMap,
-            repoFilesList: shardChanges.allRepoFiles,
-            skipRelSet: new Set(shardChanges.inlineFullFiles || [])
-          });
-          const shardPrechecks = runPrechecks
-            ? accel.runLocalStaticPrechecks({
-                cwd: effectiveCwd,
-                gitRoot: shardChanges.gitRoot,
-                files: shardChanges.changedFiles,
-                fileMap: shardChanges.changedFileMap,
-                diffText: shardChanges.rawDiffText
-              })
-            : null;
+          const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
+          let shardChanges = changes;
+          let shardPrepacked = prepackedContext;
+          let shardPrechecks = prechecks;
+          if (!isPerspective) {
+            const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
+            shardChanges = collectChanges({
+              cwd: effectiveCwd,
+              files: shardRealFiles,
+              maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS
+            });
+            if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+            shardPrepacked = accel.collectPrepackedContext({
+              cwd: effectiveCwd,
+              gitRoot: shardChanges.gitRoot,
+              changedFiles: shardChanges.changedFiles,
+              fileMap: shardChanges.changedFileMap,
+              repoFilesList: shardChanges.allRepoFiles,
+              skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+            });
+            shardPrechecks = runPrechecks
+              ? accel.runLocalStaticPrechecks({
+                  cwd: effectiveCwd,
+                  gitRoot: shardChanges.gitRoot,
+                  files: shardChanges.changedFiles,
+                  fileMap: shardChanges.changedFileMap,
+                  diffText: shardChanges.rawDiffText
+                })
+              : null;
+          }
+          const workerScopeNote = isPerspective
+            ? `[Perspective ${shard.id}: ${shard.label}]\n${shard.focus || ''}`
+            : `[Shard ${shard.id}: ${shard.label}]`;
           const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
             userRequest,
-            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}[Shard ${shard.id}: ${shard.label}]`,
+            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
             promptTemplate,
             prechecks: shardPrechecks,
             incrementalPlan,
@@ -1737,14 +1756,15 @@ function buildOpenCodeDisableMcpEnv() {
 
       const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
-      if (okShards.length === shardOutputs.length && okShards.length > 1) {
+      if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
         const synthPrompt = accel.buildSynthesisPrompt({
           allChangedFiles: changes.changedFiles,
           shardReports: okShards,
           userRequest,
           taskNotes,
           prechecks,
-          promptTemplate
+          promptTemplate,
+          strategy: shardPlan.strategy || 'shard'
         });
         synthRes = await runSingleOpenCodePass(synthPrompt);
       }

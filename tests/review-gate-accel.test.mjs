@@ -10,6 +10,7 @@ import * as U from '../core/lib/util.mjs';
 
 import {
   DEFAULT_COOLDOWN_MINUTES,
+  DEFAULT_PARALLEL_CONFIG,
   DEFAULT_STALL_TIMEOUT_MS,
   buildDeterministicReviewPrompt,
   buildFileSnapshots,
@@ -25,6 +26,7 @@ import {
   loadCheckpoint,
   markModelCooldown,
   mergeShardResults,
+  normalizeParallelConfig,
   normalizeReviewGateConfig,
   planModelCandidates,
   planReviewShards,
@@ -454,14 +456,16 @@ test('Pillar 5 & 6: parallel sharding + fail-closed merge + sub-second static pr
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-accel-p56-'));
   const savedEnv = {
     REVIEW_GATE_SHARD: process.env.REVIEW_GATE_SHARD,
+    REVIEW_GATE_NO_SHARD: process.env.REVIEW_GATE_NO_SHARD,
+    REVIEW_GATE_PARALLEL: process.env.REVIEW_GATE_PARALLEL,
+    REVIEW_GATE_PARALLEL_MODE: process.env.REVIEW_GATE_PARALLEL_MODE,
+    REVIEW_GATE_MAX_WORKERS: process.env.REVIEW_GATE_MAX_WORKERS,
     REVIEW_GATE_SHARD_MIN_FILES: process.env.REVIEW_GATE_SHARD_MIN_FILES,
     REVIEW_GATE_SHARD_MIN_BYTES: process.env.REVIEW_GATE_SHARD_MIN_BYTES,
+    REVIEW_GATE_PARALLEL_SYNTHESIS: process.env.REVIEW_GATE_PARALLEL_SYNTHESIS,
     REVIEW_GATE_FULL: process.env.REVIEW_GATE_FULL
   };
-  delete process.env.REVIEW_GATE_SHARD;
-  delete process.env.REVIEW_GATE_SHARD_MIN_FILES;
-  delete process.env.REVIEW_GATE_SHARD_MIN_BYTES;
-  delete process.env.REVIEW_GATE_FULL;
+  for (const k of Object.keys(savedEnv)) delete process.env[k];
   try {
     const repo = path.join(dir, 'repo');
     fs.mkdirSync(path.join(repo, 'core'), { recursive: true });
@@ -1135,7 +1139,8 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
       enabled: true,
       model: 'claude-sonnet-4-6',
       models: ['claude-sonnet-4-6'],
-      cooldownMinutes: DEFAULT_COOLDOWN_MINUTES
+      cooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
+      parallel: { ...DEFAULT_PARALLEL_CONFIG }
     });
     const multi = normalizeReviewGateConfig({
       enabled: true,
@@ -1584,6 +1589,375 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
     assert.equal(codexPostEmpty.status, 0, codexPostEmpty.stderr);
     assert.equal(codexPostEmpty.stdout.trim(), '{}', 'Unidentified Codex --post-tool must not consume session-scoped report');
   } finally {
+    trashTempDir(dir);
+  }
+});
+
+test('Parallel review-gate config (auto/shard/perspective), sub-dir/file sharding, and CLI execution', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-parallel-'));
+  const savedEnv = {
+    REVIEW_GATE_SHARD: process.env.REVIEW_GATE_SHARD,
+    REVIEW_GATE_NO_SHARD: process.env.REVIEW_GATE_NO_SHARD,
+    REVIEW_GATE_PARALLEL: process.env.REVIEW_GATE_PARALLEL,
+    REVIEW_GATE_PARALLEL_MODE: process.env.REVIEW_GATE_PARALLEL_MODE,
+    REVIEW_GATE_MAX_WORKERS: process.env.REVIEW_GATE_MAX_WORKERS,
+    REVIEW_GATE_SHARD_MIN_FILES: process.env.REVIEW_GATE_SHARD_MIN_FILES,
+    REVIEW_GATE_SHARD_MIN_BYTES: process.env.REVIEW_GATE_SHARD_MIN_BYTES,
+    REVIEW_GATE_PARALLEL_SYNTHESIS: process.env.REVIEW_GATE_PARALLEL_SYNTHESIS
+  };
+  for (const k of Object.keys(savedEnv)) delete process.env[k];
+  try {
+    // 1. Default config enables parallel in auto mode
+    const defCfg = normalizeReviewGateConfig({});
+    assert.deepEqual(defCfg.parallel, DEFAULT_PARALLEL_CONFIG);
+    assert.equal(defCfg.parallel.enabled, true);
+    assert.equal(defCfg.parallel.mode, 'auto');
+    assert.equal(defCfg.parallel.maxWorkers, 3);
+    assert.equal(defCfg.parallel.minFiles, 3);
+    assert.equal(defCfg.parallel.minBytes, 25_000);
+    assert.equal(defCfg.parallel.synthesis, true);
+
+    // 2. Normalization clamps invalid values and supports parallel: false
+    assert.equal(normalizeParallelConfig(false).enabled, false);
+    const clamped = normalizeParallelConfig({
+      enabled: true,
+      mode: 'INVALID',
+      maxWorkers: 99,
+      minFiles: 1,
+      minBytes: 10,
+      synthesis: false
+    });
+    assert.equal(clamped.mode, 'auto');
+    assert.equal(clamped.maxWorkers, 5);
+    assert.equal(clamped.minFiles, 3);
+    assert.equal(clamped.minBytes, 25_000);
+    assert.equal(clamped.synthesis, false);
+
+    // 3. Auto mode: small diff stays single pass
+    const smallPlan = planReviewShards({ changedFiles: ['src/a.js', 'src/b.js'], diffLength: 5000 });
+    assert.equal(smallPlan.enabled, false);
+    assert.equal(smallPlan.strategy, 'single');
+
+    // 4. Auto mode: 3+ files in the SAME top-level directory still shard via sub-dir or per-file bucketing
+    const sameTopSubDir = planReviewShards({
+      changedFiles: ['src/auth/login.js', 'src/auth/token.js', 'src/billing/invoice.js'],
+      diffLength: 2000
+    });
+    assert.equal(sameTopSubDir.enabled, true);
+    assert.equal(sameTopSubDir.strategy, 'shard');
+    assert.equal(sameTopSubDir.shards.length, 2);
+
+    const sameFlatDir = planReviewShards({
+      changedFiles: ['src/a.js', 'src/b.js', 'src/c.js'],
+      diffLength: 2000
+    });
+    assert.equal(sameFlatDir.enabled, true);
+    assert.equal(sameFlatDir.strategy, 'shard');
+    assert.equal(sameFlatDir.shards.length, 3);
+    assert.deepEqual(
+      sameFlatDir.shards.flatMap((s) => s.files).sort(),
+      ['src/a.js', 'src/b.js', 'src/c.js']
+    );
+
+    // 4b. Regression: duplicate basenames under the same 2-level prefix must NEVER be dropped or overwritten
+    const dupBasenameFiles = [
+      'templates/hooks/antigravity/review-gate.mjs',
+      'templates/hooks/claude/review-gate.mjs',
+      'templates/hooks/codex/review-gate.mjs',
+      'templates/hooks/opencode/review-gate-run.mjs'
+    ];
+    const dupBasenamePlan = planReviewShards({
+      changedFiles: dupBasenameFiles,
+      diffLength: 4000
+    });
+    assert.equal(dupBasenamePlan.enabled, true);
+    assert.equal(dupBasenamePlan.strategy, 'shard');
+    assert.deepEqual(
+      dupBasenamePlan.shards.flatMap((s) => s.files).sort(),
+      [...dupBasenameFiles].sort(),
+      'Every duplicate-basename file must be preserved across shards'
+    );
+
+    // 5. Auto mode: single large file switches to perspective splitting
+    const singleBig = planReviewShards({ changedFiles: ['core/engine.mjs'], diffLength: 30_000 });
+    assert.equal(singleBig.enabled, true);
+    assert.equal(singleBig.strategy, 'perspective');
+    assert.equal(singleBig.shards.length, 2);
+    assert.ok(singleBig.shards.every((s) => typeof s.focus === 'string' && s.focus.length > 20));
+
+    const singleHuge = planReviewShards({ changedFiles: ['core/engine.mjs'], diffLength: 60_000 });
+    assert.equal(singleHuge.enabled, true);
+    assert.equal(singleHuge.strategy, 'perspective');
+    assert.equal(singleHuge.shards.length, 3);
+
+    // 5b. Explicit mode: 'shard' keeps single large file as single; mode: 'perspective' splits small multi-file set
+    const shardOnlyBig = planReviewShards({
+      changedFiles: ['core/engine.mjs'],
+      diffLength: 60_000,
+      parallelConfig: { enabled: true, mode: 'shard', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+    });
+    assert.equal(shardOnlyBig.enabled, false);
+    assert.equal(shardOnlyBig.strategy, 'single');
+
+    const perspExplicit = planReviewShards({
+      changedFiles: ['src/a.js', 'src/b.js', 'src/c.js'],
+      diffLength: 2000,
+      parallelConfig: { enabled: true, mode: 'perspective', maxWorkers: 4, minFiles: 3, minBytes: 25_000, synthesis: false }
+    });
+    assert.equal(perspExplicit.enabled, true);
+    assert.equal(perspExplicit.strategy, 'perspective');
+    assert.equal(perspExplicit.shards.length, 3);
+    assert.equal(perspExplicit.synthesis, false);
+
+    // 6. Explicit parallel.enabled = false disables sharding & perspective, but REVIEW_GATE_PARALLEL=1 overrides it
+    const disabledPlan = planReviewShards({
+      changedFiles: ['a/1.js', 'b/2.js', 'c/3.js', 'd/4.js'],
+      diffLength: 100_000,
+      parallelConfig: { enabled: false }
+    });
+    assert.equal(disabledPlan.enabled, false);
+    assert.equal(disabledPlan.strategy, 'single');
+
+    process.env.REVIEW_GATE_PARALLEL = '1';
+    process.env.REVIEW_GATE_PARALLEL_MODE = 'perspective';
+    process.env.REVIEW_GATE_MAX_WORKERS = '2';
+    process.env.REVIEW_GATE_PARALLEL_SYNTHESIS = '0';
+    try {
+      const envOverridePlan = planReviewShards({
+        changedFiles: ['a/1.js', 'b/2.js', 'c/3.js'],
+        diffLength: 2000,
+        parallelConfig: { enabled: false, mode: 'shard', maxWorkers: 4, synthesis: true }
+      });
+      assert.equal(envOverridePlan.enabled, true);
+      assert.equal(envOverridePlan.strategy, 'perspective');
+      assert.equal(envOverridePlan.shards.length, 2);
+      assert.equal(envOverridePlan.synthesis, false);
+    } finally {
+      delete process.env.REVIEW_GATE_PARALLEL;
+      delete process.env.REVIEW_GATE_PARALLEL_MODE;
+      delete process.env.REVIEW_GATE_MAX_WORKERS;
+      delete process.env.REVIEW_GATE_PARALLEL_SYNTHESIS;
+    }
+
+    // 7. Synthesis prompt adapts wording for perspective strategy
+    const perspSynth = buildSynthesisPrompt({
+      allChangedFiles: ['core/engine.mjs'],
+      shardReports: [
+        { id: 'perspective-1', label: 'Correctness & Spec', files: ['core/engine.mjs'], text: 'OK — no issues' },
+        { id: 'perspective-2', label: 'Security & Integration', files: ['core/engine.mjs'], text: 'OK — no issues' }
+      ],
+      strategy: 'perspective'
+    });
+    assert.match(perspSynth, /specialized review perspectives/i);
+
+    // 8. End-to-end CLI dry-run + execution with parallel auto / disabled on Antigravity & Claude
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'b.js'), 'export const b = 2;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'c.js'), 'export const c = 3;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'big.js'), `export const big = "${'x'.repeat(30_000)}";\n`);
+
+    const agyAutoCfg = path.join(dir, 'agy-auto.json');
+    fs.writeFileSync(agyAutoCfg, JSON.stringify({
+      enabled: true,
+      models: ['gemini-4-neon-high'],
+      cooldownMinutes: 30,
+      parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+    }));
+    const agyDryShard = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--dry-run', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg }) }
+    );
+    assert.equal(agyDryShard.status, 0, agyDryShard.stderr);
+    const agyDryShardJson = JSON.parse(agyDryShard.stdout);
+    assert.equal(agyDryShardJson.parallel.mode, 'auto');
+    assert.equal(agyDryShardJson.accel.sharded, true);
+    assert.equal(agyDryShardJson.accel.strategy, 'shard');
+    assert.equal(agyDryShardJson.accel.shardCount, 3);
+    assert.equal(agyDryShardJson.accel.synthesis, true);
+
+    const agyDryPersp = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--dry-run', '--cwd', repo, '--files', 'src/big.js'],
+      { encoding: 'utf8', env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg }) }
+    );
+    assert.equal(agyDryPersp.status, 0, agyDryPersp.stderr);
+    const agyDryPerspJson = JSON.parse(agyDryPersp.stdout);
+    assert.equal(agyDryPerspJson.accel.sharded, true);
+    assert.equal(agyDryPerspJson.accel.strategy, 'perspective');
+    assert.equal(agyDryPerspJson.accel.shardCount, 2);
+
+    const agyOffCfg = path.join(dir, 'agy-off.json');
+    fs.writeFileSync(agyOffCfg, JSON.stringify({
+      enabled: true,
+      models: ['gemini-4-neon-high'],
+      cooldownMinutes: 30,
+      parallel: { enabled: false, mode: 'auto', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+    }));
+    const agyDryOff = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--dry-run', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyOffCfg }) }
+    );
+    assert.equal(agyDryOff.status, 0, agyDryOff.stderr);
+    const agyDryOffJson = JSON.parse(agyDryOff.stdout);
+    assert.equal(agyDryOffJson.parallel.enabled, false);
+    assert.equal(agyDryOffJson.accel.sharded, false);
+    assert.equal(agyDryOffJson.accel.strategy, 'single');
+
+    // End-to-end Claude perspective execution runs 2 distinct perspective workers + 1 synthesis = 3 calls
+    const claudeCallsLog = path.join(dir, 'claude-persp-calls.jsonl');
+    const claudePerspStub = path.join(dir, 'claude-persp-stub.mjs');
+    fs.writeFileSync(claudePerspStub, [
+      'import fs from "node:fs";',
+      'const input = fs.readFileSync(0, "utf8");',
+      'const m = input.match(/\\[Perspective (perspective-\\d+):/);',
+      'fs.appendFileSync(process.env.CALLS_LOG, JSON.stringify({ perspectiveId: m ? m[1] : null, hasSynth: /Cross-Cutting Synthesis/.test(input) }) + "\\n");',
+      'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
+    ].join('\n'));
+    const claudePerspBin = makeShim(dir, 'claude-persp', claudePerspStub);
+    const claudePerspCfg = path.join(dir, 'claude-persp.json');
+    fs.writeFileSync(claudePerspCfg, JSON.stringify({
+      enabled: true,
+      models: ['inherit'],
+      cooldownMinutes: 30,
+      parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+    }));
+    const claudePerspRun = spawnSync(
+      process.execPath,
+      [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/big.js'],
+      { encoding: 'utf8', timeout: 20_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: claudePerspCfg, REVIEW_GATE_CLAUDE_BIN: claudePerspBin, CALLS_LOG: claudeCallsLog, REVIEW_GATE_QUIET: '0' }) }
+    );
+    assert.equal(claudePerspRun.status, 0, claudePerspRun.stderr);
+    assert.equal(claudePerspRun.stdout.trim(), 'OK — no issues');
+    assert.match(claudePerspRun.stderr, /Parallel review \(perspective, 2 workers, concurrency=2\)/, claudePerspRun.stderr);
+    const calls = fs.readFileSync(claudeCallsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(calls.length, 3, 'Expected 2 perspective passes + 1 synthesis pass');
+    const perspCalls = calls.filter((c) => c.perspectiveId && !c.hasSynth);
+    const synthCalls = calls.filter((c) => !c.perspectiveId && c.hasSynth);
+    assert.equal(perspCalls.length, 2);
+    assert.deepEqual(perspCalls.map((c) => c.perspectiveId).sort(), ['perspective-1', 'perspective-2']);
+    assert.equal(synthCalls.length, 1);
+
+    // synthesis: false skips synthesis pass (only 2 perspective calls)
+    fs.writeFileSync(claudeCallsLog, '');
+    const claudeNoSynthRun = spawnSync(
+      process.execPath,
+      [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/big.js'],
+      { encoding: 'utf8', timeout: 20_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: claudePerspCfg, REVIEW_GATE_CLAUDE_BIN: claudePerspBin, CALLS_LOG: claudeCallsLog, REVIEW_GATE_PARALLEL_SYNTHESIS: '0' }) }
+    );
+    assert.equal(claudeNoSynthRun.status, 0, claudeNoSynthRun.stderr);
+    const noSynthCalls = fs.readFileSync(claudeCallsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(noSynthCalls.length, 2, 'synthesis=false must skip synthesis pass');
+    assert.equal(noSynthCalls.filter((c) => c.hasSynth).length, 0);
+
+    // REVIEW_GATE_NO_SHARD=1 disables planReviewShards() directly even without forceNoShard
+    process.env.REVIEW_GATE_NO_SHARD = '1';
+    try {
+      const noShardEnvPlan = planReviewShards({ changedFiles: ['src/a.js', 'src/b.js', 'src/c.js'], diffLength: 50_000 });
+      assert.equal(noShardEnvPlan.enabled, false);
+      assert.equal(noShardEnvPlan.strategy, 'single');
+    } finally {
+      delete process.env.REVIEW_GATE_NO_SHARD;
+    }
+
+    // OpenCode --dry-run with missing config falls back to DEFAULT_PARALLEL_CONFIG
+    const ocMissingCfg = path.join(dir, 'does-not-exist-opencode.json');
+    const ocMissingDry = spawnSync(
+      process.execPath,
+      [OPENCODE_HOOK, '--run', '--dry-run', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', env: cleanAccelEnv(dir, { OPENCODE_REVIEW_GATE_CONFIG: ocMissingCfg }) }
+    );
+    assert.equal(ocMissingDry.status, 0, ocMissingDry.stderr);
+    const ocMissingJson = JSON.parse(ocMissingDry.stdout);
+    assert.deepEqual(ocMissingJson.parallel, DEFAULT_PARALLEL_CONFIG);
+    assert.equal(ocMissingJson.accel.sharded, true);
+    assert.equal(ocMissingJson.accel.strategy, 'shard');
+
+    // Reserved keyword "parallel" in review-gate.json models falls back cleanly to "inherit"
+    const reservedCfg = path.join(dir, 'reserved-parallel-model.json');
+    fs.writeFileSync(reservedCfg, JSON.stringify({ enabled: true, models: ['parallel'] }));
+    const agyReserved = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--dry-run', '--cwd', repo, '--files', 'src/a.js'],
+      { encoding: 'utf8', env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: reservedCfg }) }
+    );
+    assert.equal(agyReserved.status, 2, 'Antigravity must reject "parallel" and fall back to tier "inherit" (invalid for --run)');
+    assert.match(agyReserved.stderr, /Invalid exact model for --run: "inherit"/);
+    for (const [hookPath, envKey] of [
+      [CLAUDE_HOOK, 'REVIEW_GATE_CONFIG'],
+      [CODEX_HOOK, 'REVIEW_GATE_CONFIG'],
+      [OPENCODE_HOOK, 'OPENCODE_REVIEW_GATE_CONFIG']
+    ]) {
+      const r = spawnSync(
+        process.execPath,
+        [hookPath, '--run', '--dry-run', '--cwd', repo, '--files', 'src/a.js'],
+        { encoding: 'utf8', env: cleanAccelEnv(dir, { [envKey]: reservedCfg }) }
+      );
+      assert.equal(r.status, 0, r.stderr);
+      const parsed = JSON.parse(r.stdout);
+      assert.deepEqual(parsed.models, ['inherit'], `${path.basename(hookPath)} must reject reserved word "parallel" as model`);
+    }
+
+    // Stop-hook parallel hints: auto shard, perspective, and REVIEW_GATE_NO_SHARD=1 suppression (Antigravity + Codex)
+    const agyTranscript = path.join(dir, 'agy-stop-parallel.jsonl');
+    fs.writeFileSync(agyTranscript, [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Edit 3 files' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', arguments: { Path: path.join(repo, 'src', 'a.js') } },
+          { name: 'edit_file', arguments: { Path: path.join(repo, 'src', 'b.js') } },
+          { name: 'edit_file', arguments: { Path: path.join(repo, 'src', 'c.js') } }
+        ]
+      })
+    ].join('\n'));
+    const agyTierCfg = path.join(dir, 'agy-tier-parallel.json');
+    fs.writeFileSync(agyTierCfg, JSON.stringify({ enabled: true, models: ['inherit'], parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3 } }));
+    const agyStopPayload = JSON.stringify({ stopReason: 'NO_TOOL_CALL', transcript_path: agyTranscript, cwd: repo });
+    const agyStopShard = spawnSync(process.execPath, [AGY_HOOK], {
+      encoding: 'utf8',
+      input: agyStopPayload,
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyTierCfg })
+    });
+    assert.equal(agyStopShard.status, 0, agyStopShard.stderr);
+    assert.match(JSON.parse(agyStopShard.stdout).reason, /đồng thời 3 `invoke_subagent`/);
+
+    const agyStopPersp = spawnSync(process.execPath, [AGY_HOOK], {
+      encoding: 'utf8',
+      input: agyStopPayload,
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyTierCfg, REVIEW_GATE_PARALLEL_MODE: 'perspective', REVIEW_GATE_MAX_WORKERS: '2' })
+    });
+    assert.equal(agyStopPersp.status, 0, agyStopPersp.stderr);
+    assert.match(JSON.parse(agyStopPersp.stdout).reason, /chế độ song song perspective.*đồng thời 2 `invoke_subagent`/);
+
+    const agyStopNoShard = spawnSync(process.execPath, [AGY_HOOK], {
+      encoding: 'utf8',
+      input: agyStopPayload,
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyTierCfg, REVIEW_GATE_NO_SHARD: '1' })
+    });
+    assert.equal(agyStopNoShard.status, 0, agyStopNoShard.stderr);
+    assert.doesNotMatch(JSON.parse(agyStopNoShard.stdout).reason, /chế độ song song/);
+
+    const codexTranscript = path.join(dir, 'codex-stop-parallel.jsonl');
+    fs.writeFileSync(codexTranscript, [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'Edit 3 files' } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', name: 'apply_patch', input: '*** Begin Patch\n*** Update File: src/a.js\n*** Update File: src/b.js\n*** Update File: src/c.js\n*** End Patch' } })
+    ].join('\n'));
+    const codexStopRes = spawnSync(process.execPath, [CODEX_HOOK], {
+      encoding: 'utf8',
+      input: JSON.stringify({ transcript_path: codexTranscript, cwd: repo }),
+      env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyTierCfg })
+    });
+    assert.equal(codexStopRes.status, 0, codexStopRes.stderr);
+    assert.match(JSON.parse(codexStopRes.stdout).reason, /đồng thời 3 `spawn_agent`/);
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     trashTempDir(dir);
   }
 });

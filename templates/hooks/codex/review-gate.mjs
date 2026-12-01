@@ -19,9 +19,24 @@ async function getAccel() {
   return _accelPromise;
 }
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_PARALLEL_CONFIG = Object.freeze({
+  enabled: true,
+  mode: 'auto',
+  maxWorkers: 3,
+  minFiles: 3,
+  minBytes: 25_000,
+  synthesis: true
+});
+const VALID_PARALLEL_MODES = new Set(['auto', 'shard', 'perspective']);
+const DEFAULT_CONFIG = {
+  enabled: true,
+  model: 'inherit',
+  models: ['inherit'],
+  cooldownMinutes: 30,
+  parallel: { ...DEFAULT_PARALLEL_CONFIG }
+};
 const DEFAULT_COOLDOWN_MINUTES = 30;
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -171,12 +186,29 @@ function getConfigModels(config) {
   return m ? [m] : [DEFAULT_CONFIG.model];
 }
 
+function normalizeParallelConfigLocal(raw) {
+  if (raw === false) return { ...DEFAULT_PARALLEL_CONFIG, enabled: false };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_PARALLEL_CONFIG };
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PARALLEL_CONFIG.enabled;
+  const rawMode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+  const mode = VALID_PARALLEL_MODES.has(rawMode) ? rawMode : DEFAULT_PARALLEL_CONFIG.mode;
+  const rawMax = Number(raw.maxWorkers);
+  const maxWorkers = Number.isInteger(rawMax) && rawMax >= 1 ? Math.min(5, rawMax) : DEFAULT_PARALLEL_CONFIG.maxWorkers;
+  const rawMinFiles = Number(raw.minFiles);
+  const minFiles = Number.isInteger(rawMinFiles) && rawMinFiles >= 2 ? Math.min(50, rawMinFiles) : DEFAULT_PARALLEL_CONFIG.minFiles;
+  const rawMinBytes = Number(raw.minBytes);
+  const minBytes = Number.isFinite(rawMinBytes) && rawMinBytes >= 1000 ? Math.min(500_000, Math.round(rawMinBytes)) : DEFAULT_PARALLEL_CONFIG.minBytes;
+  const synthesis = typeof raw.synthesis === 'boolean' ? raw.synthesis : DEFAULT_PARALLEL_CONFIG.synthesis;
+  return { enabled, mode, maxWorkers, minFiles, minBytes, synthesis };
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
+    const parallel = normalizeParallelConfigLocal(parsed.parallel);
     let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
     if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
       const n = Number(parsed.cooldownMinutes);
@@ -201,9 +233,9 @@ function loadConfig() {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes };
+    return { enabled, model: models[0], models, cooldownMinutes, parallel };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
   }
 }
 
@@ -2068,7 +2100,8 @@ async function runCliReview(opts) {
     diffLength: (changes.text || '').length,
     forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
     isContinue: Boolean(prevSessionId),
-    isIncremental: incrementalPlan.mode === 'incremental'
+    isIncremental: incrementalPlan.mode === 'incremental',
+    parallelConfig: cfg.parallel
   });
   const keepMcp = process.env.REVIEW_GATE_KEEP_MCP === '1' || process.env.REVIEW_GATE_KEEP_MCP === 'true';
   const mcpDisableArgs = keepMcp ? [] : accel.getCodexDisableMcpArgs();
@@ -2087,6 +2120,7 @@ async function runCliReview(opts) {
       models: candidateModels,
       skippedModels: modelPlan.skipped,
       cooldownMinutes: cfg.cooldownMinutes,
+      parallel: cfg.parallel,
       sandbox: 'read-only',
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -2111,7 +2145,9 @@ async function runCliReview(opts) {
         precheckWarnings: prechecks?.warnings?.length || 0,
         precheckFailures: prechecks?.failures?.length || 0,
         sharded: shardPlan.enabled,
+        strategy: shardPlan.strategy || 'single',
         shardCount: shardPlan.shards.length,
+        synthesis: shardPlan.synthesis !== false,
         continueSessionId: prevSessionId || null,
         mcpDisableArgsCount: mcpDisableArgs.length
       },
@@ -2216,45 +2252,54 @@ async function runCliReview(opts) {
     };
 
     if (shardPlan.enabled) {
-      if (!quiet) {
-        process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
-      }
       const shardQueue = [...shardPlan.shards];
       const shardOutputs = new Array(shardPlan.shards.length);
-      const concurrency = Math.min(3, shardQueue.length);
+      const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
+      if (!quiet) {
+        process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+      }
       const workers = Array.from({ length: concurrency }, async () => {
         while (shardQueue.length > 0) {
           const shard = shardQueue.shift();
           if (!shard) break;
           const shardIdx = shardPlan.shards.indexOf(shard);
-          const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
-          const shardChanges = collectChanges({
-            cwd: effectiveCwd,
-            files: shardRealFiles,
-            maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS,
-            accel
-          });
-          if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
-          const shardPrepacked = accel.collectPrepackedContext({
-            cwd: effectiveCwd,
-            gitRoot: shardChanges.gitRoot,
-            changedFiles: shardChanges.changedFiles,
-            fileMap: shardChanges.changedFileMap,
-            repoFilesList: shardChanges.allRepoFiles,
-            skipRelSet: new Set(shardChanges.inlineFullFiles || [])
-          });
-          const shardPrechecks = runPrechecks
-            ? accel.runLocalStaticPrechecks({
-                cwd: effectiveCwd,
-                gitRoot: shardChanges.gitRoot,
-                files: shardChanges.changedFiles,
-                fileMap: shardChanges.changedFileMap,
-                diffText: shardChanges.rawDiffText
-              })
-            : null;
+          const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
+          let shardChanges = changes;
+          let shardPrepacked = prepackedContext;
+          let shardPrechecks = prechecks;
+          if (!isPerspective) {
+            const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
+            shardChanges = collectChanges({
+              cwd: effectiveCwd,
+              files: shardRealFiles,
+              maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS,
+              accel
+            });
+            if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+            shardPrepacked = accel.collectPrepackedContext({
+              cwd: effectiveCwd,
+              gitRoot: shardChanges.gitRoot,
+              changedFiles: shardChanges.changedFiles,
+              fileMap: shardChanges.changedFileMap,
+              repoFilesList: shardChanges.allRepoFiles,
+              skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+            });
+            shardPrechecks = runPrechecks
+              ? accel.runLocalStaticPrechecks({
+                  cwd: effectiveCwd,
+                  gitRoot: shardChanges.gitRoot,
+                  files: shardChanges.changedFiles,
+                  fileMap: shardChanges.changedFileMap,
+                  diffText: shardChanges.rawDiffText
+                })
+              : null;
+          }
+          const workerScopeNote = isPerspective
+            ? `[Perspective ${shard.id}: ${shard.label}]\n${shard.focus || ''}`
+            : `[Shard ${shard.id}: ${shard.label}]`;
           const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
             userRequest,
-            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}[Shard ${shard.id}: ${shard.label}]`,
+            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
             promptTemplate,
             prechecks: shardPrechecks,
             incrementalPlan,
@@ -2279,14 +2324,15 @@ async function runCliReview(opts) {
 
       const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
-      if (okShards.length === shardOutputs.length && okShards.length > 1) {
+      if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
         const synthPrompt = accel.buildSynthesisPrompt({
           allChangedFiles: changes.changedFiles,
           shardReports: okShards,
           userRequest,
           taskNotes,
           prechecks,
-          promptTemplate
+          promptTemplate,
+          strategy: shardPlan.strategy || 'shard'
         });
         synthRes = await runSingleCodexPass(synthPrompt, { passPatchPath: null });
       }
@@ -3287,11 +3333,36 @@ async function main() {
         ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
         : '';
       const modelHint = activePrimary === 'inherit' ? 'model mặc định (`inherit`)' : `\`model: "${activePrimary}"\`${fallbackNote}`;
+      const baseParallel = config.parallel || DEFAULT_PARALLEL_CONFIG;
+      const envParallel = String(process.env.REVIEW_GATE_PARALLEL ?? '').trim().toLowerCase();
+      const envNoShard = String(process.env.REVIEW_GATE_NO_SHARD ?? '').trim().toLowerCase();
+      const envDisabled = process.env.REVIEW_GATE_SHARD === '0' || envNoShard === '1' || envNoShard === 'true' || envParallel === '0' || envParallel === 'false';
+      const envEnabled = envParallel === '1' || envParallel === 'true';
+      const effParallelEnabled = envDisabled ? false : (envEnabled ? true : baseParallel.enabled);
+      const envMode = String(process.env.REVIEW_GATE_PARALLEL_MODE ?? '').trim().toLowerCase();
+      const effParallelMode = VALID_PARALLEL_MODES.has(envMode) ? envMode : baseParallel.mode;
+      const envMaxW = Number(process.env.REVIEW_GATE_MAX_WORKERS);
+      const effMaxWorkers = Number.isInteger(envMaxW) && envMaxW >= 1 ? Math.min(5, envMaxW) : baseParallel.maxWorkers;
+      const envMinF = Number(process.env.REVIEW_GATE_SHARD_MIN_FILES);
+      const effMinFiles = Number.isInteger(envMinF) && envMinF >= 1 ? Math.min(50, envMinF) : baseParallel.minFiles;
+      let parallelSpawnHint = '';
+      if (effParallelEnabled && effMaxWorkers >= 2 && analysis.files.length >= effMinFiles) {
+        if (effParallelMode === 'perspective') {
+          const pw = Math.min(effMaxWorkers, 3);
+          const angles = pw >= 3 ? 'Correctness & Spec, Security & Integration, Reliability & Edge Cases' : 'Correctness & Spec, Security & Integration';
+          parallelSpawnHint = ` (chế độ song song perspective đang bật: hãy gọi đồng thời ${pw} \`spawn_agent\` trong CÙNG 1 lượt theo các góc nhìn chuyên biệt [${angles}], rồi tổng hợp và loại trùng trước khi kết luận; dùng \`/advisor parallel off\` để tắt)`;
+        } else {
+          const sw = Math.min(effMaxWorkers, analysis.files.length);
+          if (sw >= 2) {
+            parallelSpawnHint = ` (chế độ song song đang bật: hãy gọi đồng thời ${sw} \`spawn_agent\` trong CÙNG 1 lượt chia theo nhóm file/module, rồi tổng hợp đối chiếu cross-module trước khi kết luận; dùng \`/advisor parallel off\` để tắt)`;
+          }
+        }
+      }
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
-          `Hãy gọi \`spawn_agent\` (chế độ chỉ đọc \`advisor-readonly\` hoặc \`explorer\`, ${modelHint}, có thể đổi qua \`/advisor\`) — hoặc chạy \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat/thinking ra \`stderr\`) — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`,
+          `Hãy gọi \`spawn_agent\` (chế độ chỉ đọc \`advisor-readonly\` hoặc \`explorer\`, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelSpawnHint} — hoặc chạy \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat/thinking ra \`stderr\`) — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`,
           '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;',
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',

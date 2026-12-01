@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|<model>[,<fallback>...]|on|off|unlock|status] to switch reviewer model, manage cooldowns, or toggle review-gate.
+description: Configure or inspect the Independent Reviewer (review-gate) model, parallel mode, and enabled state. Use when the user runs /advisor [inherit|<model>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [workers]|on|off|unlock|status] to switch reviewer model, toggle parallel multi-worker reviews, manage cooldowns, or toggle review-gate.
 ---
 
 # /advisor — Configure Independent Reviewer (`review-gate`)
@@ -13,29 +13,32 @@ Manage the Independent Reviewer (`review-gate`) configuration stored at `~/.omp/
 - `enabled`: `true` | `false` (default: `true`)
 - `models`: optional ordered array of fallback models. Backward-compatible with single `model`. When a review task fails or hits quota/rate-limit, that model is locked in cache (`model-cooldown-omp.json`) for `cooldownMinutes` (default: `30`) and review-gate automatically falls back to the next model.
 - `cooldownMinutes`: number of minutes to lock a failed/rate-limited model before retrying (default: `30`; `0` disables cooldown).
+- `parallel`: multi-worker parallel review settings (default: `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`): controls spawning parallel `advisor-readonly` `task` subagents when changed files reach `minFiles`.
 - Execution policy: Independent Reviewer / Advisor operates in strict read-only mode (unlimited dependency-tracing file reads, bug + spec compliance review, `[Critical]`/`[High]`/`[Medium]` findings; never edits files or runs commands/tests).
 - Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
 
 ## Behavior by Argument
 
-Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "models": ["inherit"], "cooldownMinutes": 30}`):
+Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "models": ["inherit"], "cooldownMinutes": 30, "parallel": {"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}}`):
 
 1. **No argument or `status`**:
    - Do not modify the file.
-   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-omp.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-omp.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-omp.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `<model>`, comma-separated list, `on`, `off`, `unlock`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-omp.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-omp.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-omp.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `<model>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `on`, `off`, `unlock`).
 2. **`on` or `enable`**:
-   - Set `enabled: true` (preserve existing `models`/`model` and `cooldownMinutes`).
+   - Set `enabled: true` (preserve existing `models`/`model`, `cooldownMinutes`, and `parallel`).
    - Write the updated JSON back and confirm.
 3. **`off` or `disable`**:
-   - Set `enabled: false` (preserve existing `models`/`model` and `cooldownMinutes`).
+   - Set `enabled: false` (preserve existing `models`/`model`, `cooldownMinutes`, and `parallel`).
    - Write the updated JSON back and confirm.
-4. **`unlock`** (case-insensitive):
+4. **`parallel <on|off|auto|shard|perspective> [maxWorkers]`** (case-insensitive):
+   - Start from existing `parallel` (or defaults). Support `parallel on|enable`, `parallel off|disable`, and `parallel auto|shard|perspective [1..5]`. Preserve `enabled`, `models`, and `cooldownMinutes`. Write back and confirm.
+5. **`unlock`** (case-insensitive):
    - Do not modify `review-gate.json`.
    - Resolve the cooldown file the same way as `status` (`REVIEW_GATE_COOLDOWN_FILE` override first, otherwise `%LOCALAPPDATA%\review-gate\model-cooldown-omp.json` on Windows or `$XDG_CACHE_HOME` / `~/.cache/review-gate/model-cooldown-omp.json` on macOS/Linux), write `{}` to it, and confirm cooldowns are cleared.
-5. **Any valid model name or comma-separated list (`inherit` or non-empty model strings without spaces, excluding reserved keywords `status`/`on`/`enable`/`off`/`disable`/`help`/`unlock`)**:
+6. **Any valid model name or comma-separated list (`inherit` or non-empty model strings without spaces, excluding reserved keywords `status`/`on`/`enable`/`off`/`disable`/`help`/`unlock`/`parallel`)**:
    - Split on `,`, trim each segment, and fail closed if any segment is empty (e.g. `a,,b` or trailing `,`), contains spaces, is a reserved keyword, or is duplicated.
-   - If a comma-separated list was provided, set `models` to that validated list; if a single model was provided and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled` and `cooldownMinutes`.
+   - If a comma-separated list was provided, set `models` to that validated list; if a single model was provided and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled`, `cooldownMinutes`, and `parallel`.
    - Write the updated JSON back and confirm.
-6. **Invalid argument (contains spaces, empty segments, or empty)**:
+7. **Invalid argument (contains spaces, empty segments, or empty)**:
    - Do not modify `review-gate.json`.
-   - Show usage: `/advisor [inherit|<model>[,<fallback>...]|on|off|unlock|status]`.
+   - Show usage: `/advisor [inherit|<model>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [1..5]|on|off|unlock|status]`.

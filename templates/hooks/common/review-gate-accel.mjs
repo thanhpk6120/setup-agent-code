@@ -19,9 +19,19 @@ const MAX_HASH_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_PREPACK_FILE_BYTES = 16 * 1024;
 const MAX_IMPORT_SCAN_BYTES = 128 * 1024;
 const DEFAULT_MAX_BUNDLE_CHARS = 120_000;
-const DEFAULT_SHARD_MIN_FILES = 6;
-const DEFAULT_SHARD_MIN_BYTES = 80_000;
-const MAX_SHARDS = 3;
+const DEFAULT_SHARD_MIN_FILES = 3;
+const DEFAULT_SHARD_MIN_BYTES = 25_000;
+const DEFAULT_MAX_WORKERS = 3;
+const MAX_PARALLEL_WORKERS = 5;
+const VALID_PARALLEL_MODES = new Set(['auto', 'shard', 'perspective']);
+export const DEFAULT_PARALLEL_CONFIG = Object.freeze({
+  enabled: true,
+  mode: 'auto',
+  maxWorkers: DEFAULT_MAX_WORKERS,
+  minFiles: DEFAULT_SHARD_MIN_FILES,
+  minBytes: DEFAULT_SHARD_MIN_BYTES,
+  synthesis: true
+});
 const PRECHECK_MAX_FILES = 50;
 const PRECHECK_BUDGET_MS = 900;
 export const DEFAULT_STALL_TIMEOUT_MS = 300_000;
@@ -1244,26 +1254,54 @@ export function buildDeterministicReviewPrompt(changes, {
   return [...staticParts, '', ...semiStaticParts, ...dynamicParts].filter((s) => s !== undefined).join('\n');
 }
 
-// ---------------------------------------------------------------- Pillar 5: Parallel Sharded Review
-export function planReviewShards({
-  changedFiles = [],
-  diffLength = 0,
-  forceNoShard = false,
-  isContinue = false,
-  isIncremental = false
-} = {}) {
-  if (forceNoShard || isContinue || isIncremental || process.env.REVIEW_GATE_SHARD === '0') {
-    return { enabled: false, shards: [] };
+// ---------------------------------------------------------------- Pillar 5: Parallel Multi-Worker Review (Shard + Perspective)
+const REVIEW_PERSPECTIVES = Object.freeze([
+  {
+    id: 'perspective-1',
+    label: 'Correctness & Spec',
+    focus: 'Focus on business logic correctness, control/data flow bugs, edge cases, error handling, state transitions, and strict compliance with the ORIGINAL USER REQUEST. Still report any [Critical]/[High] security or integration issue you spot.'
+  },
+  {
+    id: 'perspective-2',
+    label: 'Security & Integration',
+    focus: 'Focus on security/safety vulnerabilities (injection, path/symlink traversal, auth, secrets, hard deletes), caller/consumer contracts, shared schemas/manifests/configs, and cross-file regressions. Still report any [Critical]/[High] logic bug you spot.'
+  },
+  {
+    id: 'perspective-3',
+    label: 'Reliability & Edge Cases',
+    focus: 'Focus on concurrency/race conditions, timeouts/stalls, resource cleanup, cross-platform (Windows/POSIX) compatibility, boundary inputs, and missing or broken test coverage. Still report any [Critical]/[High] bug you spot.'
   }
-  const minFiles = Number(process.env.REVIEW_GATE_SHARD_MIN_FILES) || DEFAULT_SHARD_MIN_FILES;
-  const minBytes = Number(process.env.REVIEW_GATE_SHARD_MIN_BYTES) || DEFAULT_SHARD_MIN_BYTES;
-  const list = [...new Set((changedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
-  if (list.length <= minFiles && diffLength <= minBytes) {
-    return { enabled: false, shards: [] };
-  }
+]);
 
+export function normalizeParallelConfig(raw) {
+  if (raw === false) {
+    return { ...DEFAULT_PARALLEL_CONFIG, enabled: false };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_PARALLEL_CONFIG };
+  }
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PARALLEL_CONFIG.enabled;
+  const rawMode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+  const mode = VALID_PARALLEL_MODES.has(rawMode) ? rawMode : DEFAULT_PARALLEL_CONFIG.mode;
+  const rawMaxWorkers = Number(raw.maxWorkers);
+  const maxWorkers = Number.isInteger(rawMaxWorkers) && rawMaxWorkers >= 1
+    ? Math.min(MAX_PARALLEL_WORKERS, rawMaxWorkers)
+    : DEFAULT_PARALLEL_CONFIG.maxWorkers;
+  const rawMinFiles = Number(raw.minFiles);
+  const minFiles = Number.isInteger(rawMinFiles) && rawMinFiles >= 2
+    ? Math.min(50, rawMinFiles)
+    : DEFAULT_PARALLEL_CONFIG.minFiles;
+  const rawMinBytes = Number(raw.minBytes);
+  const minBytes = Number.isFinite(rawMinBytes) && rawMinBytes >= 1000
+    ? Math.min(500_000, Math.round(rawMinBytes))
+    : DEFAULT_PARALLEL_CONFIG.minBytes;
+  const synthesis = typeof raw.synthesis === 'boolean' ? raw.synthesis : DEFAULT_PARALLEL_CONFIG.synthesis;
+  return { enabled, mode, maxWorkers, minFiles, minBytes, synthesis };
+}
+
+function groupFilesForSharding(files) {
   const byTopDir = new Map();
-  for (const f of list) {
+  for (const f of files) {
     let group;
     if (path.posix.isAbsolute(f) || /^[A-Za-z]:\//.test(f)) {
       group = path.posix.dirname(f) || '(root)';
@@ -1274,42 +1312,188 @@ export function planReviewShards({
     if (!byTopDir.has(group)) byTopDir.set(group, []);
     byTopDir.get(group).push(f);
   }
-  if (byTopDir.size < 2) {
-    return { enabled: false, shards: [] };
-  }
+  if (byTopDir.size >= 2) return byTopDir;
 
-  const buckets = Array.from({ length: Math.min(MAX_SHARDS, byTopDir.size) }, () => ({
-    groups: [],
-    files: []
-  }));
-  const sortedGroups = [...byTopDir.entries()].sort((a, b) => b[1].length - a[1].length);
-  for (const [group, files] of sortedGroups) {
-    buckets.sort((a, b) => a.files.length - b.files.length);
-    buckets[0].groups.push(group);
-    buckets[0].files.push(...files);
+  // Fallback 1: split by deeper subdirectory (2 levels) when all files share one top-level dir
+  const bySubDir = new Map();
+  for (const f of files) {
+    const parts = f.split('/').filter(Boolean);
+    const group = parts.length >= 3 ? `${parts[0]}/${parts[1]}` : (path.posix.dirname(f) || '(root)');
+    if (!bySubDir.has(group)) bySubDir.set(group, []);
+    bySubDir.get(group).push(f);
   }
+  if (bySubDir.size >= 2) return bySubDir;
 
-  return {
-    enabled: true,
-    shards: buckets
-      .filter((b) => b.files.length > 0)
-      .map((b, idx) => ({ id: `shard-${idx + 1}`, label: b.groups.join(', '), files: b.files }))
-  };
+  // Fallback 2: split by full parent directory to preserve module boundaries deeper than 2 levels
+  const byFullDir = new Map();
+  for (const f of files) {
+    const group = path.posix.dirname(f) || '(root)';
+    if (!byFullDir.has(group)) byFullDir.set(group, []);
+    byFullDir.get(group).push(f);
+  }
+  if (byFullDir.size >= 2) return byFullDir;
+
+  // Fallback 3: all changed files live in the same directory -> key by full normalized path (never basename)
+  const byFile = new Map();
+  for (const f of files) {
+    byFile.set(f, [f]);
+  }
+  return byFile;
 }
 
-export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], userRequest = '', taskNotes = '', prechecks = null, promptTemplate = null } = {}) {
+function buildFileShards(files, maxWorkers, fileWeights = null) {
+  const grouped = groupFilesForSharding(files);
+  if (grouped.size < 2) return [];
+
+  const getWeight = (f) => {
+    const w = fileWeights && typeof fileWeights === 'object' ? Number(fileWeights[f]) : 0;
+    return Number.isFinite(w) && w > 0 ? w : 1;
+  };
+  const bucketCount = Math.min(maxWorkers, grouped.size);
+  const buckets = Array.from({ length: bucketCount }, () => ({
+    groups: [],
+    files: [],
+    weight: 0
+  }));
+  const sortedGroups = [...grouped.entries()]
+    .map(([group, groupFiles]) => ({
+      group,
+      files: groupFiles,
+      weight: groupFiles.reduce((sum, f) => sum + getWeight(f), 0)
+    }))
+    .sort((a, b) => (b.weight - a.weight) || (b.files.length - a.files.length));
+
+  for (const entry of sortedGroups) {
+    buckets.sort((a, b) => (a.weight - b.weight) || (a.files.length - b.files.length));
+    buckets[0].groups.push(entry.group);
+    buckets[0].files.push(...entry.files);
+    buckets[0].weight += entry.weight;
+  }
+
+  return buckets
+    .filter((b) => b.files.length > 0)
+    .map((b, idx) => ({
+      id: `shard-${idx + 1}`,
+      label: b.groups.length <= 3 ? b.groups.join(', ') : `${b.groups.slice(0, 2).join(', ')} +${b.groups.length - 2}`,
+      files: b.files,
+      focus: null
+    }));
+}
+
+function buildPerspectiveShards(files, maxWorkers, diffLength, minBytes, forcedPerspective = false) {
+  const desiredCount = forcedPerspective
+    ? Math.min(maxWorkers, REVIEW_PERSPECTIVES.length)
+    : (diffLength >= minBytes * 2 ? Math.min(maxWorkers, REVIEW_PERSPECTIVES.length) : Math.min(maxWorkers, 2));
+  if (desiredCount < 2) return [];
+  return REVIEW_PERSPECTIVES.slice(0, desiredCount).map((p) => ({
+    id: p.id,
+    label: p.label,
+    files: [...files],
+    focus: p.focus
+  }));
+}
+
+export function planReviewShards({
+  changedFiles = [],
+  diffLength = 0,
+  fileWeights = null,
+  forceNoShard = false,
+  isContinue = false,
+  isIncremental = false,
+  parallelConfig = null
+} = {}) {
+  const cfg = normalizeParallelConfig(parallelConfig);
+  const envParallel = String(process.env.REVIEW_GATE_PARALLEL ?? '').trim().toLowerCase();
+  const envNoShard = String(process.env.REVIEW_GATE_NO_SHARD ?? '').trim().toLowerCase();
+  const envEnabledOverride = envParallel === '1' || envParallel === 'true';
+  const envDisabled = process.env.REVIEW_GATE_SHARD === '0' || envNoShard === '1' || envNoShard === 'true' || envParallel === '0' || envParallel === 'false';
+  const effectiveEnabled = envDisabled ? false : (envEnabledOverride ? true : cfg.enabled);
+  const disabled = forceNoShard || isContinue || isIncremental || !effectiveEnabled;
+
+  const envSynth = String(process.env.REVIEW_GATE_PARALLEL_SYNTHESIS ?? '').trim().toLowerCase();
+  const synthesis = envSynth === '0' || envSynth === 'false'
+    ? false
+    : (envSynth === '1' || envSynth === 'true' ? true : cfg.synthesis);
+
+  if (disabled) {
+    return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+  }
+
+  const envMode = String(process.env.REVIEW_GATE_PARALLEL_MODE ?? '').trim().toLowerCase();
+  const mode = VALID_PARALLEL_MODES.has(envMode) ? envMode : cfg.mode;
+
+  const envMaxWorkers = Number(process.env.REVIEW_GATE_MAX_WORKERS);
+  const maxWorkers = Number.isInteger(envMaxWorkers) && envMaxWorkers >= 1
+    ? Math.min(MAX_PARALLEL_WORKERS, envMaxWorkers)
+    : cfg.maxWorkers;
+  if (maxWorkers < 2) {
+    return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+  }
+
+  const envMinFiles = Number(process.env.REVIEW_GATE_SHARD_MIN_FILES);
+  const minFiles = Number.isInteger(envMinFiles) && envMinFiles >= 1 ? Math.min(50, envMinFiles) : cfg.minFiles;
+  const envMinBytes = Number(process.env.REVIEW_GATE_SHARD_MIN_BYTES);
+  const minBytes = Number.isFinite(envMinBytes) && envMinBytes >= 1 ? Math.min(500_000, Math.round(envMinBytes)) : cfg.minBytes;
+
+  const list = [...new Set((changedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
+  if (list.length === 0) {
+    return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+  }
+
+  if (mode === 'perspective') {
+    if (diffLength < minBytes && list.length < minFiles) {
+      return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+    }
+    const shards = buildPerspectiveShards(list, maxWorkers, diffLength, minBytes, true);
+    if (shards.length < 2) {
+      return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+    }
+    return { enabled: true, strategy: 'perspective', maxWorkers, synthesis, shards };
+  }
+
+  if (mode === 'shard') {
+    if (list.length < 2 || (list.length < minFiles && diffLength < minBytes)) {
+      return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+    }
+    const shards = buildFileShards(list, maxWorkers, fileWeights);
+    if (shards.length < 2) {
+      return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+    }
+    return { enabled: true, strategy: 'shard', maxWorkers, synthesis, shards };
+  }
+
+  // mode === 'auto': prefer file/module sharding when multiple files qualify; use perspective splitting for 1-file large diffs
+  if (list.length >= 2 && (list.length >= minFiles || diffLength >= minBytes)) {
+    const shards = buildFileShards(list, maxWorkers, fileWeights);
+    if (shards.length >= 2) {
+      return { enabled: true, strategy: 'shard', maxWorkers, synthesis, shards };
+    }
+  }
+  if (diffLength >= minBytes && list.length >= 1) {
+    const shards = buildPerspectiveShards(list, maxWorkers, diffLength, minBytes, false);
+    if (shards.length >= 2) {
+      return { enabled: true, strategy: 'perspective', maxWorkers, synthesis, shards };
+    }
+  }
+  return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+}
+
+export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], userRequest = '', taskNotes = '', prechecks = null, promptTemplate = null, strategy = 'shard' } = {}) {
   const shardBlocks = shardReports.map((s) => `--- ${s.id} (${s.label}: ${s.files.join(', ')}) ---\n${s.text}`).join('\n\n');
+  const strategyIntro = strategy === 'perspective'
+    ? 'Multiple specialized review perspectives inspected the same change set in parallel below. Deduplicate overlapping findings, verify any conflicting claims read-only against the code if needed, and ensure 100% bug + spec coverage.'
+    : 'Multiple module shards were reviewed in parallel below. Inspect cross-module contracts, shared schemas/types, and deduplicate findings.';
   return [
     'Independent Reviewer (Cross-Cutting Synthesis Pass):',
     'STRICT READ-ONLY MODE: Inspect files read-only if needed; NEVER edit/create/delete files, NEVER run commands, NEVER call MCP/web tools, NEVER spawn subagents.',
-    'Multiple module shards were reviewed in parallel below. Inspect cross-module contracts, shared schemas/types, and deduplicate findings.',
-    'If all shards are clean and no cross-cutting issue exists, reply with exactly `OK — no issues`. Otherwise output the consolidated `[Critical]`/`[High]`/`[Medium]` list with exact `file:line`.',
+    strategyIntro,
+    'If all workers are clean and no cross-cutting issue exists, reply with exactly `OK — no issues`. Otherwise output the consolidated `[Critical]`/`[High]`/`[Medium]` list with exact `file:line`.',
     promptTemplate?.text ? `=== REVIEW CRITERIA ===\n${promptTemplate.text}` : '',
     userRequest ? `=== ORIGINAL USER REQUEST ===\n${userRequest}` : '',
     taskNotes ? `=== REVIEW SCOPE / TASK NOTES ===\n${taskNotes}` : '',
     prechecks?.summaryText ? `=== LOCAL STATIC PRE-CHECKS ===\n${prechecks.summaryText}` : '',
     `=== ALL CHANGED FILES ===\n${allChangedFiles.join('\n')}`,
-    `=== SHARD REPORTS ===\n${shardBlocks}`
+    `=== WORKER REPORTS ===\n${shardBlocks}`
   ].filter(Boolean).join('\n\n');
 }
 
@@ -1355,9 +1539,16 @@ const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resour
 export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', validateModel = null, normalizeModel = null } = {}) {
   const fallbackModel = String(defaultModel || 'inherit');
   if (!parsed || typeof parsed !== 'object') {
-    return { enabled: true, model: fallbackModel, models: [fallbackModel], cooldownMinutes: DEFAULT_COOLDOWN_MINUTES };
+    return {
+      enabled: true,
+      model: fallbackModel,
+      models: [fallbackModel],
+      cooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
+      parallel: { ...DEFAULT_PARALLEL_CONFIG }
+    };
   }
   const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : true;
+  const parallel = normalizeParallelConfig(parsed.parallel);
   const rawCooldown = parsed.cooldownMinutes;
   let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
   if (rawCooldown !== undefined && rawCooldown !== null && rawCooldown !== '') {
@@ -1393,7 +1584,7 @@ export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', va
   if (models.length === 0) {
     models.push(fallbackModel);
   }
-  return { enabled, model: models[0], models, cooldownMinutes };
+  return { enabled, model: models[0], models, cooldownMinutes, parallel };
 }
 
 export function getModelCooldownPath(runner = 'default') {

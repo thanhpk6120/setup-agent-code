@@ -31,7 +31,7 @@ Tài liệu này tổng hợp đầy đủ các **Slash Commands (TUI)**, **Exec
 | Đổi model cho **1 lượt duy nhất** không đổi mặc định | `/model <model> <prompt>` | Đổi mặc định thì dùng `/model` không tham số |
 | Chỉnh độ sâu suy luận (tốc độ vs độ kỹ) | `/effort [low\|medium\|high\|xhigh\|max]` | Không áp dụng cho model cố định effort (như Orchestrator) |
 | Kiểm tra hạn mức / credit còn lại | `/usage` (`/quota`), `/credits` | `/usage` làm mới quota theo nhóm model |
-| Cấu hình model riêng cho Review Gate (custom skill của repo này) | `/advisor [tier\|<model-id>\|on\|off\|status]` | Lưu vào `~/.gemini/antigravity-cli/review-gate.json` |
+| Cấu hình model, chế độ song song & bật/tắt Review Gate (custom skill của repo này) | `/advisor [tier\|<model>[,<fallback>]\|parallel <on\|off\|auto\|shard\|perspective>\|on\|off\|unlock\|status]` | Lưu vào `~/.gemini/antigravity-cli/review-gate.json` (xem [docs/review-gate.md](review-gate.md)) |
 
 ---
 
@@ -181,8 +181,8 @@ Gõ `/` trong ô nhập lệnh của `agy` để mở menu gợi ý (gõ tiếp 
   - **Chức năng:** Mở trình quản lý MCP server để xem trạng thái kết nối, số lượng tool hoặc bật/tắt server cho gọn context.
 - **`/plugin [list|install|uninstall|enable|disable]`** *(Alias: `/plugins`)*
   - **Chức năng:** Mở Marketplace / quản lý plugin đóng gói sẵn (skills, MCP, subagents, rules, hooks).
-- **`/advisor [inherit|flash_lite|flash|pro|<model-id>|on|off|status]`** *(Custom skill của bộ cài `setup-agent-code`)*
-  - **Chức năng:** Cấu hình model hoặc bật/tắt Stop hook `review-gate` (lưu tại `~/.gemini/antigravity-cli/review-gate.json`). Exact model ID chạy qua `--agent advisor-readonly` + `--settings` chỉ đọc nghiêm ngặt, tự nạp tiêu chí review tùy biến tại `~/.gemini/antigravity-cli/review-prompt.md`, đóng gói ngữ cảnh qua file tạm `--packet` (gom yêu cầu user đa lượt + danh sách file sửa, hỗ trợ `--task-file`, tự dọn vào Recycle Bin sau khi chạy), inline budget `250 KB` / patch `10 MB` / index `2,000` file ưu tiên thư mục đang sửa / user request `16 KB`, đọc không giới hạn file phụ thuộc, timeout 30 phút (`1800s`), đồng thời stream heartbeat `15s` + bước đọc/thinking theo thời gian thực ra `stderr` (tùy chỉnh qua `REVIEW_GATE_HEARTBEAT_MS` / `REVIEW_GATE_QUIET=1`).
+- **`/advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [1..5]|on|off|unlock|status]`** *(Custom skill của bộ cài `setup-agent-code`)*
+  - **Chức năng:** Cấu hình model (hỗ trợ danh sách fallback + tự động khóa cooldown 30 phút khi lỗi/hết quota), bật/tắt chế độ **chạy nhiều worker/subagent song song** (`parallel.enabled: true`, `mode: "auto"` mặc định — tự chọn `shard` theo file/module hoặc `perspective` cho file đơn lớn + pass Cross-Cutting Synthesis fail-closed), hoặc bật/tắt Stop hook `review-gate` (lưu tại `~/.gemini/antigravity-cli/review-gate.json`; chi tiết xem [docs/review-gate.md](review-gate.md)). Exact model ID chạy qua `--agent advisor-readonly` + `--settings` chỉ đọc nghiêm ngặt, tự nạp tiêu chí review tùy biến tại `~/.gemini/antigravity-cli/review-prompt.md`, đóng gói ngữ cảnh qua file tạm `--packet`, inline budget `250 KB` / patch `10 MB` / index `2,000` file, đọc không giới hạn file phụ thuộc, timeout 30 phút (`1800s`), stream heartbeat `15s` + tiến độ đọc/thinking ra `stderr`.
 
 ### G. Cấu hình CLI, Model & Tài khoản
 

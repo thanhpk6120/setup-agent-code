@@ -7,9 +7,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Plugin } from '@opencode/plugin';
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_PARALLEL_CONFIG = Object.freeze({
+  enabled: true,
+  mode: 'auto',
+  maxWorkers: 3,
+  minFiles: 3,
+  minBytes: 25_000,
+  synthesis: true
+});
+const VALID_PARALLEL_MODES = new Set(['auto', 'shard', 'perspective']);
+const DEFAULT_CONFIG = {
+  enabled: true,
+  model: 'inherit',
+  models: ['inherit'],
+  cooldownMinutes: 30,
+  parallel: { ...DEFAULT_PARALLEL_CONFIG }
+};
 const DEFAULT_COOLDOWN_MINUTES = 30;
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch']);
 const REVIEW_TOOLS = new Set(['task', 'agent', 'subagent']);
@@ -383,12 +398,29 @@ function writeReviewRequestPacket({ cwd = '', files = [] } = {}) {
   }
 }
 
+function normalizeParallelConfigLocal(raw) {
+  if (raw === false) return { ...DEFAULT_PARALLEL_CONFIG, enabled: false };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...DEFAULT_PARALLEL_CONFIG };
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_PARALLEL_CONFIG.enabled;
+  const rawMode = typeof raw.mode === 'string' ? raw.mode.trim().toLowerCase() : '';
+  const mode = VALID_PARALLEL_MODES.has(rawMode) ? rawMode : DEFAULT_PARALLEL_CONFIG.mode;
+  const rawMax = Number(raw.maxWorkers);
+  const maxWorkers = Number.isInteger(rawMax) && rawMax >= 1 ? Math.min(5, rawMax) : DEFAULT_PARALLEL_CONFIG.maxWorkers;
+  const rawMinFiles = Number(raw.minFiles);
+  const minFiles = Number.isInteger(rawMinFiles) && rawMinFiles >= 2 ? Math.min(50, rawMinFiles) : DEFAULT_PARALLEL_CONFIG.minFiles;
+  const rawMinBytes = Number(raw.minBytes);
+  const minBytes = Number.isFinite(rawMinBytes) && rawMinBytes >= 1000 ? Math.min(500_000, Math.round(rawMinBytes)) : DEFAULT_PARALLEL_CONFIG.minBytes;
+  const synthesis = typeof raw.synthesis === 'boolean' ? raw.synthesis : DEFAULT_PARALLEL_CONFIG.synthesis;
+  return { enabled, mode, maxWorkers, minFiles, minBytes, synthesis };
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
+    const parallel = normalizeParallelConfigLocal(parsed.parallel);
     let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
     if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
       const n = Number(parsed.cooldownMinutes);
@@ -414,9 +446,9 @@ function loadConfig() {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes };
+    return { enabled, model: models[0], models, cooldownMinutes, parallel };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
   }
 }
 
@@ -607,11 +639,36 @@ export default Plugin.define({
         : (fileArgs
             ? `node "${getCliRunnerPath()}" --run --files ${fileArgs}`
             : `node "${getCliRunnerPath()}" --run`);
+      const baseParallel = config.parallel || DEFAULT_PARALLEL_CONFIG;
+      const envParallel = String(process.env.REVIEW_GATE_PARALLEL ?? '').trim().toLowerCase();
+      const envNoShard = String(process.env.REVIEW_GATE_NO_SHARD ?? '').trim().toLowerCase();
+      const envDisabled = process.env.REVIEW_GATE_SHARD === '0' || envNoShard === '1' || envNoShard === 'true' || envParallel === '0' || envParallel === 'false';
+      const envEnabled = envParallel === '1' || envParallel === 'true';
+      const effParallelEnabled = envDisabled ? false : (envEnabled ? true : baseParallel.enabled);
+      const envMode = String(process.env.REVIEW_GATE_PARALLEL_MODE ?? '').trim().toLowerCase();
+      const effParallelMode = VALID_PARALLEL_MODES.has(envMode) ? envMode : baseParallel.mode;
+      const envMaxW = Number(process.env.REVIEW_GATE_MAX_WORKERS);
+      const effMaxWorkers = Number.isInteger(envMaxW) && envMaxW >= 1 ? Math.min(5, envMaxW) : baseParallel.maxWorkers;
+      const envMinF = Number(process.env.REVIEW_GATE_SHARD_MIN_FILES);
+      const effMinFiles = Number.isInteger(envMinF) && envMinF >= 1 ? Math.min(50, envMinF) : baseParallel.minFiles;
+      let parallelTaskHint = '';
+      if (effParallelEnabled && effMaxWorkers >= 2 && files.length >= effMinFiles) {
+        if (effParallelMode === 'perspective') {
+          const pw = Math.min(effMaxWorkers, 3);
+          const angles = pw >= 3 ? 'Correctness & Spec, Security & Integration, Reliability & Edge Cases' : 'Correctness & Spec, Security & Integration';
+          parallelTaskHint = ` (chế độ song song perspective đang bật: hãy gọi đồng thời ${pw} \`task\` subagents trong CÙNG 1 lượt theo các góc nhìn chuyên biệt [${angles}], rồi tổng hợp và loại trùng trước khi kết luận; dùng \`/advisor parallel off\` để tắt)`;
+        } else {
+          const sw = Math.min(effMaxWorkers, files.length);
+          if (sw >= 2) {
+            parallelTaskHint = ` (chế độ song song đang bật: hãy gọi đồng thời ${sw} \`task\` subagents trong CÙNG 1 lượt chia theo nhóm file/module, rồi đối chiếu cross-module trước khi kết luận; dùng \`/advisor parallel off\` để tắt)`;
+          }
+        }
+      }
       await ctx.session.synthetic({
         sessionID: event.sessionID,
         text: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
-          `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`) — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`,
+          `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelTaskHint} — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`,
           '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;',
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',

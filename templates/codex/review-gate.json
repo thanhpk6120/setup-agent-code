@@ -1,8 +1,16 @@
 {
-  "_comment": "Priority list of review models. If a model fails or hits quota, it is locked for cooldownMinutes and review-gate falls back to the next model.",
+  "_comment": "Priority list of review models. If a model fails or hits quota, it is locked for cooldownMinutes and review-gate falls back to the next model. Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
   "enabled": true,
   "models": [
     "inherit"
   ],
-  "cooldownMinutes": 30
+  "cooldownMinutes": 30,
+  "parallel": {
+    "enabled": true,
+    "mode": "auto",
+    "maxWorkers": 3,
+    "minFiles": 3,
+    "minBytes": 25000,
+    "synthesis": true
+  }
 }
