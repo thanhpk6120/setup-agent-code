@@ -486,16 +486,40 @@ function writeOpenCodeCooldownsAtomic(state) {
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     const payload = `${JSON.stringify(state, null, 2)}\n`;
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     try {
       fs.renameSync(tmpPath, filePath);
     } catch {
-      fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+      let safeDirect = true;
+      try {
+        if (fs.lstatSync(filePath).isSymbolicLink()) safeDirect = false;
+      } catch (err) {
+        if (err?.code !== 'ENOENT') safeDirect = false;
+      }
+      if (safeDirect) {
+        fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+      }
     }
   } catch {
     // Best-effort cache write.
   }
+}
+
+function extractOpenCodeErrorDetail(event, fallbackStatus = '') {
+  const parts = [];
+  const err = event?.error;
+  if (typeof err === 'string' && err.trim()) parts.push(err.trim());
+  else if (err && typeof err === 'object') {
+    if (typeof err.message === 'string' && err.message.trim()) parts.push(err.message.trim());
+    if (err.error && typeof err.error === 'object' && typeof err.error.message === 'string' && err.error.message.trim()) {
+      parts.push(err.error.message.trim());
+    }
+  }
+  const out = extractReviewOutputText(event?.output) || extractReviewOutputText(event?.result) || extractReviewOutputText(event?.metadata?.output);
+  if (out) parts.push(out);
+  if (parts.length === 0 && fallbackStatus) parts.push(fallbackStatus);
+  return parts.join(' ').trim();
 }
 
 function markOpenCodeModelCooldown(model, cooldownMinutes, detail = '') {
@@ -638,12 +662,18 @@ export default Plugin.define({
         }
         if (event?.sessionID) {
           const cfg = loadConfig();
-          const isReviewCall = (REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg))
-            || isCliReviewRunCall(tool, event.input, cfg);
-          if (isReviewCall) {
+          const isSubagent = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
+          const isCli = isCliReviewRunCall(tool, event.input, cfg);
+          if (isSubagent || isCli) {
             const st = getState(event.sessionID);
+            const hasPendingEdits = st.files.size > 0 || st.unknownEdit;
             const callId = String(event?.callID || event?.callId || event?.toolCallId || event?.id || '').trim();
-            const rec = { seq: st.editSeq, model: resolveOpenCodeTaskModel(event.input, cfg) };
+            const rec = {
+              seq: st.editSeq,
+              model: resolveOpenCodeTaskModel(event.input, cfg),
+              isCli,
+              isExplicit: isCli || isExplicitReviewSubagent(event.input, hasPendingEdits)
+            };
             if (callId) st.pendingReviewById.set(callId, rec);
             else st.pendingAnonReviews.push(rec);
           }
@@ -653,24 +683,33 @@ export default Plugin.define({
       await ctx.tool.hook('execute.after', async (event) => {
         const tool = String(event.tool || '').toLowerCase();
         const cfg = loadConfig();
+        const st = event?.sessionID ? sessions.get(event.sessionID) : null;
+        const callId = String(event?.callID || event?.callId || event?.toolCallId || event?.id || '').trim();
+        let trackedRecord = null;
+        if (st && callId && st.pendingReviewById.has(callId)) {
+          trackedRecord = st.pendingReviewById.get(callId);
+          st.pendingReviewById.delete(callId);
+        }
         const isSubagentReview = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
         const isCliReview = isCliReviewRunCall(tool, event.input, cfg);
-        if (isSubagentReview || isCliReview) {
-          const st = sessions.get(event.sessionID);
-          const callId = String(event?.callID || event?.callId || event?.toolCallId || event?.id || '').trim();
-          let recorded = null;
-          if (st) {
-            if (callId && st.pendingReviewById.has(callId)) {
-              recorded = st.pendingReviewById.get(callId);
-              st.pendingReviewById.delete(callId);
-            } else if ((!callId || st.pendingReviewById.size === 0) && st.pendingAnonReviews.length > 0) {
+        if (trackedRecord || isSubagentReview || isCliReview) {
+          let recorded = trackedRecord;
+          if (!recorded && st) {
+            if ((!callId || st.pendingReviewById.size === 0) && st.pendingAnonReviews.length > 0) {
               recorded = st.pendingAnonReviews.shift();
             } else {
-              recorded = { seq: st.editSeq, model: resolveOpenCodeTaskModel(event.input, cfg) };
+              recorded = {
+                seq: st.editSeq,
+                model: resolveOpenCodeTaskModel(event.input, cfg),
+                isCli: isCliReview,
+                isExplicit: isCliReview || isExplicitReviewSubagent(event.input, st.files.size > 0 || st.unknownEdit)
+              };
             }
           }
           const recSeq = recorded ? recorded.seq : 0;
           const recModel = recorded?.model || resolveOpenCodeTaskModel(event.input, cfg);
+          const recIsCli = recorded ? Boolean(recorded.isCli) : isCliReview;
+          const recIsExplicit = recorded ? Boolean(recorded.isExplicit) : (isCliReview || isExplicitReviewSubagent(event.input, Boolean(st && (st.files.size > 0 || st.unknownEdit))));
           const hasSiblingPending = Boolean(st && (
             [...st.pendingReviewById.values()].some((p) => p.seq === recSeq)
             || st.pendingAnonReviews.some((p) => p.seq === recSeq)
@@ -678,13 +717,17 @@ export default Plugin.define({
           const hasPendingEdits = Boolean(st && (st.files.size > 0 || st.unknownEdit));
           const noPendingReviews = Boolean(!st || (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0));
           const statusStr = String(event.status || '').trim().toLowerCase();
-          if (statusStr !== 'completed') {
+          const exitCode = event?.metadata?.exitCode ?? event?.metadata?.exit ?? event?.exitCode;
+          const failed = statusStr !== 'completed'
+            || event?.isError === true
+            || event?.error != null
+            || event?.ok === false
+            || (recIsCli && Number.isInteger(exitCode) && exitCode !== 0);
+          if (failed) {
             const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
             const isCurrentBatch = Boolean(st && recSeq === st.editSeq && hasPendingEdits);
-            if (!isCliReview && !userCancelled && cfg.cooldownMinutes > 0 && (isCurrentBatch || isExplicitReviewSubagent(event.input, hasPendingEdits))) {
-              const errDetail = typeof event.error === 'string'
-                ? event.error
-                : (extractReviewOutputText(event.output) || extractReviewOutputText(event.result) || statusStr);
+            if (!recIsCli && !userCancelled && cfg.cooldownMinutes > 0 && (isCurrentBatch || recIsExplicit)) {
+              const errDetail = extractOpenCodeErrorDetail(event, statusStr);
               markOpenCodeModelCooldown(recModel, cfg.cooldownMinutes, errDetail);
             }
             if (st) {
@@ -709,11 +752,16 @@ export default Plugin.define({
             }
             return;
           }
-          const shouldToast = isCliReview || isExplicitReviewSubagent(event.input, hasPendingEdits);
+          const shouldToast = recIsCli || recIsExplicit || isExplicitReviewSubagent(event.input, hasPendingEdits);
+          const modelStillAllowed = recIsCli || isSubagentReview || (() => {
+            const configured = getConfigModels(cfg);
+            if (configured.some((m) => m.toLowerCase() === 'inherit')) return true;
+            return configured.some((m) => m.toLowerCase() === String(recModel || '').toLowerCase());
+          })();
           if (!st || (!hasPendingEdits && noPendingReviews)) {
             sessions.delete(event.sessionID);
-          } else if (recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq)) {
-            if (!isCliReview && recModel) clearOpenCodeModelCooldown(recModel);
+          } else if (modelStillAllowed && recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq)) {
+            if (!recIsCli && recModel) clearOpenCodeModelCooldown(recModel);
             clearDirty(event.sessionID);
           } else if (!hasSiblingPending && st.failedReviewSeqs.has(recSeq)) {
             st.failedReviewSeqs.delete(recSeq);

@@ -116,17 +116,27 @@ function readActiveCooldowns(now = Date.now()): Record<string, CooldownEntry> {
   }
 }
 
+const SUCCESS_STATUSES = new Set(['completed', 'complete', 'done', 'finished', 'ok', 'success', 'succeeded']);
+
 function writeCooldownsAtomic(state: Record<string, CooldownEntry>): void {
   const filePath = getCooldownPath();
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     const payload = `${JSON.stringify(state, null, 2)}\n`;
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     try {
       fs.renameSync(tmpPath, filePath);
     } catch {
-      fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+      let safeDirect = true;
+      try {
+        if (fs.lstatSync(filePath).isSymbolicLink()) safeDirect = false;
+      } catch (err: unknown) {
+        if ((err as { code?: string })?.code !== 'ENOENT') safeDirect = false;
+      }
+      if (safeDirect) {
+        fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+      }
     }
   } catch {
     // Best-effort cache write.
@@ -224,18 +234,42 @@ function loadConfig(): ReviewGateConfig {
   }
 }
 
-function extractTaskModel(input: unknown): string {
-  if (!input || typeof input !== 'object') return '';
+function resolveOmpTaskModel(input: unknown, config: ReviewGateConfig): string {
+  if (!input || typeof input !== 'object') return 'inherit';
   const obj = input as Record<string, unknown>;
-  const direct = String(obj.model || '').trim();
-  if (direct) return direct;
+  let raw = '';
   if (Array.isArray(obj.tasks) && obj.tasks.length > 0) {
     const first = obj.tasks[0] as Record<string, unknown> | null;
     if (first && typeof first === 'object' && typeof first.model === 'string') {
-      return first.model.trim();
+      raw = first.model.trim();
     }
   }
-  return '';
+  if (!raw && typeof obj.model === 'string') {
+    raw = obj.model.trim();
+  }
+  if (!raw) return 'inherit';
+  const lower = raw.toLowerCase();
+  if (lower === 'inherit') return 'inherit';
+  const list = Array.isArray(config.models) && config.models.length > 0 ? config.models : [config.model];
+  const canonical = list.find((m) => m.toLowerCase() === lower);
+  return canonical || raw;
+}
+
+function extractErrorDetail(obj: Record<string, unknown>): string {
+  const err = obj.error;
+  const parts: string[] = [];
+  if (typeof err === 'string' && err.trim()) parts.push(err.trim());
+  else if (err && typeof err === 'object') {
+    const eObj = err as Record<string, unknown>;
+    if (typeof eObj.message === 'string' && eObj.message.trim()) parts.push(eObj.message.trim());
+    const nested = eObj.error as Record<string, unknown> | undefined;
+    if (nested && typeof nested === 'object' && typeof nested.message === 'string' && nested.message.trim()) {
+      parts.push(nested.message.trim());
+    }
+  }
+  const body = extractReviewResultText(obj);
+  if (body) parts.push(body);
+  return parts.join(' ').trim();
 }
 
 function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
@@ -246,7 +280,8 @@ function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
   const allowedLower = hasInherit ? null : new Set(list.map((m) => m.trim().toLowerCase()));
   const directKind = String(obj.agent || obj.subagent_type || obj.agent_type || obj.type || '').trim().toLowerCase();
   const parentModel = String(obj.model || '').trim().toLowerCase();
-  if (Array.isArray(obj.tasks) && obj.tasks.length > 0) {
+  if (Array.isArray(obj.tasks)) {
+    if (obj.tasks.length === 0) return false;
     return obj.tasks.every((item) => {
       if (!item || typeof item !== 'object') return false;
       const t = item as Record<string, unknown>;
@@ -351,15 +386,18 @@ export default function (pi: PiInstance) {
 
     const envReadOnly = process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
     const activeAgent = String(ctx?.agent?.name || obj.agent || '').trim().toLowerCase();
-    if ((envReadOnly || activeAgent === 'advisor-readonly') && !READONLY_TOOLS.has(tool)) {
-      return { block: true, reason: READONLY_DENY_REASON };
+    if (envReadOnly || activeAgent === 'advisor-readonly') {
+      if (!READONLY_TOOLS.has(tool)) {
+        return { block: true, reason: READONLY_DENY_REASON };
+      }
+      return;
     }
 
     const cfg = loadConfig();
     if (tool === 'task' && isReadOnlyTaskCall(obj.input, cfg)) {
       const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
       const shouldReport = isIndependentReviewerTask(obj.input);
-      const taskModel = extractTaskModel(obj.input) || 'inherit';
+      const taskModel = resolveOmpTaskModel(obj.input, cfg);
       if (callId) pendingReviewById.set(callId, { seq: editSeq, report: shouldReport, model: taskModel });
       else pendingAnonymousReviewSeqs.push({ seq: editSeq, report: shouldReport, model: taskModel });
       return;
@@ -380,6 +418,9 @@ export default function (pi: PiInstance) {
   pi.on('tool_result', (event: unknown, ctx?: PiContext) => {
     if (!event || typeof event !== 'object') return;
     const obj = event as Record<string, unknown>;
+    const envReadOnly = process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
+    const activeAgent = String(ctx?.agent?.name || obj.agent || '').trim().toLowerCase();
+    if (envReadOnly || activeAgent === 'advisor-readonly') return;
     const tool = String(obj.toolName || obj.name || '').trim().toLowerCase();
     const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
     let recorded: { seq: number; report: boolean; model: string } | undefined;
@@ -392,11 +433,11 @@ export default function (pi: PiInstance) {
     if (recorded === undefined) return;
     const statusStr = String(obj.status || '').trim().toLowerCase();
     const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
+    const statusFailed = Boolean(statusStr && !SUCCESS_STATUSES.has(statusStr));
     const failed = obj.isError === true
       || obj.error != null
       || obj.ok === false
-      || statusStr === 'error'
-      || statusStr === 'failed'
+      || statusFailed
       || userCancelled;
     const hasSiblingPending = [...pendingReviewById.values()].some((p) => p.seq === recorded!.seq)
       || pendingAnonymousReviewSeqs.some((p) => p.seq === recorded!.seq);
@@ -420,9 +461,7 @@ export default function (pi: PiInstance) {
       if (!userCancelled) {
         const cfg = loadConfig();
         if (recorded.model) {
-          const errDetail = typeof obj.error === 'string'
-            ? obj.error
-            : extractReviewResultText(obj);
+          const errDetail = extractErrorDetail(obj);
           markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
         }
         const maxRetries = Math.max(1, cfg.models.length - 1);
@@ -453,8 +492,11 @@ export default function (pi: PiInstance) {
     }
   });
 
-  pi.on('agent_end', (event: unknown) => {
+  pi.on('agent_end', (event: unknown, ctx?: PiContext) => {
     if (process.env.REVIEW_GATE_SKIP === '1' || process.env.REVIEW_GATE_SKIP === 'true') return;
+    const envReadOnly = process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
+    const activeAgent = String(ctx?.agent?.name || (event && typeof event === 'object' ? (event as Record<string, unknown>).agent : '') || '').trim().toLowerCase();
+    if (envReadOnly || activeAgent === 'advisor-readonly') return;
     if (event && typeof event === 'object' && (event as Record<string, unknown>).willContinue === true) return;
     if (editedFiles.size === 0 && !unknownEdit) return;
 

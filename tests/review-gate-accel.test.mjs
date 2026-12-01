@@ -1611,7 +1611,8 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     REVIEW_GATE_PARALLEL_SYNTHESIS: process.env.REVIEW_GATE_PARALLEL_SYNTHESIS,
     REVIEW_GATE_SKIP: process.env.REVIEW_GATE_SKIP,
     REVIEW_GATE_READONLY: process.env.REVIEW_GATE_READONLY,
-    REVIEW_GATE_COOLDOWN_FILE: process.env.REVIEW_GATE_COOLDOWN_FILE
+    REVIEW_GATE_COOLDOWN_FILE: process.env.REVIEW_GATE_COOLDOWN_FILE,
+    REVIEW_GATE_PACKET_DIR: process.env.REVIEW_GATE_PACKET_DIR
   };
   for (const k of Object.keys(savedEnv)) delete process.env[k];
   try {
@@ -2211,6 +2212,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
     process.env.OPENCODE_REVIEW_GATE_CONFIG = codexFailCfg;
     process.env.REVIEW_GATE_COOLDOWN_FILE = path.join(dir, 'oc-par-cd.json');
+    process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'oc-packets');
     try {
       await ocPluginMod.default.setup({
         tool: { hook: async (ev, fn) => { ocHooks[`tool:${ev}`] = fn; } },
@@ -2294,6 +2296,12 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       assert.ok(ocCdData['prov/m1'] && ocCdData['prov/m1'].reason === 'quota', 'OpenCode native failure must lock prov/m1 in cooldown');
       await ocHooks['session:experimental.idle']({ sessionID: 's-fb' });
       assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m2`/, 'OpenCode retry must fall back to prov/m2');
+
+      // Completed status with isError: true or Error object must be treated as failed (no fail-open)
+      await ocHooks['tool:execute.before']({ sessionID: 's-fb', callID: 'fb2', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m2' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-fb', callID: 'fb2', status: 'completed', isError: true, error: new Error('429 rate limit'), tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m2' } });
+      const ocCdAfterErr = JSON.parse(fs.readFileSync(ocNativeCdFile, 'utf8'));
+      assert.ok(ocCdAfterErr['prov/m2'] && ocCdAfterErr['prov/m2'].reason === 'quota', 'Error object with status=completed must still record quota cooldown');
     } finally {
       if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
       else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
@@ -2343,11 +2351,20 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       ompHandlers.agent_end({});
       assert.equal(ompMessages.length, 3, '2 failures in batch 1 must not exhaust fallback budget for m3');
       assert.match(ompMessages[2], /model `m3`/);
-      // Clean retry task clears dirty state
+      // Clean retry task clears dirty state (verify non-vacuously via subsequent doc-only edit staying silent)
       ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c5', input: { agent: 'advisor-readonly', model: 'm3' } });
       ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c5', status: 'completed', output: 'OK — no issues' });
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'README.md' } });
       ompHandlers.agent_end({});
-      assert.equal(ompMessages.length, 3, 'Clean retry clears dirty state');
+      assert.equal(ompMessages.length, 3, 'After c5 clears dirty code files, a single doc-only edit must stay silent');
+
+      // Non-success status like "partial" must fail closed and NOT clear dirty state
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/partial.js' } });
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'p1', input: { agent: 'advisor-readonly', model: 'm3' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'p1', status: 'partial', output: 'incomplete' });
+      const beforePartialEnd = ompMessages.length;
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, beforePartialEnd + 1, 'status="partial" must fail closed and still require review');
 
       // Single-model default config (["inherit"]) must still re-prompt once on failure (no immediate fail-open)
       process.env.OMP_REVIEW_GATE_CONFIG = codexFailCfg;
@@ -2371,9 +2388,11 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       ompHandlers.agent_end({});
       assert.equal(ompMessages.length, afterStalePrompt + 1, 'Stale review failure must NOT exhaust retry budget of newer edit');
 
-      // Batch tasks[] with parent agent: valid models accepted, non-readonly item inside tasks[] rejected
+      // Batch tasks[] with parent agent: empty tasks[] and non-readonly item rejected; valid tasks[] clears dirty state non-vacuously
       process.env.OMP_REVIEW_GATE_CONFIG = ompMultiCfg;
       ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/batch.js' } });
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'b-empty', input: { agent: 'advisor-readonly', model: 'm3', tasks: [] } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'b-empty', status: 'completed', output: 'OK — no issues' });
       ompHandlers.tool_call({
         toolName: 'task',
         toolCallId: 'b-bad',
@@ -2382,8 +2401,10 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       ompHandlers.tool_result({ toolName: 'task', toolCallId: 'b-bad', status: 'completed', output: 'OK — no issues' });
       const beforeBadBatch = ompMessages.length;
       ompHandlers.agent_end({});
-      assert.equal(ompMessages.length, beforeBadBatch + 1, 'Non-readonly item inside tasks[] must NOT clear Review Gate');
+      assert.equal(ompMessages.length, beforeBadBatch + 1, 'Empty tasks[] and non-readonly item inside tasks[] must NOT clear Review Gate');
 
+      // New edit resets blockedOnce = false so b-good is tested non-vacuously
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/batch2.js' } });
       ompHandlers.tool_call({
         toolName: 'task',
         toolCallId: 'b-good',
