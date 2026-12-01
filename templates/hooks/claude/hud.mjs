@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ANSI = {
@@ -1409,11 +1409,12 @@ function isPidAlive(pid) {
   }
 }
 
-function readReviewGateLiveRuns(workspacePath, livePrefix) {
+function readReviewGateLiveRuns(workspacePath, livePrefix, sessionId = null) {
   const dirs = [workspacePath];
   const gitRoot = workspacePath ? findGitHead(workspacePath)?.repoRoot : null;
   if (gitRoot) dirs.push(gitRoot);
 
+  const curSid = String(sessionId || "").trim();
   const seenKeys = new Set();
   const byPid = new Map();
   const now = Date.now();
@@ -1434,6 +1435,8 @@ function readReviewGateLiveRuns(workspacePath, livePrefix) {
     if (!data || !data.runs || typeof data.runs !== "object" || Array.isArray(data.runs)) continue;
     for (const [rawKey, entry] of Object.entries(data.runs)) {
       if (!entry || typeof entry !== "object") continue;
+      const entrySid = String(entry.sessionId || entry.conversationId || "").trim();
+      if (entrySid && entrySid !== curSid) continue;
       const pid = Number(entry.pid ?? rawKey);
       if (!Number.isInteger(pid) || pid <= 0) continue;
       const pidKey = String(pid);
@@ -1466,8 +1469,8 @@ function readReviewGateLiveRuns(workspacePath, livePrefix) {
     .slice(0, MAX_RG_LIVE_RUNS);
 }
 
-function renderReviewGateLiveLines(workspacePath, terminalWidth) {
-  const runs = readReviewGateLiveRuns(workspacePath, "claude-review-gate-live");
+function renderReviewGateLiveLines(workspacePath, terminalWidth, sessionId = null) {
+  const runs = readReviewGateLiveRuns(workspacePath, "claude-review-gate-live", sessionId);
   if (runs.length === 0) return [];
   const now = Date.now();
   const maxThinkWidth = Math.max(48, Math.min(160, (Number.isFinite(terminalWidth) && terminalWidth > 20 ? terminalWidth : 120) - 10));
@@ -1746,7 +1749,16 @@ function renderFromPayload(data) {
     header = `${line1Parts.join(sepPipe)}\n${line2Parts.join(sepPipe)}`;
   }
 
-  const rgLiveLines = cfg.showReviewGate ? renderReviewGateLiveLines(workspacePath, Number(data?.terminal_width)) : [];
+  const rawTranscriptForRg = String(data?.transcript_path || data?.transcriptPath || "").trim();
+  const transcriptBaseForRg = rawTranscriptForRg ? basename(rawTranscriptForRg, extname(rawTranscriptForRg)).trim() : "";
+  const isUuidTranscript = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(transcriptBaseForRg);
+  const isClaudeProjTranscript = /\/\.claude\/projects\/[^/]+\/[^/]+\.jsonl$/i.test(rawTranscriptForRg.replace(/\\/g, "/"))
+    && /^[A-Za-z0-9_-]{4,128}$/.test(transcriptBaseForRg)
+    && !["transcript", "conversation", "messages", "history", "session", "session_log", "events", "log", "logs", "rollout"].includes(transcriptBaseForRg.toLowerCase());
+  const liveSessionId = String(
+    data?.session_id || data?.sessionId || data?.conversation_id || data?.conversationId || (isUuidTranscript || isClaudeProjTranscript ? transcriptBaseForRg : "")
+  ).trim() || null;
+  const rgLiveLines = cfg.showReviewGate ? renderReviewGateLiveLines(workspacePath, Number(data?.terminal_width), liveSessionId) : [];
   const detailLines = [...renderAgentDetailLines(transcriptSummary.agents), ...rgLiveLines];
   return detailLines.length > 0 ? `${header}\n${detailLines.join("\n")}` : header;
 }

@@ -1458,6 +1458,131 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
     assert.ok(ompCd['omp-m1'], 'OMP must lock failed model omp-m1');
     assert.equal(ompCd['omp-m1'].reason, 'quota');
     assert.equal(ompCd['omp-m2'], undefined, 'Cancelled task on omp-m2 must not lock omp-m2');
+
+    // 6. Producer-side sessionId recording (--session & generic transcript rejection)
+    const prodTmp = path.join(dir, 'prod-tmp');
+    fs.mkdirSync(prodTmp, { recursive: true });
+    const realRepo = fs.realpathSync(repo);
+    const repoKey = crypto.createHash('sha1').update(process.platform === 'win32' ? realRepo.toLowerCase() : realRepo).digest('hex').slice(0, 12);
+    const agyProdCfg = path.join(dir, 'agy-prod-cfg.json');
+    fs.writeFileSync(agyProdCfg, JSON.stringify({ enabled: true, models: ['good-2'], cooldownMinutes: 30 }));
+    const agySessRun = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--session', 'conv-prod-123', '--cwd', repo, '--files', 'app.js'],
+      {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: cleanAccelEnv(dir, {
+          REVIEW_GATE_CONFIG: agyProdCfg,
+          REVIEW_GATE_AGY_BIN: edgeBin,
+          REVIEW_GATE_COOLDOWN_FILE: edgeCdPath,
+          REVIEW_GATE_TIMEOUT_MS: '15000',
+          REVIEW_GATE_HEARTBEAT_MS: '0',
+          CALL_LOG: edgeCalls,
+          TMPDIR: prodTmp,
+          TEMP: prodTmp,
+          TMP: prodTmp
+        })
+      }
+    );
+    assert.equal(agySessRun.status, 0, agySessRun.stderr);
+    const agyLiveData = JSON.parse(fs.readFileSync(path.join(prodTmp, `agy-review-gate-live-${repoKey}.json`), 'utf8'));
+    const agyLiveEntry = Object.values(agyLiveData.runs || {})[0];
+    assert.equal(agyLiveEntry?.sessionId, 'conv-prod-123', 'Antigravity --session must persist sessionId in live file');
+
+    // Antigravity --report with empty conversationId must NOT leak session-scoped pending report
+    const agyReportEmpty = spawnSync(process.execPath, [AGY_HOOK, '--report'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      input: JSON.stringify({ cwd: repo }),
+      env: cleanAccelEnv(dir, { TMPDIR: prodTmp, TEMP: prodTmp, TMP: prodTmp })
+    });
+    assert.equal(agyReportEmpty.status, 0, agyReportEmpty.stderr);
+    assert.equal(agyReportEmpty.stdout.trim(), '{}', 'Antigravity --report without conversationId must not consume session-scoped report');
+
+    // Claude producer: generic .claude/projects/proj-a/transcript.jsonl must NOT become sessionId "transcript"
+    const claudeStub = path.join(dir, 'claude-prod-stub.mjs');
+    fs.writeFileSync(claudeStub, 'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));\n');
+    const claudeProdBin = makeShim(dir, 'claude-prod', claudeStub);
+    const claudeProdCfg = path.join(dir, 'claude-prod-cfg.json');
+    fs.writeFileSync(claudeProdCfg, JSON.stringify({ enabled: true, models: ['inherit'], cooldownMinutes: 30 }));
+    const claudeProjDir = path.join(dir, '.claude', 'projects', 'proj-a');
+    fs.mkdirSync(claudeProjDir, { recursive: true });
+    const genericTranscript = path.join(claudeProjDir, 'transcript.jsonl');
+    const validClaudeTranscript = path.join(claudeProjDir, 'sess-valid-1.jsonl');
+    fs.writeFileSync(genericTranscript, '');
+    fs.writeFileSync(validClaudeTranscript, '');
+    const prodEnv = (extra) => cleanAccelEnv(dir, {
+      REVIEW_GATE_COOLDOWN_FILE: edgeCdPath,
+      REVIEW_GATE_TIMEOUT_MS: '15000',
+      REVIEW_GATE_HEARTBEAT_MS: '0',
+      TMPDIR: prodTmp,
+      TEMP: prodTmp,
+      TMP: prodTmp,
+      ...extra
+    });
+    const claudeGenericRun = spawnSync(
+      process.execPath,
+      [CLAUDE_HOOK, '--run', '--no-cache', '--transcript', genericTranscript, '--cwd', repo, '--files', 'app.js'],
+      { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: claudeProdCfg, REVIEW_GATE_CLAUDE_BIN: claudeProdBin }) }
+    );
+    assert.equal(claudeGenericRun.status, 0, claudeGenericRun.stderr);
+    const claudeLiveData = JSON.parse(fs.readFileSync(path.join(prodTmp, `claude-review-gate-live-${repoKey}.json`), 'utf8'));
+    const claudeLiveEntry = Object.values(claudeLiveData.runs || {})[0];
+    assert.equal(claudeLiveEntry?.sessionId, '', 'Generic .claude/projects/<p>/transcript.jsonl must NOT be treated as sessionId');
+
+    // Claude positive transcript + --session flag
+    const claudeValidRun = spawnSync(
+      process.execPath,
+      [CLAUDE_HOOK, '--run', '--no-cache', '--transcript', validClaudeTranscript, '--cwd', repo, '--files', 'app.js'],
+      { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: claudeProdCfg, REVIEW_GATE_CLAUDE_BIN: claudeProdBin }) }
+    );
+    assert.equal(claudeValidRun.status, 0, claudeValidRun.stderr);
+    const claudeValidLive = JSON.parse(fs.readFileSync(path.join(prodTmp, `claude-review-gate-live-${repoKey}.json`), 'utf8'));
+    assert.ok(Object.values(claudeValidLive.runs || {}).some((r) => r?.sessionId === 'sess-valid-1'), 'Claude .claude/projects/<p>/<sid>.jsonl must derive sessionId');
+
+    const claudeSessRun = spawnSync(
+      process.execPath,
+      [CLAUDE_HOOK, '--run', '--no-cache', '--session', 'claude-sess-42', '--cwd', repo, '--files', 'app.js'],
+      { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: claudeProdCfg, REVIEW_GATE_CLAUDE_BIN: claudeProdBin }) }
+    );
+    assert.equal(claudeSessRun.status, 0, claudeSessRun.stderr);
+    const claudeReportData = JSON.parse(fs.readFileSync(path.join(prodTmp, `claude-review-gate-report-${repoKey}.json`), 'utf8'));
+    assert.ok((claudeReportData.reports || []).some((r) => r?.sessionId === 'claude-sess-42'), 'Claude --session must persist sessionId in pending report');
+
+    // Codex producer: --session, rollout trailing-UUID vs generic transcript, and --post-tool isolation
+    const codexStub = path.join(dir, 'codex-prod-stub.mjs');
+    fs.writeFileSync(codexStub, 'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "OK — no issues" } }));\n');
+    const codexProdBin = makeShim(dir, 'codex-prod', codexStub);
+    const codexProdCfg = path.join(dir, 'codex-prod-cfg.json');
+    fs.writeFileSync(codexProdCfg, JSON.stringify({ enabled: true, models: ['inherit'], cooldownMinutes: 30 }));
+    const codexUuid = '11111111-2222-3333-4444-555555555555';
+    const codexRollout = path.join(dir, `rollout-2026-12-01-${codexUuid}.jsonl`);
+    fs.writeFileSync(codexRollout, '');
+    const codexRolloutRun = spawnSync(
+      process.execPath,
+      [CODEX_HOOK, '--run', '--no-cache', '--transcript', codexRollout, '--cwd', repo, '--files', 'app.js'],
+      { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: codexProdCfg, REVIEW_GATE_CODEX_BIN: codexProdBin }) }
+    );
+    assert.equal(codexRolloutRun.status, 0, codexRolloutRun.stderr);
+    const codexSessRun = spawnSync(
+      process.execPath,
+      [CODEX_HOOK, '--run', '--no-cache', '--session', 'codex-sess-99', '--cwd', repo, '--files', 'app.js'],
+      { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: codexProdCfg, REVIEW_GATE_CODEX_BIN: codexProdBin }) }
+    );
+    assert.equal(codexSessRun.status, 0, codexSessRun.stderr);
+    const codexReportData = JSON.parse(fs.readFileSync(path.join(prodTmp, `codex-review-gate-report-${repoKey}.json`), 'utf8'));
+    assert.ok((codexReportData.reports || []).some((r) => r?.sessionId === codexUuid), 'Codex rollout transcript must derive trailing UUID');
+    assert.ok((codexReportData.reports || []).some((r) => r?.sessionId === 'codex-sess-99'), 'Codex --session must persist sessionId');
+    // Unidentified Codex --post-tool (empty session_id, empty output) must NOT consume session-scoped reports
+    const codexPostEmpty = spawnSync(process.execPath, [CODEX_HOOK, '--post-tool'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      input: JSON.stringify({ cwd: repo, tool_name: 'Bash', tool_input: { command: `node "${CODEX_HOOK}" --run` }, tool_response: '' }),
+      env: prodEnv({ REVIEW_GATE_CONFIG: codexProdCfg })
+    });
+    assert.equal(codexPostEmpty.status, 0, codexPostEmpty.stderr);
+    assert.equal(codexPostEmpty.stdout.trim(), '{}', 'Unidentified Codex --post-tool must not consume session-scoped report');
   } finally {
     trashTempDir(dir);
   }

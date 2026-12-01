@@ -50,7 +50,7 @@ const DEFAULT_HEARTBEAT_MS = 15_000;
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
   '--run', '--pre-tool', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
-  '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
+  '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
 
@@ -600,6 +600,9 @@ function parseReviewGateCliArgs(argv) {
     else if (a === '--cwd') { const { value, nextIdx } = consumeValue(i); if (value !== null && value.trim()) { out.hasCwdFlag = true; out.cwd = value.trim(); } i = nextIdx; }
     else if (a.startsWith('--transcript=')) out.transcript = a.slice('--transcript='.length);
     else if (a === '--transcript') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.transcript = value; i = nextIdx; }
+    else if (a.startsWith('--session=')) out.sessionId = a.slice('--session='.length).trim();
+    else if (a.startsWith('--session-id=')) out.sessionId = a.slice('--session-id='.length).trim();
+    else if (a === '--session' || a === '--session-id') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.sessionId = value.trim(); i = nextIdx; }
     else if (a.startsWith('--task=')) out.task = a.slice('--task='.length);
     else if (a === '--task') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.task = value; i = nextIdx; }
     else if (a.startsWith('--task-file=')) {
@@ -2360,7 +2363,7 @@ async function runCliReview(opts) {
     writePendingReviewReport({
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
-      sessionId: String(packetData?.sessionId || '').trim(),
+      sessionId: String(opts.sessionId || packetData?.sessionId || deriveSessionIdFromTranscript(effectiveTranscript) || '').trim(),
       model: activeModel,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
       status: failed ? 'error' : 'done',
@@ -2882,6 +2885,21 @@ function writeReportFileAtomic(filePath, body) {
   return directOk;
 }
 
+function deriveSessionIdFromTranscript(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+  const base = path.basename(transcriptPath, path.extname(transcriptPath)).trim();
+  const uuidMatch = base.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+  return uuidMatch ? uuidMatch[1] : '';
+}
+
+function resolvePayloadSessionId(payload, transcriptPath = '') {
+  const direct = String(
+    payload?.session_id || payload?.sessionId || payload?.conversation_id || payload?.conversationId || ''
+  ).trim();
+  if (direct) return direct;
+  return deriveSessionIdFromTranscript(transcriptPath || payload?.transcript_path || payload?.transcriptPath || '');
+}
+
 function writePendingReviewReport({ cwd = '', gitRoot = '', sessionId = '', model = '', durationSec = 0, status = 'done', verdict = '', text = '' } = {}) {
   const now = Date.now();
   const rawTrimmed = String(text || '').trim();
@@ -2945,7 +2963,7 @@ function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matc
       for (const r of list) {
         if (!r || r.consumed === true || !Number.isFinite(r.createdAt) || now - r.createdAt > REPORT_TTL_MS) continue;
         const rSid = String(r.sessionId || '').trim();
-        if (normSession && rSid && rSid !== normSession) continue;
+        if (rSid && rSid !== normSession) continue;
         const exactSession = Boolean(normSession && rSid && rSid === normSession);
         if (normMatch && !exactSession) {
           if (rSid) continue;
@@ -3131,7 +3149,7 @@ async function runPostToolReport() {
   }
   const baseCwd = payload.cwd || process.cwd();
   const resolvedCmdCwd = cmdCwd ? path.resolve(baseCwd, cmdCwd) : '';
-  const payloadSessionId = String(payload.session_id || payload.sessionId || '').trim();
+  const payloadSessionId = resolvePayloadSessionId(payload);
   const pending = isCliReview
     ? consumeRecentPendingReviewReport([resolvedCmdCwd, baseCwd], { sessionId: payloadSessionId, matchText: primaryText.trim() })
     : null;
@@ -3247,22 +3265,24 @@ async function main() {
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'codex');
       const activePrimary = modelPlan.candidates[0] || config.model;
       const useCliPacket = activePrimary !== 'inherit' || modelPlan.candidates.length > 1;
+      const stopSessionId = resolvePayloadSessionId(payload, transcriptPath);
       const packetPath = !useCliPacket
         ? null
         : writeReviewRequestPacket({
             cwd: (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd(),
             transcriptPath: transcriptPath || '',
-            sessionId: String(payload.session_id || payload.sessionId || '').trim(),
+            sessionId: stopSessionId,
             files: analysis.files,
             userRequest: extractUserContext(transcriptPath)
           });
       const fileArgs = analysis.files.map((f) => formatShellFileArg(f)).join(' ');
       const transcriptArg = transcriptPath ? ` --transcript ${formatShellFileArg(transcriptPath)}` : '';
+      const sessionArg = stopSessionId ? ` --session ${formatShellFileArg(stopSessionId)}` : '';
       const cliHint = packetPath
         ? `node ${formatShellFileArg(scriptPath)} --run --packet ${formatShellFileArg(packetPath.split(path.sep).join('/'))}`
         : (fileArgs
-            ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
-            : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
+            ? `node ${formatShellFileArg(scriptPath)} --run${sessionArg}${transcriptArg} --files ${fileArgs}`
+            : `node ${formatShellFileArg(scriptPath)} --run${sessionArg}${transcriptArg}`);
       const fallbackNote = modelPlan.candidates.length > 1
         ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
         : '';

@@ -41,7 +41,7 @@ const AGY_ALLOWED_BOOL_FLAGS = new Set(['--disable-slash-commands', '--sandbox']
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
 const RUN_KNOWN_FLAGS = new Set([
   '--run', '--pre-tool', '--report', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
-  '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
+  '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
@@ -569,6 +569,7 @@ function parseReviewGateCliArgs(argv) {
     cwd: process.cwd(),
     maxInlineChars: 0,
     transcript: '',
+    sessionId: '',
     task: '',
     taskFile: '',
     packet: '',
@@ -628,6 +629,14 @@ function parseReviewGateCliArgs(argv) {
     } else if (a === '--transcript') {
       const { value, nextIdx } = consumeValue(i);
       if (value !== null) out.transcript = value;
+      i = nextIdx;
+    } else if (a.startsWith('--session=')) {
+      out.sessionId = a.slice('--session='.length).trim();
+    } else if (a.startsWith('--session-id=')) {
+      out.sessionId = a.slice('--session-id='.length).trim();
+    } else if (a === '--session' || a === '--session-id') {
+      const { value, nextIdx } = consumeValue(i);
+      if (value !== null) out.sessionId = value.trim();
       i = nextIdx;
     } else if (a.startsWith('--task=')) {
       out.task = a.slice('--task='.length);
@@ -2061,7 +2070,7 @@ function writeLiveFileAtomic(filePath, body) {
   return { ok: directOk, permanentError, failedTmpPath: tmpPath };
 }
 
-function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '' } = {}) {
+function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '', sessionId = '' } = {}) {
   const targetFiles = [];
   const seenKeys = new Set();
   for (const dir of [cwd, gitRoot]) {
@@ -2076,6 +2085,7 @@ function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoo
   const pendingTrashTmpFiles = [];
   const state = {
     pid: process.pid,
+    sessionId: String(sessionId || '').trim(),
     cwd: cwd ? realPathOrResolve(cwd) : process.cwd(),
     model: model || 'unknown',
     startedAt: Date.now(),
@@ -2405,7 +2415,7 @@ async function runReportHook() {
         for (const r of parsed.reports) {
           if (!r || typeof r !== 'object' || !r.id || !Number.isFinite(r.createdAt)) continue;
           if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < sessionFloorMs) continue;
-          if (r.conversationId && payloadConvId && r.conversationId !== payloadConvId) continue;
+          if (r.conversationId && r.conversationId !== payloadConvId) continue;
           if (!shownSet.has(r.id)) pendingReports.push(r);
         }
       } catch {}
@@ -3224,11 +3234,13 @@ async function runCliReview(opts) {
         }
         liveTracker.cleanup?.();
       }
+      const runSessionId = String(opts.sessionId || packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript) || '').trim();
       liveTracker = createLiveStatusTracker({
         prefix: LIVE_STATUS_PREFIX,
         cwd: effectiveCwd,
         gitRoot: changes.gitRoot,
-        model: activeModel
+        model: activeModel,
+        sessionId: runSessionId
       });
 
       const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
@@ -3494,7 +3506,7 @@ async function runCliReview(opts) {
     writePendingReviewReport({
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
-      conversationId: packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript),
+      conversationId: String(opts.sessionId || packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript) || '').trim(),
       model: activeModel,
       reads: res.reads,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
@@ -3690,11 +3702,12 @@ async function main() {
         : null;
       const fileArgs = analysis.files.map((f) => formatShellFileArg(f)).join(' ');
       const transcriptArg = transcriptPath ? ` --transcript ${formatShellFileArg(transcriptPath)}` : '';
+      const sessionArg = packetConvId ? ` --session ${formatShellFileArg(packetConvId)}` : '';
       const cliHint = packetPath
         ? `node ${formatShellFileArg(scriptPath)} --run --packet ${formatShellFileArg(packetPath.split(path.sep).join('/'))}`
         : (fileArgs
-            ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
-            : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
+            ? `node ${formatShellFileArg(scriptPath)} --run${sessionArg}${transcriptArg} --files ${fileArgs}`
+            : `node ${formatShellFileArg(scriptPath)} --run${sessionArg}${transcriptArg}`);
       const fallbackNote = modelPlan.candidates.length > 1
         ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
         : '';

@@ -1015,6 +1015,93 @@ test('antigravity & claude hud: renders live review-gate heartbeat, thinking exc
     assert.match(agyNullOut, /Gemini 4 Neon/);
     assert.match(claudeNullOut, /Claude Sonnet 4\.5/);
 
+    // Session isolation: concurrent runs in the same workspace only show in their own session
+    const isoNow = Date.now();
+    const isoPayload = {
+      version: 1,
+      runs: {
+        [String(process.pid)]: {
+          ...runningRun,
+          pid: process.pid,
+          sessionId: 'sess-A',
+          model: 'model-for-a',
+          startedAt: isoNow - 5_000,
+          updatedAt: isoNow,
+          lastActivity: 'reviewing-sess-A',
+        },
+        '77777777': {
+          ...runningRun,
+          pid: 77777777,
+          sessionId: 'sess-B',
+          model: 'model-for-b',
+          status: 'done',
+          startedAt: isoNow - 10_000,
+          updatedAt: isoNow - 1_000,
+          finishedAt: isoNow - 1_000,
+          verdict: 'verdict-sess-B',
+        },
+      },
+    };
+    fs.writeFileSync(agyLiveFile, JSON.stringify(isoPayload), 'utf8');
+    fs.writeFileSync(claudeLiveFile, JSON.stringify(isoPayload), 'utf8');
+
+    const agySessA = runHud(AGY_HUD, { session_id: 'sess-A', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.match(agySessA, /model-for-a|reviewing-sess-A/);
+    assert.doesNotMatch(agySessA, /model-for-b|verdict-sess-B/);
+
+    const agySessB = runHud(AGY_HUD, { session_id: 'sess-B', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.match(agySessB, /model-for-b|verdict-sess-B/);
+    assert.doesNotMatch(agySessB, /model-for-a|reviewing-sess-A/);
+
+    const claudeSessA = runHud(CLAUDE_HUD, { session_id: 'sess-A', model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.match(claudeSessA, /model-for-a|reviewing-sess-A/);
+    assert.doesNotMatch(claudeSessA, /model-for-b|verdict-sess-B/);
+
+    const claudeSessB = runHud(CLAUDE_HUD, { session_id: 'sess-B', model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.match(claudeSessB, /model-for-b|verdict-sess-B/);
+    assert.doesNotMatch(claudeSessB, /model-for-a|reviewing-sess-A/);
+
+    // Idle 3rd session (sess-C) and unidentified HUD (no session_id) must NOT see session-scoped runs
+    const agySessC = runHud(AGY_HUD, { session_id: 'sess-C', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.doesNotMatch(agySessC, /model-for-a|model-for-b|reviewing-sess-A|verdict-sess-B/);
+    const agyNoSid = runHud(AGY_HUD, { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.doesNotMatch(agyNoSid, /model-for-a|model-for-b|reviewing-sess-A|verdict-sess-B/);
+
+    // Antigravity HUD resolves camelCase conversationId and brain transcript_path
+    const agyCamel = runHud(AGY_HUD, { conversationId: 'sess-A', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.match(agyCamel, /model-for-a|reviewing-sess-A/);
+    assert.doesNotMatch(agyCamel, /model-for-b/);
+    const agyFromTranscript = runHud(
+      AGY_HUD,
+      { transcript_path: path.join(tmpHome, 'brain', 'sess-B', '.system_generated', 'logs', 'transcript.jsonl'), model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.match(agyFromTranscript, /model-for-b|verdict-sess-B/);
+    assert.doesNotMatch(agyFromTranscript, /model-for-a/);
+
+    // Claude HUD must NOT borrow workspace-shared .omc/state/hud-state.json or hud-stdin-cache.json for review-gate live filtering
+    const omcStateDir = path.join(liveWs, '.omc', 'state');
+    fs.mkdirSync(omcStateDir, { recursive: true });
+    fs.writeFileSync(path.join(omcStateDir, 'hud-state.json'), JSON.stringify({ sessionId: 'sess-A' }), 'utf8');
+    fs.writeFileSync(path.join(omcStateDir, 'hud-stdin-cache.json'), JSON.stringify({ session_id: 'sess-A', cwd: liveWs }), 'utf8');
+    const claudeNoSidWithOmc = runHud(CLAUDE_HUD, { model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } }, tmpHome);
+    assert.doesNotMatch(claudeNoSidWithOmc, /model-for-a|model-for-b/);
+
+    // Claude HUD derives liveSessionId from .claude/projects/<proj>/<sid>.jsonl and rejects generic transcript.jsonl
+    const claudeFromProjTranscript = runHud(
+      CLAUDE_HUD,
+      { transcript_path: path.join(tmpHome, '.claude', 'projects', 'proj-x', 'sess-B.jsonl'), model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.match(claudeFromProjTranscript, /model-for-b|verdict-sess-B/);
+    assert.doesNotMatch(claudeFromProjTranscript, /model-for-a/);
+    const claudeFromGenericTranscript = runHud(
+      CLAUDE_HUD,
+      { transcript_path: path.join(tmpHome, '.claude', 'projects', 'proj-x', 'transcript.jsonl'), model: { display_name: 'Claude Sonnet 4.5' }, workspace: { current_dir: liveWs } },
+      tmpHome,
+    );
+    assert.doesNotMatch(claudeFromGenericTranscript, /model-for-a|model-for-b/);
+
     // showReviewGate: false hides live RG lines (fresh running payload avoids vacuous TTL pass)
     const suppressNow = Date.now();
     fs.writeFileSync(agyLiveFile, JSON.stringify({

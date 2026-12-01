@@ -56,7 +56,7 @@ const DEFAULT_READONLY_AGENT = 'advisor-readonly';
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
   '--run', '--pre-tool', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
-  '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
+  '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
 
@@ -572,6 +572,14 @@ function parseReviewGateCliArgs(argv) {
     } else if (a === '--transcript') {
       const { value, nextIdx } = consumeValue(i);
       if (value !== null) out.transcript = value;
+      i = nextIdx;
+    } else if (a.startsWith('--session=')) {
+      out.sessionId = a.slice('--session='.length).trim();
+    } else if (a.startsWith('--session-id=')) {
+      out.sessionId = a.slice('--session-id='.length).trim();
+    } else if (a === '--session' || a === '--session-id') {
+      const { value, nextIdx } = consumeValue(i);
+      if (value !== null) out.sessionId = value.trim();
       i = nextIdx;
     } else if (a.startsWith('--task=')) {
       out.task = a.slice('--task='.length);
@@ -1749,7 +1757,32 @@ function writeLiveFileAtomic(filePath, body) {
   return { ok: directOk, permanentError, failedTmpPath: tmpPath };
 }
 
-function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '' } = {}) {
+const GENERIC_TRANSCRIPT_BASENAMES = new Set([
+  'transcript', 'conversation', 'messages', 'history', 'session', 'session_log', 'events', 'log', 'logs', 'rollout'
+]);
+const UUID_BASENAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function deriveSessionIdFromTranscript(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') return '';
+  const base = path.basename(transcriptPath, path.extname(transcriptPath)).trim();
+  if (!base) return '';
+  if (UUID_BASENAME_RE.test(base)) return base;
+  const norm = transcriptPath.replace(/\\/g, '/');
+  if (/\/\.claude\/projects\/[^/]+\/[^/]+\.jsonl$/i.test(norm) && !GENERIC_TRANSCRIPT_BASENAMES.has(base.toLowerCase()) && /^[A-Za-z0-9_-]{4,128}$/.test(base)) {
+    return base;
+  }
+  return '';
+}
+
+function resolvePayloadSessionId(payload, transcriptPath = '') {
+  const direct = String(
+    payload?.session_id || payload?.sessionId || payload?.conversation_id || payload?.conversationId || ''
+  ).trim();
+  if (direct) return direct;
+  return deriveSessionIdFromTranscript(transcriptPath || payload?.transcript_path || payload?.transcriptPath || '');
+}
+
+function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '', sessionId = '' } = {}) {
   const targetFiles = [];
   const seenKeys = new Set();
   for (const dir of [cwd, gitRoot]) {
@@ -1764,6 +1797,7 @@ function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoo
   const pendingTrashTmpFiles = [];
   const state = {
     pid: process.pid,
+    sessionId: String(sessionId || '').trim(),
     cwd: cwd ? realPathOrResolve(cwd) : process.cwd(),
     model: model || 'unknown',
     startedAt: Date.now(),
@@ -2515,7 +2549,8 @@ async function runCliReview(opts) {
       prefix: LIVE_STATUS_PREFIX,
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
-      model: activeModel
+      model: activeModel,
+      sessionId: String(opts.sessionId || packetData?.sessionId || deriveSessionIdFromTranscript(effectiveTranscript) || '').trim()
     });
 
     const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
@@ -2751,7 +2786,7 @@ async function runCliReview(opts) {
     writePendingReviewReport({
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
-      sessionId: String(packetData?.sessionId || '').trim(),
+      sessionId: String(opts.sessionId || packetData?.sessionId || deriveSessionIdFromTranscript(effectiveTranscript) || '').trim(),
       model: activeModel,
       reads: res.reads,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
@@ -2879,7 +2914,7 @@ function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matc
       for (const r of list) {
         if (!r || r.consumed === true || !Number.isFinite(r.createdAt) || now - r.createdAt > REPORT_TTL_MS) continue;
         const rSid = String(r.sessionId || '').trim();
-        if (normSession && rSid && rSid !== normSession) continue;
+        if (rSid && rSid !== normSession) continue;
         const exactSession = Boolean(normSession && rSid && rSid === normSession);
         if (normMatch && !exactSession) {
           if (rSid) continue;
@@ -3058,7 +3093,7 @@ async function runPostToolReport() {
   }
   const baseCwd = payload.cwd || process.cwd();
   const resolvedCmdCwd = cmdCwd ? path.resolve(baseCwd, cmdCwd) : '';
-  const payloadSessionId = String(payload.session_id || payload.sessionId || '').trim();
+  const payloadSessionId = resolvePayloadSessionId(payload);
   const pending = isCliReview
     ? consumeRecentPendingReviewReport([resolvedCmdCwd, baseCwd], { sessionId: payloadSessionId, matchText: primaryText.trim() })
     : null;
@@ -3170,22 +3205,24 @@ async function main() {
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'claude');
       const activePrimary = modelPlan.candidates[0] || config.model;
       const useCliMultiModel = modelPlan.candidates.length > 1 || !VALID_TIERS.has(activePrimary);
+      const stopSessionId = resolvePayloadSessionId(payload, transcriptPath);
       const packetPath = useCliMultiModel
         ? writeReviewRequestPacket({
             cwd: (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd(),
             transcriptPath: transcriptPath || '',
-            sessionId: String(payload.session_id || payload.sessionId || '').trim(),
+            sessionId: stopSessionId,
             files: analysis.files,
             userRequest: extractUserContext(transcriptPath)
           })
         : null;
       const fileArgs = analysis.files.map((f) => formatShellFileArg(f)).join(' ');
       const transcriptArg = transcriptPath ? ` --transcript ${formatShellFileArg(transcriptPath)}` : '';
+      const sessionArg = stopSessionId ? ` --session ${formatShellFileArg(stopSessionId)}` : '';
       const cliHint = packetPath
         ? `node ${formatShellFileArg(scriptPath)} --run --packet ${formatShellFileArg(packetPath.split(path.sep).join('/'))}`
         : (fileArgs
-            ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
-            : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
+            ? `node ${formatShellFileArg(scriptPath)} --run${sessionArg}${transcriptArg} --files ${fileArgs}`
+            : `node ${formatShellFileArg(scriptPath)} --run${sessionArg}${transcriptArg}`);
       const fallbackNote = modelPlan.candidates.length > 1
         ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
         : '';
