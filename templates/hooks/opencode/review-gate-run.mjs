@@ -1657,7 +1657,9 @@ function buildOpenCodeDisableMcpEnv() {
     const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
     const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
     activeModel = candidateModels[candIdx];
-    const runSingleOpenCodePass = async (passPrompt, { resumeId = '' } = {}) => {
+    const runSingleOpenCodePass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
+      const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+      const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
       const execPass = async (sid) => {
         const ocArgs = [
           'run',
@@ -1670,8 +1672,8 @@ function buildOpenCodeDisableMcpEnv() {
         return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
           cwd: effectiveCwd,
           input: passPrompt,
-          timeoutMs: passTimeoutMs,
-          stallTimeoutMs: passStallTimeoutMs,
+          timeoutMs: effectiveTimeoutMs,
+          stallTimeoutMs: effectiveStallTimeoutMs,
           model: activeModel,
           agentName: agentName || 'explore',
           heartbeatMs: resolveHeartbeatMs(),
@@ -1757,16 +1759,23 @@ function buildOpenCodeDisableMcpEnv() {
       const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
       if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthPrompt = accel.buildSynthesisPrompt({
-          allChangedFiles: changes.changedFiles,
-          shardReports: okShards,
-          userRequest,
-          taskNotes,
-          prechecks,
-          promptTemplate,
-          strategy: shardPlan.strategy || 'shard'
-        });
-        synthRes = await runSingleOpenCodePass(synthPrompt);
+        const synthRemainingMs = overallDeadline - Date.now();
+        if (synthRemainingMs >= 5_000) {
+          const synthPrompt = accel.buildSynthesisPrompt({
+            allChangedFiles: changes.changedFiles,
+            shardReports: okShards,
+            userRequest,
+            taskNotes,
+            prechecks,
+            promptTemplate,
+            strategy: shardPlan.strategy || 'shard'
+          });
+          synthRes = await runSingleOpenCodePass(synthPrompt, {
+            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+          });
+        } else if (!quiet) {
+          process.stderr.write('[Review Gate] Overall timeout budget nearly exhausted; skipping synthesis pass and merging worker reports deterministically.\n');
+        }
       }
       const synthFailed = synthRes ? isOpenCodeResultFailed(synthRes) : false;
       const synthErr = synthRes

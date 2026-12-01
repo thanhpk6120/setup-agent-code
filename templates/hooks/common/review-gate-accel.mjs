@@ -1498,6 +1498,7 @@ export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], 
 }
 
 export function mergeShardResults(shardResults = [], synthesisResult = null) {
+  const isOkNoIssues = (t) => /^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(String(t || '').trim());
   const failedShards = shardResults.filter((s) => s.failed);
   if (failedShards.length > 0) {
     const details = failedShards.map((s) => `${s.id} (${s.label}): ${s.error || 'failed'}`).join('; ');
@@ -1506,6 +1507,7 @@ export function mergeShardResults(shardResults = [], synthesisResult = null) {
       text: `Sharded review incomplete (${details}).\n\n${shardResults.filter((s) => s.text).map((s) => `[${s.id}] ${s.text}`).join('\n\n')}`.trim()
     };
   }
+  const issuesOnly = shardResults.filter((s) => !isOkNoIssues(s.text));
   if (synthesisResult) {
     const synthText = String(synthesisResult.text || '').trim();
     if (synthesisResult.failed || !synthText) {
@@ -1515,15 +1517,24 @@ export function mergeShardResults(shardResults = [], synthesisResult = null) {
         text: `Cross-cutting synthesis failed (${reason}).\n\n${shardResults.filter((s) => s.text).map((s) => `[${s.id}] ${s.text}`).join('\n\n')}`.trim()
       };
     }
+    // Fail-closed: never allow synthesis to silently drop concrete findings reported by workers
+    if (isOkNoIssues(synthText) && issuesOnly.length > 0) {
+      return {
+        failed: false,
+        text: [
+          '[Review Gate] Synthesis returned OK despite worker findings; preserving all worker findings below:',
+          ...issuesOnly.map((s) => `### [${s.id}: ${s.label}]\n${String(s.text || '').trim()}`)
+        ].join('\n\n')
+      };
+    }
     return { failed: false, text: synthText };
   }
-  const issuesOnly = shardResults.filter((s) => !/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(String(s.text || '').trim()));
   if (issuesOnly.length === 0) {
     return { failed: false, text: 'OK — no issues' };
   }
   return {
     failed: false,
-    text: issuesOnly.map((s) => `### [${s.id}: ${s.label}]\n${s.text.trim()}`).join('\n\n')
+    text: issuesOnly.map((s) => `### [${s.id}: ${s.label}]\n${String(s.text || '').trim()}`).join('\n\n')
   };
 }
 

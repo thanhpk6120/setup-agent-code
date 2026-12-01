@@ -2199,7 +2199,9 @@ async function runCliReview(opts) {
     const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
     const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
     activeModel = candidateModels[candIdx];
-    const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs } = {}) => {
+    const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, timeoutOverrideMs = 0 } = {}) => {
+      const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+      const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
       const execPass = async (tid) => {
         let codexArgs;
         if (tid) {
@@ -2236,8 +2238,8 @@ async function runCliReview(opts) {
         return spawnCodexReview(buildCliLaunch(target, codexArgs), {
           cwd: effectiveCwd,
           input: passPrompt,
-          timeoutMs: passTimeoutMs,
-          stallTimeoutMs: passStallTimeoutMs,
+          timeoutMs: effectiveTimeoutMs,
+          stallTimeoutMs: effectiveStallTimeoutMs,
           model: activeModel,
           heartbeatMs: resolveHeartbeatMs(),
           quiet
@@ -2325,16 +2327,24 @@ async function runCliReview(opts) {
       const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
       if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthPrompt = accel.buildSynthesisPrompt({
-          allChangedFiles: changes.changedFiles,
-          shardReports: okShards,
-          userRequest,
-          taskNotes,
-          prechecks,
-          promptTemplate,
-          strategy: shardPlan.strategy || 'shard'
-        });
-        synthRes = await runSingleCodexPass(synthPrompt, { passPatchPath: null });
+        const synthRemainingMs = overallDeadline - Date.now();
+        if (synthRemainingMs >= 5_000) {
+          const synthPrompt = accel.buildSynthesisPrompt({
+            allChangedFiles: changes.changedFiles,
+            shardReports: okShards,
+            userRequest,
+            taskNotes,
+            prechecks,
+            promptTemplate,
+            strategy: shardPlan.strategy || 'shard'
+          });
+          synthRes = await runSingleCodexPass(synthPrompt, {
+            passPatchPath: null,
+            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+          });
+        } else if (!quiet) {
+          process.stderr.write('[Review Gate] Overall timeout budget nearly exhausted; skipping synthesis pass and merging worker reports deterministically.\n');
+        }
       }
       const synthFailed = synthRes ? isCodexResultFailed(synthRes) : false;
       const synthErr = synthRes

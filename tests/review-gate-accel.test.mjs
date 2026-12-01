@@ -1953,6 +1953,152 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     });
     assert.equal(codexStopRes.status, 0, codexStopRes.stderr);
     assert.match(JSON.parse(codexStopRes.stdout).reason, /đồng thời 3 `spawn_agent`/);
+
+    // 9. Fail-closed mergeShardResults: synthesis returning OK must NEVER drop worker findings
+    const synthDropGuard = mergeShardResults(
+      [
+        { id: 'shard-1', label: 'core', failed: false, text: 'OK — no issues' },
+        { id: 'shard-2', label: 'hooks', failed: false, text: '- [High] hooks/a.mjs:10 — null dereference' }
+      ],
+      { failed: false, text: 'OK — no issues', error: '' }
+    );
+    assert.equal(synthDropGuard.failed, false);
+    assert.doesNotMatch(synthDropGuard.text, /^OK\s*(?:—|--|-)\s*no issues$/i);
+    assert.match(synthDropGuard.text, /\[High\] hooks\/a\.mjs:10/);
+
+    // 10. End-to-end Antigravity parallel execution (shard, perspective, worker failure fail-closed, synthesis=false, synthesis-OK preservation)
+    const agyStubLog = path.join(dir, 'agy-e2e-calls.jsonl');
+    const agyStub = path.join(dir, 'agy-e2e-stub.mjs');
+    fs.writeFileSync(agyStub, [
+      'import fs from "node:fs";',
+      'const raw = fs.readFileSync(0, "utf8").trim();',
+      'let prompt = raw;',
+      'try { prompt = JSON.parse(raw)?.message?.content || raw; } catch {}',
+      'const isSynth = /Cross-Cutting Synthesis/.test(prompt);',
+      'const mPersp = prompt.match(/\\[Perspective (perspective-\\d+):/);',
+      'const mShard = prompt.match(/\\[Shard (shard-\\d+):/);',
+      'const mode = process.env.STUB_MODE || "ok";',
+      'fs.appendFileSync(process.env.AGY_LOG, JSON.stringify({ isSynth, persp: mPersp ? mPersp[1] : null, shard: mShard ? mShard[1] : null }) + "\\n");',
+      'if (mode === "fail-shard-2" && mShard && mShard[1] === "shard-2") {',
+      '  console.error("AGY_ERROR: simulated shard failure");',
+      '  process.exit(1);',
+      '}',
+      'let reply = "OK — no issues";',
+      'if ((mode === "high-no-synth" || mode === "synth-drops-high") && !isSynth && mShard && mShard[1] === "shard-1") {',
+      '  reply = "- [High] src/a.js:1 — concrete bug found in shard-1";',
+      '}',
+      'console.log(JSON.stringify({ event: "result", result: { response: reply, status: "DONE" } }));'
+    ].join('\n'));
+    const agyStubBin = makeShim(dir, 'agy-e2e-stub', agyStub);
+
+    // 10a. Antigravity shard 3 files -> 3 shard + 1 synthesis = 4 calls
+    fs.writeFileSync(agyStubLog, '');
+    const agyShardRun = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'ok' }) }
+    );
+    assert.equal(agyShardRun.status, 0, agyShardRun.stderr);
+    assert.equal(agyShardRun.stdout.trim(), 'OK — no issues');
+    const agyShardCalls = fs.readFileSync(agyStubLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(agyShardCalls.length, 4, 'Expected 3 shard calls + 1 synthesis call');
+    assert.equal(agyShardCalls.filter((c) => c.shard && !c.isSynth).length, 3);
+    assert.equal(agyShardCalls.filter((c) => c.isSynth).length, 1);
+
+    // 10b. Antigravity perspective -> 2 distinct perspective calls + 1 synthesis = 3 calls
+    fs.writeFileSync(agyStubLog, '');
+    const agyPerspRun = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/big.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'ok' }) }
+    );
+    assert.equal(agyPerspRun.status, 0, agyPerspRun.stderr);
+    const agyPerspCalls = fs.readFileSync(agyStubLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(agyPerspCalls.length, 3);
+    assert.deepEqual(agyPerspCalls.filter((c) => c.persp).map((c) => c.persp).sort(), ['perspective-1', 'perspective-2']);
+    assert.equal(agyPerspCalls.filter((c) => c.isSynth).length, 1);
+
+    // 10c. Antigravity 1 shard fails -> non-zero exit, stdout not OK, synthesis NOT called
+    fs.writeFileSync(agyStubLog, '');
+    const agyFailRun = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'fail-shard-2' }) }
+    );
+    assert.notEqual(agyFailRun.status, 0, 'Failed shard must fail closed with non-zero exit');
+    assert.doesNotMatch(agyFailRun.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
+    const agyFailCalls = fs.readFileSync(agyStubLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(agyFailCalls.filter((c) => c.isSynth).length, 0, 'Synthesis must NOT run when a shard fails');
+
+    // 10d. Antigravity synthesis=false preserves [High] worker finding
+    fs.writeFileSync(agyStubLog, '');
+    const agyHighNoSynth = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'high-no-synth', REVIEW_GATE_PARALLEL_SYNTHESIS: '0' }) }
+    );
+    assert.equal(agyHighNoSynth.status, 0, agyHighNoSynth.stderr);
+    assert.match(agyHighNoSynth.stdout, /\[High\] src\/a\.js:1/);
+    const agyHighNoSynthCalls = fs.readFileSync(agyStubLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(agyHighNoSynthCalls.filter((c) => c.isSynth).length, 0);
+
+    // 10e. Antigravity synthesis returning OK while worker reports [High] preserves [High] finding
+    fs.writeFileSync(agyStubLog, '');
+    const agySynthDrops = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'synth-drops-high' }) }
+    );
+    assert.equal(agySynthDrops.status, 0, agySynthDrops.stderr);
+    assert.match(agySynthDrops.stdout, /\[High\] src\/a\.js:1/);
+    assert.doesNotMatch(agySynthDrops.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
+
+    // 11. Codex & OpenCode fail-closed E2E when 1 shard fails (non-zero exit, no synthesis)
+    const codexFailLog = path.join(dir, 'codex-fail-calls.jsonl');
+    const codexFailStub = path.join(dir, 'codex-fail-stub.mjs');
+    fs.writeFileSync(codexFailStub, [
+      'import fs from "node:fs";',
+      'const prompt = fs.readFileSync(0, "utf8");',
+      'const isSynth = /Cross-Cutting Synthesis/.test(prompt);',
+      'const mShard = prompt.match(/\\[Shard (shard-\\d+):/);',
+      'fs.appendFileSync(process.env.CODEX_LOG, JSON.stringify({ isSynth, shard: mShard ? mShard[1] : null }) + "\\n");',
+      'if (mShard && mShard[1] === "shard-2") { console.error("codex shard failure"); process.exit(1); }',
+      'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "OK — no issues" } }));'
+    ].join('\n'));
+    const codexFailBin = makeShim(dir, 'codex-fail-stub', codexFailStub);
+    const codexFailCfg = path.join(dir, 'codex-fail-cfg.json');
+    fs.writeFileSync(codexFailCfg, JSON.stringify({ enabled: true, models: ['inherit'], parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3 } }));
+    const codexFailRun = spawnSync(
+      process.execPath,
+      [CODEX_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: codexFailCfg, REVIEW_GATE_CODEX_BIN: codexFailBin, CODEX_LOG: codexFailLog }) }
+    );
+    assert.notEqual(codexFailRun.status, 0, 'Codex failed shard must exit non-zero');
+    assert.doesNotMatch(codexFailRun.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
+    const codexFailCalls = fs.readFileSync(codexFailLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(codexFailCalls.filter((c) => c.isSynth).length, 0);
+
+    const ocFailLog = path.join(dir, 'oc-fail-calls.jsonl');
+    const ocFailStub = path.join(dir, 'oc-fail-stub.mjs');
+    fs.writeFileSync(ocFailStub, [
+      'import fs from "node:fs";',
+      'const prompt = fs.readFileSync(0, "utf8");',
+      'const isSynth = /Cross-Cutting Synthesis/.test(prompt);',
+      'const mShard = prompt.match(/\\[Shard (shard-\\d+):/);',
+      'fs.appendFileSync(process.env.OC_LOG, JSON.stringify({ isSynth, shard: mShard ? mShard[1] : null }) + "\\n");',
+      'if (mShard && mShard[1] === "shard-2") { console.error("opencode shard failure"); process.exit(1); }',
+      'console.log(JSON.stringify({ type: "text", sessionID: "oc-fail-1", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocFailBin = makeShim(dir, 'oc-fail-stub', ocFailStub);
+    const ocFailRun = spawnSync(
+      process.execPath,
+      [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { OPENCODE_REVIEW_GATE_CONFIG: codexFailCfg, REVIEW_GATE_OPENCODE_BIN: ocFailBin, OC_LOG: ocFailLog }) }
+    );
+    assert.notEqual(ocFailRun.status, 0, 'OpenCode failed shard must exit non-zero');
+    assert.doesNotMatch(ocFailRun.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
+    const ocFailCalls = fs.readFileSync(ocFailLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(ocFailCalls.filter((c) => c.isSynth).length, 0);
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];

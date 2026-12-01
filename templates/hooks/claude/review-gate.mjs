@@ -2589,7 +2589,9 @@ async function runCliReview(opts) {
       sessionId: String(opts.sessionId || packetData?.sessionId || deriveSessionIdFromTranscript(effectiveTranscript) || '').trim()
     });
 
-    const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
+    const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {
+      const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+      const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
       const execPass = async (sid) => {
         const claudeArgs = [
           '--print',
@@ -2612,8 +2614,8 @@ async function runCliReview(opts) {
         return spawnClaudeReview(buildCliLaunch(target, claudeArgs), {
           cwd: effectiveCwd,
           input: passPrompt,
-          timeoutMs: passTimeoutMs,
-          stallTimeoutMs: passStallTimeoutMs,
+          timeoutMs: effectiveTimeoutMs,
+          stallTimeoutMs: effectiveStallTimeoutMs,
           model: activeModel,
           agentName,
           heartbeatMs: resolveHeartbeatMs(),
@@ -2735,19 +2737,25 @@ async function runCliReview(opts) {
       const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
       if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthPrompt = accel.buildSynthesisPrompt({
-          allChangedFiles: changes.changedFiles,
-          shardReports: okShards,
-          userRequest,
-          taskNotes,
-          prechecks,
-          promptTemplate,
-          strategy: shardPlan.strategy || 'shard'
-        });
-        synthRes = await runSingleClaudePass(synthPrompt, {
-          passPatchPath: null,
-          passTracker: createPassTracker('synthesis')
-        });
+        const synthRemainingMs = overallDeadline - Date.now();
+        if (synthRemainingMs >= 5_000) {
+          const synthPrompt = accel.buildSynthesisPrompt({
+            allChangedFiles: changes.changedFiles,
+            shardReports: okShards,
+            userRequest,
+            taskNotes,
+            prechecks,
+            promptTemplate,
+            strategy: shardPlan.strategy || 'shard'
+          });
+          synthRes = await runSingleClaudePass(synthPrompt, {
+            passPatchPath: null,
+            passTracker: createPassTracker('synthesis'),
+            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+          });
+        } else if (!quiet) {
+          process.stderr.write('[Review Gate] Overall timeout budget nearly exhausted; skipping synthesis pass and merging worker reports deterministically.\n');
+        }
       }
       const synthFailed = synthRes ? isClaudeResultFailed(synthRes) : false;
       const synthErr = synthRes
