@@ -19,9 +19,10 @@ async function getAccel() {
   return _accelPromise;
 }
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
+const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_COOLDOWN_MINUTES = 30;
 const VALID_TIERS = new Set(['inherit', 'haiku', 'sonnet', 'opus']);
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -54,7 +55,7 @@ const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_READONLY_AGENT = 'advisor-readonly';
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
-  '--run', '--pre-tool', '--post-tool', '--dry-run', '--model', '--cwd', '--files',
+  '--run', '--pre-tool', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
   '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
@@ -128,23 +129,54 @@ function isValidConfiguredModel(rawModel) {
   return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
 }
 
+function normalizeConfiguredModel(rawModel) {
+  const val = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!val) return '';
+  const lower = val.toLowerCase();
+  if (VALID_TIERS.has(lower)) return lower;
+  if (isValidConfiguredModel(val)) return val;
+  return '';
+}
+
+function getConfigModels(config) {
+  if (Array.isArray(config?.models) && config.models.length > 0) return config.models;
+  const m = typeof config?.model === 'string' ? config.model.trim() : '';
+  return m ? [m] : [DEFAULT_CONFIG.model];
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const lower = rawModel.toLowerCase();
-    let model = DEFAULT_CONFIG.model;
-    if (VALID_TIERS.has(lower)) {
-      model = lower;
-    } else if (isValidConfiguredModel(rawModel)) {
-      model = rawModel;
+    let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
+    if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
+      const n = Number(parsed.cooldownMinutes);
+      if (Number.isFinite(n) && n >= 0) cooldownMinutes = Math.min(24 * 60, Math.round(n * 100) / 100);
     }
-    return { enabled, model };
+    const collectValid = (items) => {
+      const out = [];
+      const seen = new Set();
+      for (const item of items) {
+        const norm = normalizeConfiguredModel(item);
+        if (!norm) continue;
+        const key = norm.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(norm);
+        if (out.length >= 16) break;
+      }
+      return out;
+    };
+    let models = Array.isArray(parsed.models) ? collectValid(parsed.models) : [];
+    if (models.length === 0 && typeof parsed.model === 'string') {
+      models = collectValid([parsed.model]);
+    }
+    if (models.length === 0) models.push(DEFAULT_CONFIG.model);
+    return { enabled, model: models[0], models, cooldownMinutes };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
   }
 }
 
@@ -510,6 +542,8 @@ function parseReviewGateCliArgs(argv) {
       out.preTool = true;
     } else if (a === '--post-tool') {
       out.postTool = true;
+    } else if (a === '--clear-cooldown') {
+      out.clearCooldown = true;
     } else if (a === '--dry-run') {
       out.dryRun = true;
     } else if (a.startsWith('--model=')) {
@@ -664,12 +698,17 @@ function isCliReviewCall(call, expectedModel = null) {
       const scriptBase = stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase();
       if (scriptBase !== 'review-gate.mjs') continue;
       const cliParsed = parseReviewGateCliArgs(stmt.slice(scriptIdx + 1).map((t) => t.text));
+      const allowedLower = expectedModel instanceof Set
+        ? expectedModel
+        : (Array.isArray(expectedModel)
+          ? new Set(expectedModel.filter(Boolean).map((m) => String(m).toLowerCase()))
+          : (expectedModel ? new Set([String(expectedModel).toLowerCase()]) : null));
       const modelOk = cliParsed.hasModelFlag
-        ? (isValidConfiguredModel(cliParsed.model) && (!expectedModel || cliParsed.model.toLowerCase() === expectedModel.toLowerCase()))
+        ? (isValidConfiguredModel(cliParsed.model) && (!allowedLower || allowedLower.has(cliParsed.model.toLowerCase())))
         : true;
       const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
       const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
-      if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.postTool && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelOk) {
+      if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.postTool && !cliParsed.clearCooldown && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelOk) {
         return true;
       }
     }
@@ -684,7 +723,11 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let seq = 0;
   const editedPathsAfterReview = [];
   let hasUnreviewedUnknownEdit = false;
-  const expectedModel = config.model && config.model !== 'inherit' ? config.model : null;
+  const configModels = getConfigModels(config);
+  const hasInherit = configModels.some((m) => m.toLowerCase() === 'inherit');
+  const expectedModelsLower = hasInherit
+    ? null
+    : new Set(configModels.map((m) => m.toLowerCase()));
 
   for (const step of steps) {
     if (step?.isSidechain === true) continue;
@@ -699,11 +742,11 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
       if (REVIEW_TOOLS.has(call.name)) {
         const subType = String(call.input?.subagent_type || '').trim().toLowerCase();
         const subModel = String(call.input?.model || '').trim().toLowerCase();
-        const modelMatches = !expectedModel || subModel === expectedModel.toLowerCase();
+        const modelMatches = !expectedModelsLower || expectedModelsLower.has(subModel);
         if (READONLY_SUBAGENT_TYPES.has(subType) && modelMatches) {
           lastReviewSeq = seq;
         }
-      } else if (isCliReviewCall(call, expectedModel)) {
+      } else if (isCliReviewCall(call, expectedModelsLower)) {
         lastReviewSeq = seq;
       }
     }
@@ -2208,12 +2251,30 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
 }
 
 async function runCliReview(opts) {
-  const rawModel = (opts.hasModelFlag ? opts.model : (loadConfig().model || 'inherit')).trim();
-  if (!isValidConfiguredModel(rawModel)) {
-    process.stderr.write(`[Review Gate] Invalid model for --run: "${rawModel}"\n`);
-    process.exitCode = 2;
-    return;
+  const cfg = loadConfig();
+  const accel = await getAccel();
+  let candidateModels = [];
+  let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
+  if (opts.hasModelFlag) {
+    const explicit = (opts.model || '').trim();
+    if (!isValidConfiguredModel(explicit)) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${explicit}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    candidateModels = [explicit];
+    modelPlan = accel.planModelCandidates([explicit], 'claude', { explicitModel: explicit });
+  } else {
+    const configModels = getConfigModels(cfg).filter((m) => isValidConfiguredModel(m));
+    if (configModels.length === 0) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${cfg.model || ''}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    modelPlan = accel.planModelCandidates(configModels, 'claude');
+    candidateModels = modelPlan.candidates;
   }
+  const rawModel = candidateModels[0];
   let packetData = null;
   let resolvedPacketPath = null;
   let packetToCleanup = null;
@@ -2267,7 +2328,6 @@ async function runCliReview(opts) {
       resolvedTaskFilePath = loadedTask.resolvedPath;
     }
 
-    const accel = await getAccel();
     changes = collectChanges({
       cwd: effectiveCwd,
       files: effectiveFiles,
@@ -2366,6 +2426,9 @@ async function runCliReview(opts) {
   if (opts.dryRun) {
     process.stdout.write(`${JSON.stringify({
       model: rawModel,
+      models: candidateModels,
+      skippedModels: modelPlan.skipped,
+      cooldownMinutes: cfg.cooldownMinutes,
       agent: agentName || null,
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -2412,59 +2475,89 @@ async function runCliReview(opts) {
   const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
   const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
   const runStartedAt = Date.now();
-  liveTracker = createLiveStatusTracker({
-    prefix: LIVE_STATUS_PREFIX,
-    cwd: effectiveCwd,
-    gitRoot: changes.gitRoot,
-    model: rawModel
-  });
+  if (!quiet && modelPlan.skipped.length > 0) {
+    const skippedSummary = modelPlan.skipped
+      .map((s) => `${s.model} (${s.reason}, ${accel.formatCooldownRemaining(s.remainingMs)} left)`)
+      .join(', ');
+    if (modelPlan.allBlocked) {
+      process.stderr.write(`[Review Gate] All configured models are in cooldown (${skippedSummary}); retrying earliest-expiring model ${candidateModels[0]}\n`);
+    } else {
+      process.stderr.write(`[Review Gate] Skipping cooled-down model(s): ${skippedSummary}; starting with ${candidateModels[0]}\n`);
+    }
+  }
 
   const isClaudeResultFailed = (r) => Boolean(
     !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim()
   );
 
-  const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
-    const execPass = async (sid) => {
-      const claudeArgs = [
-        '--print',
-        '--tools', 'Read,Grep,Glob',
-        '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task',
-        '--permission-mode', 'plan',
-        '--output-format', 'stream-json',
-        '--include-partial-messages',
-        '--verbose'
-      ];
-      if (!keepMcp) claudeArgs.push('--strict-mcp-config');
-      if (sid) claudeArgs.push('--resume', sid);
-      else if (!(wantContinue && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
-      if (agentName) claudeArgs.push('--agent', agentName);
-      const addDirs = new Set();
-      if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
-      for (const d of passExtraReadDirs || []) addDirs.add(d);
-      if (addDirs.size > 0) claudeArgs.push('--add-dir', ...addDirs);
-      if (rawModel !== 'inherit') claudeArgs.push('--model', rawModel);
-      return spawnClaudeReview(buildCliLaunch(target, claudeArgs), {
-        cwd: effectiveCwd,
-        input: passPrompt,
-        timeoutMs,
-        stallTimeoutMs,
-        model: rawModel,
-        agentName,
-        heartbeatMs: resolveHeartbeatMs(),
-        quiet,
-        liveTracker: passTracker
-      });
-    };
-    let passRes = await execPass(resumeId);
-    if (resumeId && isClaudeResultFailed(passRes)) {
-      if (!quiet) process.stderr.write('[Review Gate] Claude session --continue failed; falling back to fresh review...\n');
-      passRes = await execPass('');
-    }
-    return passRes;
-  };
+  const overallDeadline = runStartedAt + timeoutMs;
+  let activeModel = candidateModels[0];
+  let res = null;
+  let emptyOutput = true;
+  let failed = true;
 
-  {
-    let res;
+  for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+    const remainingMs = overallDeadline - Date.now();
+    if (candIdx > 0 && remainingMs <= 5_000) {
+      process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+      break;
+    }
+    const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
+    const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+    activeModel = candidateModels[candIdx];
+    if (liveTracker) {
+      if (!liveTracker.isFinished()) {
+        liveTracker.finish({ status: 'error', verdict: 'Fallback' });
+      }
+      liveTracker.cleanup?.();
+    }
+    liveTracker = createLiveStatusTracker({
+      prefix: LIVE_STATUS_PREFIX,
+      cwd: effectiveCwd,
+      gitRoot: changes.gitRoot,
+      model: activeModel
+    });
+
+    const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
+      const execPass = async (sid) => {
+        const claudeArgs = [
+          '--print',
+          '--tools', 'Read,Grep,Glob',
+          '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task',
+          '--permission-mode', 'plan',
+          '--output-format', 'stream-json',
+          '--include-partial-messages',
+          '--verbose'
+        ];
+        if (!keepMcp) claudeArgs.push('--strict-mcp-config');
+        if (sid) claudeArgs.push('--resume', sid);
+        else if (!(wantContinue && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
+        if (agentName) claudeArgs.push('--agent', agentName);
+        const addDirs = new Set();
+        if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
+        for (const d of passExtraReadDirs || []) addDirs.add(d);
+        if (addDirs.size > 0) claudeArgs.push('--add-dir', ...addDirs);
+        if (activeModel !== 'inherit') claudeArgs.push('--model', activeModel);
+        return spawnClaudeReview(buildCliLaunch(target, claudeArgs), {
+          cwd: effectiveCwd,
+          input: passPrompt,
+          timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
+          model: activeModel,
+          agentName,
+          heartbeatMs: resolveHeartbeatMs(),
+          quiet,
+          liveTracker: passTracker
+        });
+      };
+      let passRes = await execPass(resumeId);
+      if (resumeId && isClaudeResultFailed(passRes)) {
+        if (!quiet) process.stderr.write('[Review Gate] Claude session --continue failed; falling back to fresh review...\n');
+        passRes = await execPass('');
+      }
+      return passRes;
+    };
+
     if (shardPlan.enabled) {
       if (!quiet) {
         process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
@@ -2599,10 +2692,30 @@ async function runCliReview(opts) {
         sessionId: ''
       };
     } else {
-      res = await runSingleClaudePass(prompt, { resumeId: prevSessionId });
+      res = await runSingleClaudePass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
     }
-    const emptyOutput = !res.parsedText || !res.parsedText.trim();
-    const failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    emptyOutput = !res.parsedText || !res.parsedText.trim();
+    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    if (!failed) {
+      accel.clearModelCooldown('claude', activeModel);
+      break;
+    }
+    const cls = accel.classifyModelFailure(res);
+    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+      accel.markModelCooldown('claude', activeModel, {
+        cooldownMinutes: cfg.cooldownMinutes,
+        reason: cls.reason,
+        detail: cls.detail
+      });
+    }
+    if (!cls.shouldCooldown) break;
+    if (candIdx + 1 < candidateModels.length) {
+      const nextModel = candidateModels[candIdx + 1];
+      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
+    }
+  }
+  {
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -2626,7 +2739,7 @@ async function runCliReview(opts) {
       accel.saveCheckpoint(ckptPath, {
         status: failed ? 'error' : 'done',
         headCommit: changes.headCommit,
-        model: rawModel,
+        model: activeModel,
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
@@ -2639,7 +2752,7 @@ async function runCliReview(opts) {
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
       sessionId: String(packetData?.sessionId || '').trim(),
-      model: rawModel,
+      model: activeModel,
       reads: res.reads,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
       status: failed ? 'error' : 'done',
@@ -2996,9 +3109,16 @@ function formatShellFileArg(filePath) {
 
 async function main() {
   const cliOpts = parseReviewGateCliArgs(process.argv.slice(2));
-  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) > 1) {
-    process.stderr.write('[Review Gate] --pre-tool, --post-tool, and --run cannot be combined\n');
+  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) + (cliOpts.clearCooldown ? 1 : 0) > 1) {
+    process.stderr.write('[Review Gate] --pre-tool, --post-tool, --run, and --clear-cooldown cannot be combined\n');
     process.exitCode = 2;
+    return;
+  }
+  if (cliOpts.clearCooldown) {
+    const accel = await getAccel();
+    const target = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+    accel.clearModelCooldown('claude', target);
+    process.stdout.write(`[Review Gate] Cleared cooldown for ${target === '*' ? 'all models' : target}\n`);
     return;
   }
   if (cliOpts.preTool) {
@@ -3046,15 +3166,19 @@ async function main() {
     if (analysis.needsReview) {
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
-      const packetPath = VALID_TIERS.has(config.model)
-        ? null
-        : writeReviewRequestPacket({
+      const accel = await getAccel();
+      const modelPlan = accel.planModelCandidates(getConfigModels(config), 'claude');
+      const activePrimary = modelPlan.candidates[0] || config.model;
+      const useCliMultiModel = modelPlan.candidates.length > 1 || !VALID_TIERS.has(activePrimary);
+      const packetPath = useCliMultiModel
+        ? writeReviewRequestPacket({
             cwd: (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd(),
             transcriptPath: transcriptPath || '',
             sessionId: String(payload.session_id || payload.sessionId || '').trim(),
             files: analysis.files,
             userRequest: extractUserContext(transcriptPath)
-          });
+          })
+        : null;
       const fileArgs = analysis.files.map((f) => formatShellFileArg(f)).join(' ');
       const transcriptArg = transcriptPath ? ` --transcript ${formatShellFileArg(transcriptPath)}` : '';
       const cliHint = packetPath
@@ -3062,9 +3186,12 @@ async function main() {
         : (fileArgs
             ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
             : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
-      const invokeHint = VALID_TIERS.has(config.model)
-        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${config.model === 'inherit' ? 'truyền đúng model đang active của phiên hiện tại (`inherit`, tránh tự hạ xuống model nhỏ)' : `\`model: "${config.model}"\``}, có thể đổi qua \`/advisor\`) — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
-        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${config.model}\` với lệnh \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
+      const fallbackNote = modelPlan.candidates.length > 1
+        ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
+        : '';
+      const invokeHint = !useCliMultiModel
+        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${activePrimary === 'inherit' ? 'truyền đúng model đang active của phiên hiện tại (`inherit`, tránh tự hạ xuống model nhỏ)' : `\`model: "${activePrimary}"\``}, có thể đổi qua \`/advisor\`) — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
+        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${activePrimary}\`${fallbackNote} với lệnh \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [

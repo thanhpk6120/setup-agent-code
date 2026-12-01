@@ -18,7 +18,27 @@ interface PiInstance {
   sendUserMessage?(content: string, options?: { deliverAs?: 'steer' | 'followUp' }): void | Promise<void>;
 }
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
+interface ReviewGateConfig {
+  enabled: boolean;
+  model: string;
+  models: string[];
+  cooldownMinutes: number;
+}
+interface CooldownEntry {
+  blockedUntil: number;
+  failedAt: number;
+  reason: string;
+  detail: string;
+}
+
+const DEFAULT_COOLDOWN_MINUTES = 30;
+const DEFAULT_CONFIG: ReviewGateConfig = {
+  enabled: true,
+  model: 'inherit',
+  models: ['inherit'],
+  cooldownMinutes: DEFAULT_COOLDOWN_MINUTES
+};
+const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resource_exhausted|limit reached|usage limit|insufficient[\s_-]?quota|credit|billing|overloaded|capacity|529|503)\b/i;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch', 'write_file', 'edit_file', 'ast_edit']);
 const DOC_ONLY_EXTS = new Set(['.md', '.txt', '.mdx']);
 const READONLY_TOOLS = new Set([
@@ -42,36 +62,154 @@ function getConfigPath(): string {
   return path.join(os.homedir(), '.omp', 'agent', 'review-gate.json');
 }
 
-function loadConfig(): { enabled: boolean; model: string } {
+function getCooldownPath(): string {
+  const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || '').trim();
+  if (override) return path.resolve(override);
+  const baseDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+    : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate');
+  return path.join(baseDir, 'model-cooldown-omp.json');
+}
+
+function readActiveCooldowns(now = Date.now()): Record<string, CooldownEntry> {
+  const filePath = getCooldownPath();
   try {
-    const raw = fs.readFileSync(getConfigPath(), 'utf8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
-    const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const model = rawModel && !/\s/.test(rawModel) ? rawModel : DEFAULT_CONFIG.model;
-    return { enabled, model };
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const active: Record<string, CooldownEntry> = {};
+    for (const [model, rawEntry] of Object.entries(parsed)) {
+      if (!rawEntry || typeof rawEntry !== 'object') continue;
+      const e = rawEntry as Record<string, unknown>;
+      const blockedUntil = Number(e.blockedUntil);
+      if (!Number.isFinite(blockedUntil) || blockedUntil <= now) continue;
+      active[model] = {
+        blockedUntil,
+        failedAt: Number.isFinite(Number(e.failedAt)) ? Number(e.failedAt) : now,
+        reason: typeof e.reason === 'string' ? e.reason : 'error',
+        detail: typeof e.detail === 'string' ? e.detail : ''
+      };
+    }
+    return active;
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return {};
   }
 }
 
-function extractEditedPath(input: unknown): string {
-  if (!input || typeof input !== 'object') return '';
-  const obj = input as Record<string, unknown>;
-  return String(obj.file_path || obj.filePath || obj.path || obj.Path || obj.file || '');
+function writeCooldownsAtomic(state: Record<string, CooldownEntry>): void {
+  const filePath = getCooldownPath();
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const payload = `${JSON.stringify(state, null, 2)}\n`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch {
+    // Best-effort cache write.
+  }
 }
 
-function isReadOnlyTaskCall(input: unknown, config: { model: string }): boolean {
+function markOmpModelCooldown(model: string, cooldownMinutes: number, detail = ''): void {
+  const key = String(model || '').trim();
+  if (!key || !Number.isFinite(cooldownMinutes) || cooldownMinutes <= 0) return;
+  const now = Date.now();
+  const state = readActiveCooldowns(now);
+  const reason = QUOTA_ERROR_RE.test(detail) ? 'quota' : 'error';
+  state[key] = {
+    blockedUntil: now + Math.round(cooldownMinutes * 60_000),
+    failedAt: now,
+    reason,
+    detail: String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+  };
+  writeCooldownsAtomic(state);
+}
+
+function clearOmpModelCooldown(model: string): void {
+  const key = String(model || '').trim();
+  if (!key) return;
+  const state = readActiveCooldowns();
+  if (!(key in state)) return;
+  delete state[key];
+  writeCooldownsAtomic(state);
+}
+
+function selectActiveModels(models: string[]): { candidates: string[]; allBlocked: boolean } {
+  const list = Array.isArray(models) && models.length > 0 ? models : [DEFAULT_CONFIG.model];
+  const active = readActiveCooldowns();
+  const avail = list.filter((m) => !active[m]);
+  if (avail.length > 0) return { candidates: avail, allBlocked: false };
+  const sorted = [...list].sort((a, b) => Number(active[a]?.blockedUntil || 0) - Number(active[b]?.blockedUntil || 0));
+  return { candidates: sorted, allBlocked: true };
+}
+
+function loadConfig(): ReviewGateConfig {
+  try {
+    const raw = fs.readFileSync(getConfigPath(), 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+    const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
+    let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
+    if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
+      const n = Number(parsed.cooldownMinutes);
+      if (Number.isFinite(n) && n >= 0) cooldownMinutes = Math.min(24 * 60, Math.round(n * 100) / 100);
+    }
+    const collectValid = (items: unknown[]): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const item of items) {
+        if (typeof item !== 'string') continue;
+        const val = item.trim();
+        if (!val || /\s/.test(val)) continue;
+        const norm = val.toLowerCase() === 'inherit' ? 'inherit' : val;
+        const key = norm.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(norm);
+        if (out.length >= 16) break;
+      }
+      return out;
+    };
+    let models = Array.isArray(parsed.models) ? collectValid(parsed.models) : [];
+    if (models.length === 0 && typeof parsed.model === 'string') {
+      models = collectValid([parsed.model]);
+    }
+    if (models.length === 0) models.push(DEFAULT_CONFIG.model);
+    return { enabled, model: models[0], models, cooldownMinutes };
+  } catch {
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
+  }
+}
+
+function extractTaskModel(input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const obj = input as Record<string, unknown>;
+  const direct = String(obj.model || '').trim();
+  if (direct) return direct;
+  if (Array.isArray(obj.tasks) && obj.tasks.length > 0) {
+    const first = obj.tasks[0] as Record<string, unknown> | null;
+    if (first && typeof first === 'object' && typeof first.model === 'string') {
+      return first.model.trim();
+    }
+  }
+  return '';
+}
+
+function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
   if (!input || typeof input !== 'object') return false;
   const obj = input as Record<string, unknown>;
-  const expectedModel = config.model && config.model !== 'inherit' ? config.model.trim().toLowerCase() : '';
+  const list = Array.isArray(config.models) && config.models.length > 0 ? config.models : [config.model];
+  const hasInherit = list.some((m) => m.toLowerCase() === 'inherit');
+  const allowedLower = hasInherit ? null : new Set(list.map((m) => m.trim().toLowerCase()));
   const directKind = String(obj.agent || obj.subagent_type || obj.agent_type || obj.type || '').trim().toLowerCase();
   if (directKind) {
     if (!READONLY_AGENT_TYPES.has(directKind)) return false;
-    if (!expectedModel) return true;
+    if (!allowedLower) return true;
     const directModel = String(obj.model || '').trim().toLowerCase();
-    return directModel === expectedModel;
+    return allowedLower.has(directModel);
   }
   if (Array.isArray(obj.tasks) && obj.tasks.length > 0) {
     const parentModel = String(obj.model || '').trim().toLowerCase();
@@ -80,12 +218,18 @@ function isReadOnlyTaskCall(input: unknown, config: { model: string }): boolean 
       const t = item as Record<string, unknown>;
       const kind = String(t.agent || t.subagent_type || t.agent_type || t.type || '').trim().toLowerCase();
       if (!READONLY_AGENT_TYPES.has(kind)) return false;
-      if (!expectedModel) return true;
+      if (!allowedLower) return true;
       const itemModel = String(t.model || parentModel || '').trim().toLowerCase();
-      return itemModel === expectedModel;
+      return allowedLower.has(itemModel);
     });
   }
   return false;
+}
+
+function extractEditedPath(input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const obj = input as Record<string, unknown>;
+  return String(obj.file_path || obj.filePath || obj.path || obj.Path || obj.file || '');
 }
 
 function isIndependentReviewerTask(input: unknown): boolean {
@@ -136,13 +280,15 @@ export default function (pi: PiInstance) {
   let unknownEdit = false;
   let blockedOnce = false;
   let editSeq = 0;
-  const pendingReviewById = new Map<string, { seq: number; report: boolean }>();
-  const pendingAnonymousReviewSeqs: Array<{ seq: number; report: boolean }> = [];
+  let fallbackRetries = 0;
+  const pendingReviewById = new Map<string, { seq: number; report: boolean; model: string }>();
+  const pendingAnonymousReviewSeqs: Array<{ seq: number; report: boolean; model: string }> = [];
 
   const resetDirty = (clearSession = false) => {
     editedFiles = new Set<string>();
     unknownEdit = false;
     blockedOnce = false;
+    fallbackRetries = 0;
     if (clearSession) {
       editSeq = 0;
       pendingReviewById.clear();
@@ -166,11 +312,13 @@ export default function (pi: PiInstance) {
       return { block: true, reason: READONLY_DENY_REASON };
     }
 
-    if (tool === 'task' && isReadOnlyTaskCall(obj.input, loadConfig())) {
+    const cfg = loadConfig();
+    if (tool === 'task' && isReadOnlyTaskCall(obj.input, cfg)) {
       const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
       const shouldReport = isIndependentReviewerTask(obj.input);
-      if (callId) pendingReviewById.set(callId, { seq: editSeq, report: shouldReport });
-      else pendingAnonymousReviewSeqs.push({ seq: editSeq, report: shouldReport });
+      const taskModel = extractTaskModel(obj.input) || 'inherit';
+      if (callId) pendingReviewById.set(callId, { seq: editSeq, report: shouldReport, model: taskModel });
+      else pendingAnonymousReviewSeqs.push({ seq: editSeq, report: shouldReport, model: taskModel });
       return;
     }
 
@@ -188,7 +336,7 @@ export default function (pi: PiInstance) {
     const obj = event as Record<string, unknown>;
     const tool = String(obj.toolName || obj.name || '').trim().toLowerCase();
     const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
-    let recorded: { seq: number; report: boolean } | undefined;
+    let recorded: { seq: number; report: boolean; model: string } | undefined;
     if (callId && pendingReviewById.has(callId)) {
       recorded = pendingReviewById.get(callId);
       pendingReviewById.delete(callId);
@@ -197,15 +345,27 @@ export default function (pi: PiInstance) {
     }
     if (recorded === undefined) return;
     const statusStr = String(obj.status || '').trim().toLowerCase();
+    const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
     const failed = obj.isError === true
       || obj.error != null
       || obj.ok === false
       || statusStr === 'error'
       || statusStr === 'failed'
-      || statusStr === 'cancelled'
-      || statusStr === 'aborted';
-    if (!failed && recorded.seq === editSeq) {
-      resetDirty();
+      || userCancelled;
+    if (!failed) {
+      if (recorded.model) clearOmpModelCooldown(recorded.model);
+      if (recorded.seq === editSeq) resetDirty();
+    } else if (!userCancelled && recorded.model) {
+      const cfg = loadConfig();
+      const errDetail = typeof obj.error === 'string'
+        ? obj.error
+        : extractReviewResultText(obj);
+      markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
+      const nextPlan = selectActiveModels(cfg.models);
+      if (!nextPlan.allBlocked && fallbackRetries < cfg.models.length - 1) {
+        fallbackRetries += 1;
+        blockedOnce = false;
+      }
     }
     if (!failed && recorded.report) {
       const formatted = formatReviewSummaryMessage(extractReviewResultText(obj));
@@ -247,7 +407,14 @@ export default function (pi: PiInstance) {
     blockedOnce = true;
 
     const targetHint = files.length ? ` (${files.map((f) => path.basename(f)).join(', ')})` : '';
-    const modelHint = config.model === 'inherit' ? 'model mặc định (`inherit`)' : `model \`${config.model}\``;
+    const plan = selectActiveModels(config.models);
+    const activePrimary = plan.candidates[0] || config.model;
+    const fallbackNote = plan.candidates.length > 1
+      ? ` (fallback: ${plan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
+      : '';
+    const modelHint = activePrimary === 'inherit'
+      ? `model mặc định (\`inherit\`)${fallbackNote}`
+      : `model \`${activePrimary}\`${fallbackNote}`;
     if (typeof pi.sendUserMessage === 'function') {
       return pi.sendUserMessage(
         [

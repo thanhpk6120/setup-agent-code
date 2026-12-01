@@ -1,4 +1,8 @@
 {
+  "_comment": "Priority list of review models. If a model fails or hits quota, it is locked for cooldownMinutes and review-gate falls back to the next model.",
   "enabled": true,
-  "model": "inherit"
+  "models": [
+    "inherit"
+  ],
+  "cooldownMinutes": 30
 }

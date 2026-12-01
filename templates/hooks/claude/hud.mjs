@@ -1344,14 +1344,47 @@ function shortenModelName(modelId) {
     .slice(0, 22);
 }
 
+function readReviewGateCooldowns(runner) {
+  const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || "").trim();
+  const filePath = override
+    ? resolve(override)
+    : join(
+        process.platform === "win32"
+          ? join(process.env.LOCALAPPDATA || tmpdir(), "review-gate")
+          : join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "review-gate"),
+        `model-cooldown-${runner}.json`
+      );
+  const raw = readJson(filePath);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const now = Date.now();
+  const active = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v && typeof v === "object" && Number(v.blockedUntil) > now) active[k] = v;
+  }
+  return active;
+}
+
 function readReviewGateBadge() {
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   const cfg = readJson(join(configDir, "review-gate.json"));
   if (!cfg || typeof cfg !== "object") return null;
   if (cfg.enabled === false) return `${ANSI.dim}RG:off${ANSI.reset}`;
-  const model = typeof cfg.model === "string" ? cfg.model.trim() : "";
-  if (!model || model === "inherit") return null;
-  return `${ANSI.dim}RG:${model.slice(0, 18)}${ANSI.reset}`;
+  let rawModels = Array.isArray(cfg.models)
+    ? cfg.models.filter((m) => typeof m === "string" && m.trim()).map((m) => m.trim())
+    : [];
+  if (rawModels.length === 0 && typeof cfg.model === "string" && cfg.model.trim()) {
+    rawModels = [cfg.model.trim()];
+  }
+  if (rawModels.length === 0) return null;
+  const cooldowns = readReviewGateCooldowns("claude");
+  const available = rawModels.filter((m) => !cooldowns[m]);
+  const activeModel = available.length > 0
+    ? available[0]
+    : [...rawModels].sort((a, b) => Number(cooldowns[a]?.blockedUntil || 0) - Number(cooldowns[b]?.blockedUntil || 0))[0];
+  const lockedCount = rawModels.length - available.length;
+  if (!activeModel || (activeModel === "inherit" && lockedCount === 0)) return null;
+  const lockSuffix = lockedCount > 0 ? `(${lockedCount}x)` : "";
+  return `${ANSI.dim}RG:${activeModel.slice(0, 18)}${lockSuffix}${ANSI.reset}`;
 }
 
 function computeLiveWorkspaceKey(dirPath) {

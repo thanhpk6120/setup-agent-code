@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|<model>|on|off|status] to switch reviewer model or toggle review-gate.
+description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|<model>[,<fallback>...]|on|off|unlock|status] to switch reviewer model, manage cooldowns, or toggle review-gate.
 ---
 
 # /advisor — Configure Independent Reviewer (`review-gate`)
@@ -11,25 +11,31 @@ Manage the Independent Reviewer (`review-gate`) configuration stored at `~/.omp/
 
 - `model`: `"inherit"` or a valid OMP model pattern/ID with no spaces (default: `"inherit"`, runs via strictly read-only `task` agent `~/.omp/agent/agents/advisor-readonly.md` enforced at runtime by `~/.omp/extensions/review-gate.ts`, using shared criteria `~/.omp/agent/review-prompt.md`, 30m review budget, unlimited dependency-tracing file reads)
 - `enabled`: `true` | `false` (default: `true`)
+- `models`: optional ordered array of fallback models. Backward-compatible with single `model`. When a review task fails or hits quota/rate-limit, that model is locked in cache (`model-cooldown-omp.json`) for `cooldownMinutes` (default: `30`) and review-gate automatically falls back to the next model.
+- `cooldownMinutes`: number of minutes to lock a failed/rate-limited model before retrying (default: `30`; `0` disables cooldown).
 - Execution policy: Independent Reviewer / Advisor operates in strict read-only mode (unlimited dependency-tracing file reads, bug + spec compliance review, `[Critical]`/`[High]`/`[Medium]` findings; never edits files or runs commands/tests).
 - Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
 
 ## Behavior by Argument
 
-Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "model": "inherit"}`):
+Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "models": ["inherit"], "cooldownMinutes": 30}`):
 
 1. **No argument or `status`**:
    - Do not modify the file.
-   - Report the current `enabled` and `model` values, plus valid options (`inherit`, `<model>`, `on`, `off`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-omp.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-omp.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-omp.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `<model>`, comma-separated list, `on`, `off`, `unlock`).
 2. **`on` or `enable`**:
-   - Set `enabled: true` (keep existing `model`, or `"inherit"` if unset).
+   - Set `enabled: true` (preserve existing `models`/`model` and `cooldownMinutes`).
    - Write the updated JSON back and confirm.
 3. **`off` or `disable`**:
-   - Set `enabled: false` (keep existing `model`, or `"inherit"` if unset).
+   - Set `enabled: false` (preserve existing `models`/`model` and `cooldownMinutes`).
    - Write the updated JSON back and confirm.
-4. **Any valid model name (`inherit` or a non-empty model string without spaces)**:
-   - Set `model` to the requested value (keep existing `enabled`, or `true` if unset).
-   - Write the updated JSON back and confirm.
-5. **Invalid argument (contains spaces or empty)**:
+4. **`unlock`** (case-insensitive):
    - Do not modify `review-gate.json`.
-   - Show usage: `/advisor [inherit|<model>|on|off|status]`.
+   - Resolve the cooldown file the same way as `status` (`REVIEW_GATE_COOLDOWN_FILE` override first, otherwise `%LOCALAPPDATA%\review-gate\model-cooldown-omp.json` on Windows or `$XDG_CACHE_HOME` / `~/.cache/review-gate/model-cooldown-omp.json` on macOS/Linux), write `{}` to it, and confirm cooldowns are cleared.
+5. **Any valid model name or comma-separated list (`inherit` or non-empty model strings without spaces, excluding reserved keywords `status`/`on`/`enable`/`off`/`disable`/`help`/`unlock`)**:
+   - Split on `,`, trim each segment, and fail closed if any segment is empty (e.g. `a,,b` or trailing `,`), contains spaces, is a reserved keyword, or is duplicated.
+   - If a comma-separated list was provided, set `models` to that validated list; if a single model was provided and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled` and `cooldownMinutes`.
+   - Write the updated JSON back and confirm.
+6. **Invalid argument (contains spaces, empty segments, or empty)**:
+   - Do not modify `review-gate.json`.
+   - Show usage: `/advisor [inherit|<model>[,<fallback>...]|on|off|unlock|status]`.

@@ -19,8 +19,9 @@ async function getAccel() {
   return _accelPromise;
 }
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_COOLDOWN_MINUTES = 30;
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -48,7 +49,7 @@ const DEFAULT_TIMEOUT_MS = (DEFAULT_TIMEOUT_SEC + 10) * 1000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
-  '--run', '--pre-tool', '--post-tool', '--dry-run', '--model', '--cwd', '--files',
+  '--run', '--pre-tool', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
   '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
@@ -158,17 +159,51 @@ function isValidConfiguredModel(rawModel) {
   return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
 }
 
+function normalizeConfiguredModel(rawModel) {
+  const val = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!val || !isValidConfiguredModel(val)) return '';
+  return val.toLowerCase() === 'inherit' ? 'inherit' : val;
+}
+
+function getConfigModels(config) {
+  if (Array.isArray(config?.models) && config.models.length > 0) return config.models;
+  const m = typeof config?.model === 'string' ? config.model.trim() : '';
+  return m ? [m] : [DEFAULT_CONFIG.model];
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const model = isValidConfiguredModel(rawModel) ? (rawModel.toLowerCase() === 'inherit' ? 'inherit' : rawModel) : DEFAULT_CONFIG.model;
-    return { enabled, model };
+    let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
+    if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
+      const n = Number(parsed.cooldownMinutes);
+      if (Number.isFinite(n) && n >= 0) cooldownMinutes = Math.min(24 * 60, Math.round(n * 100) / 100);
+    }
+    const collectValid = (items) => {
+      const out = [];
+      const seen = new Set();
+      for (const item of items) {
+        const norm = normalizeConfiguredModel(item);
+        if (!norm) continue;
+        const key = norm.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(norm);
+        if (out.length >= 16) break;
+      }
+      return out;
+    };
+    let models = Array.isArray(parsed.models) ? collectValid(parsed.models) : [];
+    if (models.length === 0 && typeof parsed.model === 'string') {
+      models = collectValid([parsed.model]);
+    }
+    if (models.length === 0) models.push(DEFAULT_CONFIG.model);
+    return { enabled, model: models[0], models, cooldownMinutes };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
   }
 }
 
@@ -553,6 +588,7 @@ function parseReviewGateCliArgs(argv) {
     if (a === '--run') out.run = true;
     else if (a === '--pre-tool') out.preTool = true;
     else if (a === '--post-tool') out.postTool = true;
+    else if (a === '--clear-cooldown') out.clearCooldown = true;
     else if (a === '--dry-run') out.dryRun = true;
     else if (a.startsWith('--model=')) { out.hasModelFlag = true; out.model = a.slice('--model='.length).trim(); }
     else if (a === '--model') {
@@ -726,12 +762,17 @@ function isCliReviewCall(call, expectedModel = null) {
       const scriptBase = stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase();
       if (scriptBase !== 'review-gate.mjs') continue;
       const cliParsed = parseReviewGateCliArgs(stmt.slice(scriptIdx + 1).map((t) => t.text));
+      const allowedLower = expectedModel instanceof Set
+        ? expectedModel
+        : (Array.isArray(expectedModel)
+          ? new Set(expectedModel.filter(Boolean).map((m) => String(m).toLowerCase()))
+          : (expectedModel ? new Set([String(expectedModel).toLowerCase()]) : null));
       const modelOk = cliParsed.hasModelFlag
-        ? (isValidConfiguredModel(cliParsed.model) && (!expectedModel || cliParsed.model.toLowerCase() === expectedModel.toLowerCase()))
+        ? (isValidConfiguredModel(cliParsed.model) && (!allowedLower || allowedLower.has(cliParsed.model.toLowerCase())))
         : true;
       const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
       const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
-      if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.postTool && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelOk) return true;
+      if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.postTool && !cliParsed.clearCooldown && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelOk) return true;
     }
     return false;
   };
@@ -753,7 +794,11 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let seq = 0;
   const editedPathsAfterReview = [];
   let hasUnreviewedUnknownEdit = false;
-  const expectedModel = config.model && config.model !== 'inherit' ? config.model : null;
+  const configModels = getConfigModels(config);
+  const hasInherit = configModels.some((m) => m.toLowerCase() === 'inherit');
+  const expectedModelsLower = hasInherit
+    ? null
+    : new Set(configModels.map((m) => m.toLowerCase()));
 
   for (const step of steps) {
     for (const call of extractToolCalls(step)) {
@@ -772,9 +817,9 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
           call.input?.agent_type || call.input?.subagent_type || call.input?.TypeName || ''
         ).trim().toLowerCase();
         const subModel = String(call.input?.model || '').trim();
-        const modelMatches = !expectedModel || subModel.toLowerCase() === expectedModel.toLowerCase();
+        const modelMatches = !expectedModelsLower || expectedModelsLower.has(subModel.toLowerCase());
         if (READONLY_AGENT_TYPES.has(agentType) && modelMatches) lastReviewSeq = seq;
-      } else if (isCliReviewCall(call, expectedModel)) {
+      } else if (isCliReviewCall(call, expectedModelsLower)) {
         lastReviewSeq = seq;
       }
     }
@@ -1862,12 +1907,30 @@ function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 }
 
 async function runCliReview(opts) {
-  const rawModel = (opts.hasModelFlag ? opts.model : (loadConfig().model || 'inherit')).trim();
-  if (!isValidConfiguredModel(rawModel)) {
-    process.stderr.write(`[Review Gate] Invalid model for --run: "${rawModel}"\n`);
-    process.exitCode = 2;
-    return;
+  const cfg = loadConfig();
+  const accel = await getAccel();
+  let candidateModels = [];
+  let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
+  if (opts.hasModelFlag) {
+    const explicit = (opts.model || '').trim();
+    if (!isValidConfiguredModel(explicit)) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${explicit}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    candidateModels = [explicit];
+    modelPlan = accel.planModelCandidates([explicit], 'codex', { explicitModel: explicit });
+  } else {
+    const configModels = getConfigModels(cfg).filter((m) => isValidConfiguredModel(m));
+    if (configModels.length === 0) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${cfg.model || ''}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    modelPlan = accel.planModelCandidates(configModels, 'codex');
+    candidateModels = modelPlan.candidates;
   }
+  const rawModel = candidateModels[0];
   let packetData = null;
   let resolvedPacketPath = null;
   let packetToCleanup = null;
@@ -1920,7 +1983,6 @@ async function runCliReview(opts) {
       resolvedTaskFilePath = loadedTask.resolvedPath;
     }
 
-    const accel = await getAccel();
     changes = collectChanges({
       cwd: effectiveCwd,
       files: effectiveFiles,
@@ -2019,6 +2081,9 @@ async function runCliReview(opts) {
   if (opts.dryRun) {
     process.stdout.write(`${JSON.stringify({
       model: rawModel,
+      models: candidateModels,
+      skippedModels: modelPlan.skipped,
+      cooldownMinutes: cfg.cooldownMinutes,
       sandbox: 'read-only',
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -2065,65 +2130,88 @@ async function runCliReview(opts) {
   const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
   const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
   const runStartedAt = Date.now();
+  if (!quiet && modelPlan.skipped.length > 0) {
+    const skippedSummary = modelPlan.skipped
+      .map((s) => `${s.model} (${s.reason}, ${accel.formatCooldownRemaining(s.remainingMs)} left)`)
+      .join(', ');
+    if (modelPlan.allBlocked) {
+      process.stderr.write(`[Review Gate] All configured models are in cooldown (${skippedSummary}); retrying earliest-expiring model ${candidateModels[0]}\n`);
+    } else {
+      process.stderr.write(`[Review Gate] Skipping cooled-down model(s): ${skippedSummary}; starting with ${candidateModels[0]}\n`);
+    }
+  }
 
   const isCodexResultFailed = (r) => Boolean(
     !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim()
   );
 
-  const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs } = {}) => {
-    const execPass = async (tid) => {
-      let codexArgs;
-      if (tid) {
-        codexArgs = [
-          'exec', 'resume', tid,
-          '--json',
-          '--skip-git-repo-check',
-          '-c', 'sandbox_mode="read-only"',
-          '-c', 'approval_policy="never"',
-          ...mcpDisableArgs
-        ];
-        if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
-          codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
-        }
-        if (rawModel !== 'inherit') codexArgs.push('--model', rawModel);
-        codexArgs.push('-');
-      } else {
-        codexArgs = [
-          'exec',
-          '--sandbox', 'read-only',
-          ...((wantContinue && !shardPlan.enabled) ? [] : ['--ephemeral']),
-          '--json',
-          '--skip-git-repo-check',
-          '-c', 'approval_policy="never"',
-          '-C', path.resolve(effectiveCwd),
-          ...mcpDisableArgs
-        ];
-        if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
-          codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
-        }
-        if (rawModel !== 'inherit') codexArgs.push('--model', rawModel);
-        codexArgs.push('-');
-      }
-      return spawnCodexReview(buildCliLaunch(target, codexArgs), {
-        cwd: effectiveCwd,
-        input: passPrompt,
-        timeoutMs,
-        stallTimeoutMs,
-        model: rawModel,
-        heartbeatMs: resolveHeartbeatMs(),
-        quiet
-      });
-    };
-    let passRes = await execPass(resumeId);
-    if (resumeId && isCodexResultFailed(passRes)) {
-      if (!quiet) process.stderr.write('[Review Gate] Codex session --continue failed; falling back to fresh review...\n');
-      passRes = await execPass('');
-    }
-    return passRes;
-  };
+  const overallDeadline = runStartedAt + timeoutMs;
+  let activeModel = candidateModels[0];
+  let res = null;
+  let emptyOutput = true;
+  let failed = true;
 
-  {
-    let res;
+  for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+    const remainingMs = overallDeadline - Date.now();
+    if (candIdx > 0 && remainingMs <= 5_000) {
+      process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+      break;
+    }
+    const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
+    const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+    activeModel = candidateModels[candIdx];
+    const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs } = {}) => {
+      const execPass = async (tid) => {
+        let codexArgs;
+        if (tid) {
+          codexArgs = [
+            'exec', 'resume', tid,
+            '--json',
+            '--skip-git-repo-check',
+            '-c', 'sandbox_mode="read-only"',
+            '-c', 'approval_policy="never"',
+            ...mcpDisableArgs
+          ];
+          if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
+            codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
+          }
+          if (activeModel !== 'inherit') codexArgs.push('--model', activeModel);
+          codexArgs.push('-');
+        } else {
+          codexArgs = [
+            'exec',
+            '--sandbox', 'read-only',
+            ...((wantContinue && !shardPlan.enabled) ? [] : ['--ephemeral']),
+            '--json',
+            '--skip-git-repo-check',
+            '-c', 'approval_policy="never"',
+            '-C', path.resolve(effectiveCwd),
+            ...mcpDisableArgs
+          ];
+          if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
+            codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
+          }
+          if (activeModel !== 'inherit') codexArgs.push('--model', activeModel);
+          codexArgs.push('-');
+        }
+        return spawnCodexReview(buildCliLaunch(target, codexArgs), {
+          cwd: effectiveCwd,
+          input: passPrompt,
+          timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
+          model: activeModel,
+          heartbeatMs: resolveHeartbeatMs(),
+          quiet
+        });
+      };
+      let passRes = await execPass(resumeId);
+      if (resumeId && isCodexResultFailed(passRes)) {
+        if (!quiet) process.stderr.write('[Review Gate] Codex session --continue failed; falling back to fresh review...\n');
+        passRes = await execPass('');
+      }
+      return passRes;
+    };
+
     if (shardPlan.enabled) {
       if (!quiet) {
         process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
@@ -2220,10 +2308,30 @@ async function runCliReview(opts) {
         threadId: ''
       };
     } else {
-      res = await runSingleCodexPass(prompt, { resumeId: prevSessionId });
+      res = await runSingleCodexPass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
     }
-    const emptyOutput = !res.parsedText || !res.parsedText.trim();
-    const failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    emptyOutput = !res.parsedText || !res.parsedText.trim();
+    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    if (!failed) {
+      accel.clearModelCooldown('codex', activeModel);
+      break;
+    }
+    const cls = accel.classifyModelFailure(res);
+    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+      accel.markModelCooldown('codex', activeModel, {
+        cooldownMinutes: cfg.cooldownMinutes,
+        reason: cls.reason,
+        detail: cls.detail
+      });
+    }
+    if (!cls.shouldCooldown) break;
+    if (candIdx + 1 < candidateModels.length) {
+      const nextModel = candidateModels[candIdx + 1];
+      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
+    }
+  }
+  {
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -2240,7 +2348,7 @@ async function runCliReview(opts) {
       accel.saveCheckpoint(ckptPath, {
         status: failed ? 'error' : 'done',
         headCommit: changes.headCommit,
-        model: rawModel,
+        model: activeModel,
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
@@ -2253,7 +2361,7 @@ async function runCliReview(opts) {
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
       sessionId: String(packetData?.sessionId || '').trim(),
-      model: rawModel,
+      model: activeModel,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
       status: failed ? 'error' : 'done',
       verdict,
@@ -3078,9 +3186,16 @@ function formatShellFileArg(filePath) {
 
 async function main() {
   const cliOpts = parseReviewGateCliArgs(process.argv.slice(2));
-  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) > 1) {
-    process.stderr.write('[Review Gate] --pre-tool, --post-tool, and --run cannot be combined\n');
+  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) + (cliOpts.clearCooldown ? 1 : 0) > 1) {
+    process.stderr.write('[Review Gate] --pre-tool, --post-tool, --run, and --clear-cooldown cannot be combined\n');
     process.exitCode = 2;
+    return;
+  }
+  if (cliOpts.clearCooldown) {
+    const accel = await getAccel();
+    const target = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+    accel.clearModelCooldown('codex', target);
+    process.stdout.write(`[Review Gate] Cleared cooldown for ${target === '*' ? 'all models' : target}\n`);
     return;
   }
   if (cliOpts.preTool) {
@@ -3128,7 +3243,11 @@ async function main() {
     if (analysis.needsReview) {
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
-      const packetPath = config.model === 'inherit'
+      const accel = await getAccel();
+      const modelPlan = accel.planModelCandidates(getConfigModels(config), 'codex');
+      const activePrimary = modelPlan.candidates[0] || config.model;
+      const useCliPacket = activePrimary !== 'inherit' || modelPlan.candidates.length > 1;
+      const packetPath = !useCliPacket
         ? null
         : writeReviewRequestPacket({
             cwd: (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd(),
@@ -3144,7 +3263,10 @@ async function main() {
         : (fileArgs
             ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
             : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
-      const modelHint = config.model === 'inherit' ? 'model mặc định (`inherit`)' : `\`model: "${config.model}"\``;
+      const fallbackNote = modelPlan.candidates.length > 1
+        ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
+        : '';
+      const modelHint = activePrimary === 'inherit' ? 'model mặc định (`inherit`)' : `\`model: "${activePrimary}"\`${fallbackNote}`;
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [

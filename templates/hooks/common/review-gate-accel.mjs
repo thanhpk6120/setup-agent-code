@@ -1342,3 +1342,219 @@ export function mergeShardResults(shardResults = [], synthesisResult = null) {
     text: issuesOnly.map((s) => `### [${s.id}: ${s.label}]\n${s.text.trim()}`).join('\n\n')
   };
 }
+
+// ---------------------------------------------------------------------------
+// 7. Multi-model fallback & per-model failure cooldown (circuit breaker)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_COOLDOWN_MINUTES = 30;
+const MAX_COOLDOWN_MINUTES = 24 * 60;
+const MAX_CONFIG_MODELS = 16;
+const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resource_exhausted|limit reached|usage limit|insufficient[\s_-]?quota|credit|billing|overloaded|capacity|529|503)\b/i;
+
+export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', validateModel = null, normalizeModel = null } = {}) {
+  const fallbackModel = String(defaultModel || 'inherit');
+  if (!parsed || typeof parsed !== 'object') {
+    return { enabled: true, model: fallbackModel, models: [fallbackModel], cooldownMinutes: DEFAULT_COOLDOWN_MINUTES };
+  }
+  const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : true;
+  const rawCooldown = parsed.cooldownMinutes;
+  let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
+  if (rawCooldown !== undefined && rawCooldown !== null && rawCooldown !== '') {
+    const n = Number(rawCooldown);
+    if (Number.isFinite(n) && n >= 0) {
+      cooldownMinutes = Math.min(MAX_COOLDOWN_MINUTES, Math.round(n * 100) / 100);
+    }
+  }
+
+  const collectValid = (items) => {
+    const out = [];
+    const seen = new Set();
+    for (const item of items) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (validateModel && !validateModel(trimmed)) continue;
+      const normalized = normalizeModel ? normalizeModel(trimmed) : trimmed;
+      if (!normalized) continue;
+      const dedupeKey = normalized.toLowerCase();
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push(normalized);
+      if (out.length >= MAX_CONFIG_MODELS) break;
+    }
+    return out;
+  };
+
+  let models = Array.isArray(parsed.models) ? collectValid(parsed.models) : [];
+  if (models.length === 0 && typeof parsed.model === 'string') {
+    models = collectValid([parsed.model]);
+  }
+  if (models.length === 0) {
+    models.push(fallbackModel);
+  }
+  return { enabled, model: models[0], models, cooldownMinutes };
+}
+
+export function getModelCooldownPath(runner = 'default') {
+  const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || '').trim();
+  if (override) return path.resolve(override);
+  const safeRunner = String(runner || 'default').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_') || 'default';
+  const baseDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+    : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate');
+  return path.join(baseDir, `model-cooldown-${safeRunner}.json`);
+}
+
+export function readModelCooldowns(runner = 'default', { now = Date.now(), cooldownPath = '' } = {}) {
+  const filePath = cooldownPath || getModelCooldownPath(runner);
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const active = {};
+    for (const [model, entry] of Object.entries(parsed)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const blockedUntil = Number(entry.blockedUntil);
+      if (!Number.isFinite(blockedUntil) || blockedUntil <= now) continue;
+      active[model] = {
+        blockedUntil,
+        failedAt: Number.isFinite(Number(entry.failedAt)) ? Number(entry.failedAt) : now,
+        reason: typeof entry.reason === 'string' ? entry.reason : 'error',
+        detail: typeof entry.detail === 'string' ? entry.detail : ''
+      };
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+function writeModelCooldownsAtomic(filePath, state) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const payload = `${JSON.stringify(state, null, 2)}\n`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      try {
+        fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+      } finally {
+        trashFileSafe(tmpPath);
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function markModelCooldown(runner = 'default', model, { cooldownMinutes = DEFAULT_COOLDOWN_MINUTES, reason = 'error', detail = '', now = Date.now(), cooldownPath = '' } = {}) {
+  const key = String(model || '').trim();
+  const mins = Number(cooldownMinutes);
+  if (!key || !Number.isFinite(mins) || mins <= 0) return null;
+  const filePath = cooldownPath || getModelCooldownPath(runner);
+  const state = readModelCooldowns(runner, { now, cooldownPath: filePath });
+  const entry = {
+    blockedUntil: now + Math.round(mins * 60_000),
+    failedAt: now,
+    reason: String(reason || 'error').slice(0, 64),
+    detail: String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+  };
+  state[key] = entry;
+  writeModelCooldownsAtomic(filePath, state);
+  return entry;
+}
+
+export function clearModelCooldown(runner = 'default', model = '*', { now = Date.now(), cooldownPath = '' } = {}) {
+  const filePath = cooldownPath || getModelCooldownPath(runner);
+  if (!model || model === '*') {
+    writeModelCooldownsAtomic(filePath, {});
+    return true;
+  }
+  const key = String(model).trim();
+  const state = readModelCooldowns(runner, { now, cooldownPath: filePath });
+  if (!(key in state)) return false;
+  delete state[key];
+  writeModelCooldownsAtomic(filePath, state);
+  return true;
+}
+
+export function classifyModelFailure(result) {
+  if (!result || typeof result !== 'object') {
+    return { shouldCooldown: true, reason: 'error', detail: 'missing result' };
+  }
+  const errCode = String(result.error?.code || '').toUpperCase();
+  if (errCode === 'ENOENT' || errCode === 'EACCES') {
+    return { shouldCooldown: false, reason: 'launch_error', detail: result.error?.message || errCode };
+  }
+  const combined = [result.parsedError, result.stderr, result.error?.message, result.stdout]
+    .filter((s) => typeof s === 'string' && s.trim())
+    .join('\n');
+  const firstLine = combined.split(/\r?\n/).find((l) => l.trim()) || '';
+  if (QUOTA_ERROR_RE.test(combined)) {
+    return { shouldCooldown: true, reason: 'quota', detail: firstLine || 'quota/rate limit' };
+  }
+  if (result.stalled) {
+    return { shouldCooldown: true, reason: 'stalled', detail: 'stalled without progress' };
+  }
+  if (result.timedOut) {
+    return { shouldCooldown: true, reason: 'timeout', detail: 'timed out' };
+  }
+  if (result.error) {
+    return { shouldCooldown: true, reason: 'error', detail: result.error.message || 'process error' };
+  }
+  return {
+    shouldCooldown: true,
+    reason: 'error',
+    detail: firstLine || (result.status !== 0 ? `exit ${result.status}` : 'empty output')
+  };
+}
+
+export function formatCooldownRemaining(ms) {
+  const totalSec = Math.max(0, Math.ceil(Number(ms || 0) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.ceil(totalSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h${remMins}m` : `${hrs}h`;
+}
+
+export function planModelCandidates(models, runner = 'default', { now = Date.now(), cooldownPath = '', explicitModel = '' } = {}) {
+  const explicit = String(explicitModel || '').trim();
+  const activeCooldowns = readModelCooldowns(runner, { now, cooldownPath });
+  if (explicit) {
+    return { candidates: [explicit], skipped: [], allBlocked: false, activeCooldowns };
+  }
+  const list = Array.isArray(models) && models.length > 0 ? models : ['inherit'];
+  const available = [];
+  const skipped = [];
+  for (const m of list) {
+    const entry = activeCooldowns[m];
+    if (entry && entry.blockedUntil > now) {
+      skipped.push({
+        model: m,
+        blockedUntil: entry.blockedUntil,
+        remainingMs: entry.blockedUntil - now,
+        reason: entry.reason || 'error'
+      });
+    } else {
+      available.push(m);
+    }
+  }
+  if (available.length > 0) {
+    return { candidates: available, skipped, allBlocked: false, activeCooldowns };
+  }
+  // All configured models are in cooldown -> half-open fallback: try earliest-expiring first.
+  const sorted = [...skipped].sort((a, b) => a.blockedUntil - b.blockedUntil);
+  return {
+    candidates: sorted.map((s) => s.model),
+    skipped,
+    allBlocked: true,
+    activeCooldowns
+  };
+}
+

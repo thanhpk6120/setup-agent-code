@@ -7,8 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Plugin } from '@opencode/plugin';
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_COOLDOWN_MINUTES = 30;
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch']);
 const REVIEW_TOOLS = new Set(['task', 'agent', 'subagent']);
@@ -38,15 +39,27 @@ function isAdvisorReadOnlyAgent(agent) {
   return extractAgentName(agent).toLowerCase() === 'advisor-readonly';
 }
 
+function getConfigModels(config) {
+  if (Array.isArray(config?.models) && config.models.length > 0) return config.models;
+  const m = typeof config?.model === 'string' ? config.model.trim() : '';
+  return m ? [m] : [DEFAULT_CONFIG.model];
+}
+
+function getAllowedModelsLower(config) {
+  const list = getConfigModels(config);
+  if (list.some((m) => m.toLowerCase() === 'inherit')) return null;
+  return new Set(list.map((m) => m.toLowerCase()));
+}
+
 function isReadOnlyReviewSubagent(input, config = DEFAULT_CONFIG) {
   const kind = String(
     input?.subagent_type || input?.agent_type || input?.type || extractAgentName(input?.agent) || ''
   ).trim().toLowerCase();
   if (!READONLY_SUBAGENT_TYPES.has(kind)) return false;
-  const expectedModel = config?.model && config.model !== 'inherit' ? config.model.trim().toLowerCase() : '';
-  if (!expectedModel) return true;
+  const allowedLower = getAllowedModelsLower(config);
+  if (!allowedLower) return true;
   const subModel = String(input?.model || '').trim().toLowerCase();
-  return subModel === expectedModel;
+  return allowedLower.has(subModel);
 }
 
 function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
@@ -205,7 +218,7 @@ function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
   if (!SHELL_TOOLS.has(tool)) return false;
   const cmd = String(input?.command || input?.cmd || input?.CommandLine || '').trim();
   if (!cmd) return false;
-  const expectedModel = config?.model && config.model !== 'inherit' ? config.model.trim().toLowerCase() : '';
+  const allowedLower = getAllowedModelsLower(config);
   const hasUnsafeEnv = (st) => st.some((tok) =>
     matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_ENV_VAR_RE) ||
     matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_INLINE_ENV_RE) ||
@@ -291,7 +304,7 @@ function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
         }
       }
       const modelOk = hasModelFlag
-        ? (isValidConfiguredModel(cliModel) && (!expectedModel || cliModel.toLowerCase() === expectedModel))
+        ? (isValidConfiguredModel(cliModel) && (!allowedLower || allowedLower.has(cliModel.toLowerCase())))
         : true;
       if (hasRun && !hasDryRun && !hasUnknownFlag && !hasInvalidFlagValue && modelOk) return true;
     }
@@ -374,16 +387,69 @@ function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const model = isValidConfiguredModel(rawModel)
-      ? (rawModel.toLowerCase() === 'inherit' ? 'inherit' : rawModel)
-      : DEFAULT_CONFIG.model;
-    return { enabled, model };
+    let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
+    if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
+      const n = Number(parsed.cooldownMinutes);
+      if (Number.isFinite(n) && n >= 0) cooldownMinutes = Math.min(24 * 60, Math.round(n * 100) / 100);
+    }
+    const collectValid = (items) => {
+      const out = [];
+      const seen = new Set();
+      for (const item of items) {
+        const val = typeof item === 'string' ? item.trim() : '';
+        if (!val || !isValidConfiguredModel(val)) continue;
+        const norm = val.toLowerCase() === 'inherit' ? 'inherit' : val;
+        const key = norm.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(norm);
+        if (out.length >= 16) break;
+      }
+      return out;
+    };
+    let models = Array.isArray(parsed.models) ? collectValid(parsed.models) : [];
+    if (models.length === 0 && typeof parsed.model === 'string') {
+      models = collectValid([parsed.model]);
+    }
+    if (models.length === 0) models.push(DEFAULT_CONFIG.model);
+    return { enabled, model: models[0], models, cooldownMinutes };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
   }
+}
+
+function readOpenCodeActiveCooldowns(now = Date.now()) {
+  try {
+    const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || '').trim();
+    const filePath = override
+      ? path.resolve(override)
+      : path.join(
+          process.platform === 'win32'
+            ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+            : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate'),
+          'model-cooldown-opencode.json'
+        );
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const active = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === 'object' && Number(v.blockedUntil) > now) active[k] = v;
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+function selectActiveOpenCodeModels(models) {
+  const list = Array.isArray(models) && models.length > 0 ? models : [DEFAULT_CONFIG.model];
+  const active = readOpenCodeActiveCooldowns();
+  const avail = list.filter((m) => !active[m]);
+  if (avail.length > 0) return avail;
+  return [...list].sort((a, b) => Number(active[a]?.blockedUntil || 0) - Number(active[b]?.blockedUntil || 0));
 }
 
 function extractPath(input) {
@@ -526,8 +592,13 @@ export default Plugin.define({
 
       st.blockedOnce = true;
       const targetHint = files.length ? ` (${files.map((f) => path.basename(f)).join(', ')})` : '';
-      const modelHint = config.model === 'inherit' ? 'model mặc định (`inherit`)' : `model \`${config.model}\``;
-      const packetPath = config.model === 'inherit'
+      const orderedModels = selectActiveOpenCodeModels(getConfigModels(config));
+      const activePrimary = orderedModels[0] || config.model;
+      const fallbackNote = orderedModels.length > 1
+        ? ` (fallback: ${orderedModels.slice(1).map((m) => `\`${m}\``).join(' → ')})`
+        : '';
+      const modelHint = activePrimary === 'inherit' ? 'model mặc định (`inherit`)' : `model \`${activePrimary}\`${fallbackNote}`;
+      const packetPath = (activePrimary === 'inherit' && orderedModels.length <= 1)
         ? null
         : writeReviewRequestPacket({ cwd: process.cwd(), files });
       const fileArgs = files.map((f) => formatShellFileArg(f)).join(' ');

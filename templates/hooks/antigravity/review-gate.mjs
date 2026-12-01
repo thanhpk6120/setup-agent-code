@@ -20,9 +20,10 @@ async function getAccel() {
   return _accelPromise;
 }
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
+const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_COOLDOWN_MINUTES = 30;
 const SUBAGENT_TIERS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$/;
 const AGY_BINS = new Set(['agy', 'agy.exe', 'agy.cmd', 'agy.ps1']);
@@ -39,7 +40,7 @@ const AGY_ALLOWED_VALUE_FLAGS = new Set([
 const AGY_ALLOWED_BOOL_FLAGS = new Set(['--disable-slash-commands', '--sandbox']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
 const RUN_KNOWN_FLAGS = new Set([
-  '--run', '--pre-tool', '--report', '--dry-run', '--model', '--cwd', '--files',
+  '--run', '--pre-tool', '--report', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
   '--max-inline-chars', '--transcript', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
@@ -112,24 +113,49 @@ function getConfigPath() {
   return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'review-gate.json');
 }
 
+function normalizeConfiguredModel(rawModel) {
+  const trimmed = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  const normalizedTier = lower === 'flash-lite' ? 'flash_lite' : lower;
+  if (SUBAGENT_TIERS.has(normalizedTier)) return normalizedTier;
+  if (!RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(trimmed)) return trimmed;
+  return '';
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const lower = rawModel.toLowerCase();
-    const normalizedTier = lower === 'flash-lite' ? 'flash_lite' : lower;
-    let model = DEFAULT_CONFIG.model;
-    if (SUBAGENT_TIERS.has(normalizedTier)) {
-      model = normalizedTier;
-    } else if (!RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(rawModel)) {
-      model = rawModel;
+    let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
+    if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
+      const n = Number(parsed.cooldownMinutes);
+      if (Number.isFinite(n) && n >= 0) cooldownMinutes = Math.min(24 * 60, Math.round(n * 100) / 100);
     }
-    return { enabled, model };
+    const collectValid = (items) => {
+      const out = [];
+      const seen = new Set();
+      for (const item of items) {
+        const norm = normalizeConfiguredModel(item);
+        if (!norm) continue;
+        const key = norm.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(norm);
+        if (out.length >= 16) break;
+      }
+      return out;
+    };
+    let models = Array.isArray(parsed.models) ? collectValid(parsed.models) : [];
+    if (models.length === 0 && typeof parsed.model === 'string') {
+      models = collectValid([parsed.model]);
+    }
+    if (models.length === 0) models.push(DEFAULT_CONFIG.model);
+    return { enabled, model: models[0], models, cooldownMinutes };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
   }
 }
 
@@ -451,9 +477,19 @@ function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
   return statements;
 }
 
-function isExactModelConfig(config) {
+function getConfigModels(config) {
+  if (Array.isArray(config?.models) && config.models.length > 0) return config.models;
   const model = typeof config?.model === 'string' ? config.model.trim() : '';
-  return Boolean(model) && !SUBAGENT_TIERS.has(model);
+  return model ? [model] : [DEFAULT_CONFIG.model];
+}
+
+function getExactModelsFromConfig(config) {
+  return getConfigModels(config).filter((m) => Boolean(m) && !SUBAGENT_TIERS.has(m));
+}
+
+function isExactModelConfig(config) {
+  const models = getConfigModels(config);
+  return models.length > 0 && models.every((m) => Boolean(m) && !SUBAGENT_TIERS.has(m));
 }
 
 const ALLOWED_READONLY_TOOL_PERMISSIONS = new Set(['', 'request-review', 'strict']);
@@ -520,6 +556,7 @@ function parseReviewGateCliArgs(argv) {
     run: false,
     preTool: false,
     report: false,
+    clearCooldown: false,
     dryRun: false,
     hasUnknownFlag: false,
     hasModelFlag: false,
@@ -561,6 +598,8 @@ function parseReviewGateCliArgs(argv) {
       out.preTool = true;
     } else if (a === '--report') {
       out.report = true;
+    } else if (a === '--clear-cooldown') {
+      out.clearCooldown = true;
     } else if (a === '--dry-run') {
       out.dryRun = true;
     } else if (a.startsWith('--model=')) {
@@ -830,7 +869,12 @@ function isCliReviewCall(call, expectedExactModel = null) {
       }
       const hasReadOnlyLock = !hasUnsafeBypass && !hasUnsafeMode && !hasUnsafeSettings &&
         (agentVal === DEFAULT_READONLY_AGENT || hasReadOnlySettings);
-      if (hasPrint && (!expectedExactModel || modelVal === expectedExactModel) && hasReadOnlyLock) {
+      const expectedSet = expectedExactModel instanceof Set
+        ? expectedExactModel
+        : (Array.isArray(expectedExactModel)
+          ? new Set(expectedExactModel.filter(Boolean))
+          : (expectedExactModel ? new Set([expectedExactModel]) : null));
+      if (hasPrint && (!expectedSet || expectedSet.has(modelVal)) && hasReadOnlyLock) {
         return true;
       }
     } else if (NODE_BINS.has(bin) && idx + 1 < stmt.length) {
@@ -849,12 +893,17 @@ function isCliReviewCall(call, expectedExactModel = null) {
         const scriptBase = stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase();
         if (scriptBase === 'review-gate.mjs') {
           const cliParsed = parseReviewGateCliArgs(stmt.slice(scriptIdx + 1).map((t) => t.text));
-          const modelMatches = expectedExactModel
-            ? (!cliParsed.hasModelFlag || cliParsed.model === expectedExactModel)
+          const expectedSet = expectedExactModel instanceof Set
+            ? expectedExactModel
+            : (Array.isArray(expectedExactModel)
+              ? new Set(expectedExactModel.filter(Boolean))
+              : (expectedExactModel ? new Set([expectedExactModel]) : null));
+          const modelMatches = expectedSet && expectedSet.size > 0
+            ? (!cliParsed.hasModelFlag || expectedSet.has(cliParsed.model))
             : (cliParsed.hasModelFlag && isValidExactModelId(cliParsed.model));
           const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
           const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
-          if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.report && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelMatches) {
+          if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.report && !cliParsed.clearCooldown && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelMatches) {
             return true;
           }
         }
@@ -867,8 +916,9 @@ function isCliReviewCall(call, expectedExactModel = null) {
 }
 
 function isReviewCall(call, config = DEFAULT_CONFIG) {
-  const exactModel = isExactModelConfig(config) ? config.model.trim() : null;
-  if (!exactModel) {
+  const exactModels = getExactModelsFromConfig(config);
+  const exactOnly = isExactModelConfig(config);
+  if (!exactOnly) {
     const name = call?.name || call?.toolName || '';
     if (REVIEW_TOOLS.has(name)) {
       const args = call?.args || call?.arguments || {};
@@ -876,7 +926,7 @@ function isReviewCall(call, config = DEFAULT_CONFIG) {
       return READONLY_SUBAGENT_TYPES.has(subType);
     }
   }
-  return isCliReviewCall(call, exactModel);
+  return isCliReviewCall(call, exactModels.length > 0 ? new Set(exactModels) : null);
 }
 
 function extractEditedPath(call) {
@@ -2902,12 +2952,30 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 }
 
 async function runCliReview(opts) {
-  const rawModel = (opts.hasModelFlag ? opts.model : (loadConfig().model || '')).trim();
-  if (!isValidExactModelId(rawModel)) {
-    process.stderr.write(`[Review Gate] Invalid exact model for --run: "${rawModel}"\n`);
-    process.exitCode = 2;
-    return;
+  const cfg = loadConfig();
+  const accel = await getAccel();
+  let candidateModels = [];
+  let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
+  if (opts.hasModelFlag) {
+    const explicit = (opts.model || '').trim();
+    if (!isValidExactModelId(explicit)) {
+      process.stderr.write(`[Review Gate] Invalid exact model for --run: "${explicit}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    candidateModels = [explicit];
+    modelPlan = accel.planModelCandidates([explicit], 'antigravity', { explicitModel: explicit });
+  } else {
+    const exactModels = getExactModelsFromConfig(cfg);
+    if (exactModels.length === 0) {
+      process.stderr.write(`[Review Gate] Invalid exact model for --run: "${cfg.model || ''}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    modelPlan = accel.planModelCandidates(exactModels, 'antigravity');
+    candidateModels = modelPlan.candidates;
   }
+  const rawModel = candidateModels[0];
 
   let packetData = null;
   let resolvedPacketPath = null;
@@ -2963,7 +3031,6 @@ async function runCliReview(opts) {
       resolvedTaskFilePath = loadedTask.resolvedPath;
     }
 
-    const accel = await getAccel();
     changes = collectChanges({
       cwd: effectiveCwd,
       files: effectiveFiles,
@@ -3061,6 +3128,9 @@ async function runCliReview(opts) {
   if (opts.dryRun) {
     process.stdout.write(`${JSON.stringify({
       model: rawModel,
+      models: candidateModels,
+      skippedModels: modelPlan.skipped,
+      cooldownMinutes: cfg.cooldownMinutes,
       agent: agentName || null,
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -3116,31 +3186,65 @@ async function runCliReview(opts) {
     const timeoutMs = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_TIMEOUT_MS;
     const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
     const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
-    liveTracker = createLiveStatusTracker({
-      prefix: LIVE_STATUS_PREFIX,
-      cwd: effectiveCwd,
-      gitRoot: changes.gitRoot,
-      model: rawModel
-    });
+
+    if (!quiet && modelPlan.skipped.length > 0) {
+      const skippedSummary = modelPlan.skipped
+        .map((s) => `${s.model} (${s.reason}, ${accel.formatCooldownRemaining(s.remainingMs)} left)`)
+        .join(', ');
+      if (modelPlan.allBlocked) {
+        process.stderr.write(`[Review Gate] All configured models are in cooldown (${skippedSummary}); retrying earliest-expiring model ${candidateModels[0]}\n`);
+      } else {
+        process.stderr.write(`[Review Gate] Skipping cooled-down model(s): ${skippedSummary}; starting with ${candidateModels[0]}\n`);
+      }
+    }
 
     const isAgyResultFailed = (r) => Boolean(
       !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || /\bAGY_ERROR:/m.test(r.stderr || '') || !r.parsedText || !r.parsedText.trim()
     );
 
-    const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
-      const execPass = async (convId) => {
-        const agyArgs = [];
-        const addDirs = new Set();
-        if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
-        for (const d of passExtraReadDirs || []) addDirs.add(d);
-        for (const d of addDirs) agyArgs.push('--add-dir', d);
-        if (agentName) agyArgs.push('--agent', agentName);
-        if (convId) agyArgs.push('--conversation', convId);
-        agyArgs.push(
-          '--model', rawModel,
-          '--disable-slash-commands',
-          '--settings', settingsInfo.arg,
-          '--print-timeout', `${DEFAULT_PRINT_TIMEOUT_SEC}s`,
+    const overallDeadline = runStartedAt + timeoutMs;
+    let activeModel = candidateModels[0];
+    let res = null;
+    let failed = true;
+    let hasAgyStderrError = false;
+    let emptyOutput = true;
+
+    for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+      const remainingMs = overallDeadline - Date.now();
+      if (candIdx > 0 && remainingMs <= 5_000) {
+        process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+        break;
+      }
+      const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
+      const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      activeModel = candidateModels[candIdx];
+      if (liveTracker) {
+        if (!liveTracker.isFinished()) {
+          liveTracker.finish({ status: 'error', verdict: 'Fallback' });
+        }
+        liveTracker.cleanup?.();
+      }
+      liveTracker = createLiveStatusTracker({
+        prefix: LIVE_STATUS_PREFIX,
+        cwd: effectiveCwd,
+        gitRoot: changes.gitRoot,
+        model: activeModel
+      });
+
+      const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker } = {}) => {
+        const execPass = async (convId) => {
+          const agyArgs = [];
+          const addDirs = new Set();
+          if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
+          for (const d of passExtraReadDirs || []) addDirs.add(d);
+          for (const d of addDirs) agyArgs.push('--add-dir', d);
+          if (agentName) agyArgs.push('--agent', agentName);
+          if (convId) agyArgs.push('--conversation', convId);
+          agyArgs.push(
+            '--model', activeModel,
+            '--disable-slash-commands',
+            '--settings', settingsInfo.arg,
+            '--print-timeout', `${DEFAULT_PRINT_TIMEOUT_SEC}s`,
           '--input-format', 'stream-json',
           '--output-format', 'stream-json',
           '--print='
@@ -3159,9 +3263,9 @@ async function runCliReview(opts) {
         return spawnAsyncReview(buildAgyLaunch(target, agyArgs), {
           cwd: effectiveCwd,
           input: streamInput,
-          timeoutMs,
-          stallTimeoutMs,
-          model: rawModel,
+          timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
+          model: activeModel,
           agentName,
           heartbeatMs: resolveHeartbeatMs(),
           quiet,
@@ -3178,7 +3282,6 @@ async function runCliReview(opts) {
       return passRes;
     };
 
-    let res;
     if (shardPlan.enabled) {
       if (!quiet) {
         process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
@@ -3320,12 +3423,39 @@ async function runCliReview(opts) {
         conversationId: ''
       };
     } else {
-      res = await runSingleAgyPass(prompt, { resumeId: prevSessionId });
+      res = await runSingleAgyPass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
     }
 
-    const hasAgyStderrError = /\bAGY_ERROR:/m.test(res.stderr || '');
-    const emptyOutput = !res.parsedText || !res.parsedText.trim();
-    const failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || hasAgyStderrError || emptyOutput;
+    hasAgyStderrError = /\bAGY_ERROR:/m.test(res.stderr || '');
+    emptyOutput = !res.parsedText || !res.parsedText.trim();
+    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || hasAgyStderrError || emptyOutput;
+    if (!failed) {
+      accel.clearModelCooldown('antigravity', activeModel);
+      break;
+    }
+    const cls = accel.classifyModelFailure(res);
+    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+      accel.markModelCooldown('antigravity', activeModel, {
+        cooldownMinutes: cfg.cooldownMinutes,
+        reason: cls.reason,
+        detail: cls.detail
+      });
+    }
+    if (!cls.shouldCooldown) break;
+    if (candIdx + 1 < candidateModels.length) {
+      const nextModel = candidateModels[candIdx + 1];
+      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
+    }
+    }
+
+    if (failed && !opts.hasModelFlag) {
+      const tierFallback = getConfigModels(cfg).find((m) => SUBAGENT_TIERS.has(m));
+      if (tierFallback) {
+        process.stderr.write(`[Review Gate] All exact model(s) failed; fallback tier "${tierFallback}" is configured — call invoke_subagent with TypeName: "research", Model: "${tierFallback}", Role: "Independent Reviewer".\n`);
+      }
+    }
+
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -3352,7 +3482,7 @@ async function runCliReview(opts) {
       accel.saveCheckpoint(ckptPath, {
         status: failed ? 'error' : 'done',
         headCommit: changes.headCommit,
-        model: rawModel,
+        model: activeModel,
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
@@ -3365,7 +3495,7 @@ async function runCliReview(opts) {
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
       conversationId: packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript),
-      model: rawModel,
+      model: activeModel,
       reads: res.reads,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
       status: failed ? 'error' : 'done',
@@ -3478,9 +3608,16 @@ async function runPreToolGuard() {
 async function main() {
   const argv = process.argv.slice(2);
   const cliOpts = parseReviewGateCliArgs(argv);
-  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.report ? 1 : 0) > 1) {
-    process.stderr.write('[Review Gate] --pre-tool, --run, and --report cannot be combined\n');
+  if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.report ? 1 : 0) + (cliOpts.clearCooldown ? 1 : 0) > 1) {
+    process.stderr.write('[Review Gate] --pre-tool, --run, --report, and --clear-cooldown cannot be combined\n');
     process.exitCode = 2;
+    return;
+  }
+  if (cliOpts.clearCooldown) {
+    const accel = await getAccel();
+    const target = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+    accel.clearModelCooldown('antigravity', target);
+    process.stdout.write(`[Review Gate] Cleared cooldown for ${target === '*' ? 'all models' : target}\n`);
     return;
   }
   if (cliOpts.preTool) {
@@ -3538,7 +3675,11 @@ async function main() {
       const packetCwd = (typeof payload.cwd === 'string' && payload.cwd.trim())
         || (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' && payload.workspacePaths[0].trim())
         || process.cwd();
-      const packetPath = !SUBAGENT_TIERS.has(config.model)
+      const accel = await getAccel();
+      const modelPlan = accel.planModelCandidates(getConfigModels(config), 'antigravity');
+      const activePrimary = modelPlan.candidates[0] || config.model;
+      const isTierPrimary = SUBAGENT_TIERS.has(activePrimary);
+      const packetPath = !isTierPrimary
         ? writeReviewRequestPacket({
             cwd: packetCwd,
             transcriptPath: transcriptPath || '',
@@ -3554,9 +3695,12 @@ async function main() {
         : (fileArgs
             ? `node ${formatShellFileArg(scriptPath)} --run${transcriptArg} --files ${fileArgs}`
             : `node ${formatShellFileArg(scriptPath)} --run${transcriptArg}`);
-      const invokeHint = SUBAGENT_TIERS.has(config.model)
-        ? `Hãy gọi \`invoke_subagent\` với \`TypeName: "research"\` (chỉ đọc), \`Model: "${config.model}"\` (dùng \`/advisor\` để đổi model hoặc tắt/bật), \`Role: "Independent Reviewer"\` để review thật kỹ và chuẩn:`
-        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC (read-only) bằng đúng model \`${config.model}\` (tự đính kèm \`git diff\` hoặc nội dung file nếu không có git) qua \`run_command\` với lệnh \`${cliHint}\` (đặt \`NotificationTimeoutSeconds: ${DEFAULT_NOTIFICATION_TIMEOUT_SEC}\`; sau khi task chạy nền hoàn tất hãy đọc kết quả review, tự sửa mọi lỗi thật nếu có — nếu phải sửa code hãy chạy review xác nhận lại thêm 1 lượt — rồi mới trả lời kết luận cho người dùng; dùng \`/advisor\` để đổi model hoặc tắt/bật):`;
+      const fallbackNote = modelPlan.candidates.length > 1
+        ? ` (fallback: ${modelPlan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`
+        : '';
+      const invokeHint = isTierPrimary
+        ? `Hãy gọi \`invoke_subagent\` với \`TypeName: "research"\` (chỉ đọc), \`Model: "${activePrimary}"\` (dùng \`/advisor\` để đổi model hoặc tắt/bật), \`Role: "Independent Reviewer"\` để review thật kỹ và chuẩn:`
+        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC (read-only) bằng đúng model \`${activePrimary}\`${fallbackNote} (tự đính kèm \`git diff\` hoặc nội dung file nếu không có git) qua \`run_command\` với lệnh \`${cliHint}\` (đặt \`NotificationTimeoutSeconds: ${DEFAULT_NOTIFICATION_TIMEOUT_SEC}\`; sau khi task chạy nền hoàn tất hãy đọc kết quả review, tự sửa mọi lỗi thật nếu có — nếu phải sửa code hãy chạy review xác nhận lại thêm 1 lượt — rồi mới trả lời kết luận cho người dùng; dùng \`/advisor\` để đổi model hoặc tắt/bật):`;
       process.stdout.write(`${JSON.stringify({
         decision: 'continue',
         reason: [

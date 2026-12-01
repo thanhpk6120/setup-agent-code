@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|<provider/model>|on|off|status] to switch reviewer model or toggle review-gate.
+description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|<provider/model>[,<fallback>...]|on|off|unlock|status] to switch reviewer model, manage cooldowns, or toggle review-gate.
 ---
 
 # /advisor — Configure Independent Reviewer (`review-gate`)
@@ -11,26 +11,33 @@ Manage the OpenCode Independent Reviewer plugin configuration stored at `~/.conf
 
 - `model`: `"inherit"` or a valid `<provider/model>` / model ID with no spaces (default: `"inherit"`, runs via strictly read-only `task` `subagent_type: "advisor-readonly"` with runtime `permission.evaluate` + `tool.execute.before` deny lock; headless `--run` runner `~/.config/opencode/hooks/review-gate-run.mjs --run` loads customizable `~/.config/opencode/review-prompt.md`, supports temp `--packet` + `--task-file` + multi-turn `16 KB` user context, `250 KB` inline / `10 MB` patch / `2,000` repo files, 30m timeout `1800s`, and live `stderr` thinking/tool/heartbeat telemetry configurable via `REVIEW_GATE_HEARTBEAT_MS` and `REVIEW_GATE_QUIET=1`)
 - `enabled`: `true` | `false` (default: `true`)
+- `models`: optional ordered array of fallback models (e.g., `["anthropic/claude-sonnet-4-6", "google/gemini-2.5-pro", "inherit"]`). Backward-compatible with single `model`. When a model fails or hits quota/rate-limit, it is locked in cache (`model-cooldown-opencode.json`) for `cooldownMinutes` (default: `30`) and review-gate automatically falls back to the next model.
+- `cooldownMinutes`: number of minutes to lock a failed/rate-limited model before retrying (default: `30`; `0` disables cooldown).
+- Unlock command: `node ~/.config/opencode/hooks/review-gate-run.mjs --clear-cooldown` (or `/advisor unlock`) clears active cooldowns immediately.
 - Acceleration flags (`--run`): `--full`, `--no-cache`, `--reset-checkpoint`, `--continue`, `--no-shard`, `--no-precheck` (`review-gate-accel.mjs`).
 - Execution policy: Independent Reviewer / Advisor operates in strict read-only mode (unlimited dependency-tracing file reads, bug + spec compliance review, `[Critical]`/`[High]`/`[Medium]` findings; never edits files or runs tests).
 - Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
 
 ## Behavior by Argument
 
-Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "model": "inherit"}`):
+Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "models": ["inherit"], "cooldownMinutes": 30}`):
 
 1. **No argument or `status`**:
    - Do not modify the file.
-   - Report the current `enabled` and `model` values, plus valid commands (`inherit`, `<model>`, `on`, `off`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-opencode.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-opencode.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-opencode.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid commands (`inherit`, `<model>`, comma-separated list, `on`, `off`, `unlock`).
 2. **`on` or `enable`**:
-   - Set `enabled: true` (keep existing `model`, or `"inherit"` if unset).
+   - Set `enabled: true` (preserve existing `models`/`model` and `cooldownMinutes`).
    - Write the updated JSON back and confirm.
 3. **`off` or `disable`**:
-   - Set `enabled: false` (keep existing `model`, or `"inherit"` if unset).
+   - Set `enabled: false` (preserve existing `models`/`model` and `cooldownMinutes`).
    - Write the updated JSON back and confirm.
-4. **Any valid model name (`inherit` or a non-empty model string without spaces)**:
-   - Set `model` to the requested value (keep existing `enabled`, or `true` if unset).
-   - Write the updated JSON back and confirm.
-5. **Invalid argument (contains spaces or empty)**:
+4. **`unlock`** (case-insensitive):
    - Do not modify `review-gate.json`.
-   - Show usage: `/advisor [inherit|<provider/model>|on|off|status]`.
+   - Run `node ~/.config/opencode/hooks/review-gate-run.mjs --clear-cooldown` (Windows PowerShell: `node "$env:USERPROFILE\.config\opencode\hooks\review-gate-run.mjs" --clear-cooldown`) and confirm cooldowns are cleared.
+5. **Any valid model name or comma-separated list (`inherit` or non-empty model strings without spaces, excluding reserved keywords `status`/`on`/`enable`/`off`/`disable`/`help`/`unlock`)**:
+   - Split on `,`, trim each segment, and fail closed if any segment is empty (e.g. `a,,b` or trailing `,`), contains spaces, is a reserved keyword, or is duplicated.
+   - If a comma-separated list was provided, set `models` to that validated list; if a single model was provided and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled` and `cooldownMinutes`.
+   - Write the updated JSON back and confirm.
+6. **Invalid argument (contains spaces, empty segments, or empty)**:
+   - Do not modify `review-gate.json`.
+   - Show usage: `/advisor [inherit|<provider/model>[,<fallback>...]|on|off|unlock|status]`.

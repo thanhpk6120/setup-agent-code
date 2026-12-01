@@ -9,18 +9,26 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 
 import {
+  DEFAULT_COOLDOWN_MINUTES,
   DEFAULT_STALL_TIMEOUT_MS,
   buildDeterministicReviewPrompt,
   buildFileSnapshots,
   buildSynthesisPrompt,
+  classifyModelFailure,
+  clearModelCooldown,
   collectExpandedDiff,
   collectPrepackedContext,
   evaluateIncrementalPlan,
+  formatCooldownRemaining,
   getCheckpointPath,
   getCodexDisableMcpArgs,
   loadCheckpoint,
+  markModelCooldown,
   mergeShardResults,
+  normalizeReviewGateConfig,
+  planModelCandidates,
   planReviewShards,
+  readModelCooldowns,
   resolvePriorCheckpoint,
   resolveStallTimeoutMs,
   runLocalStaticPrechecks,
@@ -1114,6 +1122,343 @@ test('Convergence/practicality rules and stall timeout detection work across all
   } finally {
     if (prevStallEnv === undefined) delete process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
     else process.env.REVIEW_GATE_STALL_TIMEOUT_MS = prevStallEnv;
+    trashTempDir(dir);
+  }
+});
+
+test('Multi-model fallback & 30-minute cooldown engine works across unit helpers and CLI runners', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-multimodel-'));
+  try {
+    // 1. Config normalization (backward compat with single `model`, `models` array, dedupe, cooldownMinutes)
+    const legacy = normalizeReviewGateConfig({ enabled: true, model: 'claude-sonnet-4-6' });
+    assert.deepEqual(legacy, {
+      enabled: true,
+      model: 'claude-sonnet-4-6',
+      models: ['claude-sonnet-4-6'],
+      cooldownMinutes: DEFAULT_COOLDOWN_MINUTES
+    });
+    const multi = normalizeReviewGateConfig({
+      enabled: true,
+      models: ['model-a', 'model-b', 'MODEL-A', '  ', 'model-c'],
+      cooldownMinutes: 45
+    });
+    assert.deepEqual(multi.models, ['model-a', 'model-b', 'model-c']);
+    assert.equal(multi.model, 'model-a');
+    assert.equal(multi.cooldownMinutes, 45);
+
+    // Empty models array falls back to legacy `model`
+    const emptyModelsFallback = normalizeReviewGateConfig({
+      enabled: true,
+      models: [],
+      model: 'claude-opus-4-6'
+    });
+    assert.deepEqual(emptyModelsFallback.models, ['claude-opus-4-6']);
+    assert.equal(emptyModelsFallback.model, 'claude-opus-4-6');
+
+    // 2. Cooldown state: mark, read, skip, half-open earliest-expiring, clear, expire
+    const cooldownFile = path.join(dir, 'cooldown-unit.json');
+    const t0 = 1_700_000_000_000;
+    markModelCooldown('antigravity', 'model-a', {
+      cooldownMinutes: 30,
+      reason: 'quota',
+      detail: '429 RESOURCE_EXHAUSTED',
+      now: t0,
+      cooldownPath: cooldownFile
+    });
+    const active = readModelCooldowns('antigravity', { now: t0 + 1000, cooldownPath: cooldownFile });
+    assert.equal(active['model-a'].reason, 'quota');
+    assert.equal(active['model-a'].blockedUntil, t0 + 30 * 60_000);
+
+    const plan1 = planModelCandidates(['model-a', 'model-b', 'model-c'], 'antigravity', {
+      now: t0 + 1000,
+      cooldownPath: cooldownFile
+    });
+    assert.deepEqual(plan1.candidates, ['model-b', 'model-c']);
+    assert.equal(plan1.skipped.length, 1);
+    assert.equal(plan1.skipped[0].model, 'model-a');
+    assert.equal(plan1.allBlocked, false);
+    assert.equal(formatCooldownRemaining(plan1.skipped[0].remainingMs), '30m');
+
+    // When all models are blocked, half-open sorts earliest-expiring first
+    markModelCooldown('antigravity', 'model-b', {
+      cooldownMinutes: 10,
+      reason: 'error',
+      now: t0 + 1000,
+      cooldownPath: cooldownFile
+    });
+    const planAllBlocked = planModelCandidates(['model-a', 'model-b'], 'antigravity', {
+      now: t0 + 2000,
+      cooldownPath: cooldownFile
+    });
+    assert.equal(planAllBlocked.allBlocked, true);
+    assert.deepEqual(planAllBlocked.candidates, ['model-b', 'model-a']);
+
+    // Expired cooldown is automatically pruned
+    const after31m = planModelCandidates(['model-a', 'model-b'], 'antigravity', {
+      now: t0 + 31 * 60_000,
+      cooldownPath: cooldownFile
+    });
+    assert.equal(after31m.allBlocked, false);
+    assert.deepEqual(after31m.candidates, ['model-a', 'model-b']);
+
+    // Classify failures
+    assert.equal(classifyModelFailure({ status: 1, stderr: 'HTTP 429 Too Many Requests: quota exceeded' }).reason, 'quota');
+    assert.equal(classifyModelFailure({ status: 1, error: { code: 'ENOENT', message: 'not found' } }).shouldCooldown, false);
+    assert.equal(classifyModelFailure({ status: 1, timedOut: true }).reason, 'timeout');
+    assert.equal(classifyModelFailure({ status: 1, stalled: true }).reason, 'stalled');
+
+    clearModelCooldown('antigravity', '*', { cooldownPath: cooldownFile });
+    assert.deepEqual(readModelCooldowns('antigravity', { now: t0 + 1000, cooldownPath: cooldownFile }), {});
+
+    // 3. E2E fallback + 30-min cooldown across Antigravity, Claude, Codex, OpenCode
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const ok = true;\n');
+
+    const cases = [
+      {
+        name: 'antigravity',
+        hook: AGY_HOOK,
+        binEnv: 'REVIEW_GATE_AGY_BIN',
+        cfgEnv: 'REVIEW_GATE_CONFIG',
+        models: ['quota-model-1', 'healthy-model-2'],
+        okLine: 'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+      },
+      {
+        name: 'claude',
+        hook: CLAUDE_HOOK,
+        binEnv: 'REVIEW_GATE_CLAUDE_BIN',
+        cfgEnv: 'REVIEW_GATE_CONFIG',
+        models: ['quota-model-1', 'healthy-model-2'],
+        okLine: 'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
+      },
+      {
+        name: 'codex',
+        hook: CODEX_HOOK,
+        binEnv: 'REVIEW_GATE_CODEX_BIN',
+        cfgEnv: 'REVIEW_GATE_CONFIG',
+        models: ['quota-model-1', 'healthy-model-2'],
+        okLine: 'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "OK — no issues" } }));'
+      },
+      {
+        name: 'opencode',
+        hook: OPENCODE_HOOK,
+        binEnv: 'REVIEW_GATE_OPENCODE_BIN',
+        cfgEnv: 'OPENCODE_REVIEW_GATE_CONFIG',
+        models: ['prov/quota-model-1', 'prov/healthy-model-2'],
+        okLine: 'console.log(JSON.stringify({ type: "text", sessionID: "s1", part: { text: "OK — no issues" } }));'
+      }
+    ];
+
+    for (const c of cases) {
+      const callLog = path.join(dir, `${c.name}-calls.log`);
+      const cdPath = path.join(dir, `${c.name}-cooldown.json`);
+      const cfgPath = path.join(dir, `${c.name}-cfg.json`);
+      fs.writeFileSync(cfgPath, JSON.stringify({
+        enabled: true,
+        models: c.models,
+        cooldownMinutes: 30
+      }));
+      const stubPath = path.join(dir, `${c.name}-stub.mjs`);
+      fs.writeFileSync(stubPath, [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const mIdx = args.indexOf("--model");',
+        'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+        'fs.appendFileSync(process.env.CALL_LOG, `${model}\\n`);',
+        `if (model === ${JSON.stringify(c.models[0])}) {`,
+        '  process.stderr.write("429 RESOURCE_EXHAUSTED: quota exceeded\\n");',
+        '  process.exit(1);',
+        '}',
+        c.okLine
+      ].join('\n'));
+      const bin = makeShim(dir, `${c.name}-mm`, stubPath);
+      const env = cleanAccelEnv(dir, {
+        [c.cfgEnv]: cfgPath,
+        [c.binEnv]: bin,
+        REVIEW_GATE_COOLDOWN_FILE: cdPath,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0',
+        CALL_LOG: callLog,
+        REVIEW_GATE_QUIET: '0'
+      });
+
+      // Run 1: tries model[0], hits 429 quota -> locks for 30m -> falls back to model[1] -> succeeds
+      const run1 = spawnSync(process.execPath, [c.hook, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env
+      });
+      assert.equal(run1.status, 0, `${c.name} run1 failed: ${run1.stderr}`);
+      assert.equal(run1.stdout.trim(), 'OK — no issues', `${c.name} run1 stdout`);
+      assert.match(run1.stderr, /Falling back to/i, `${c.name} run1 should log fallback`);
+      const calls1 = fs.readFileSync(callLog, 'utf8').trim().split(/\r?\n/);
+      assert.deepEqual(calls1, c.models, `${c.name} run1 should try model 1 then model 2`);
+
+      // Verify cooldown file locks model[0] for ~30 minutes
+      const cdState = readModelCooldowns(c.name, { cooldownPath: cdPath });
+      assert.ok(cdState[c.models[0]], `${c.name} must record cooldown for ${c.models[0]}`);
+      assert.equal(cdState[c.models[0]].reason, 'quota');
+      assert.ok(cdState[c.models[0]].blockedUntil - Date.now() > 25 * 60_000, `${c.name} cooldown must be ~30m`);
+      assert.equal(cdState[c.models[1]], undefined, `${c.name} healthy model must not be in cooldown`);
+
+      // Run 2: skips cooled-down model[0] and calls model[1] directly
+      fs.writeFileSync(callLog, '');
+      const run2 = spawnSync(process.execPath, [c.hook, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env
+      });
+      assert.equal(run2.status, 0, `${c.name} run2 failed: ${run2.stderr}`);
+      assert.match(run2.stderr, /Skipping cooled-down model\(s\)/i, `${c.name} run2 should log skipped cooldown model`);
+      const calls2 = fs.readFileSync(callLog, 'utf8').trim().split(/\r?\n/);
+      assert.deepEqual(calls2, [c.models[1]], `${c.name} run2 must skip cooled-down model 1`);
+
+      // --clear-cooldown unlocks model[0]
+      const unlock = spawnSync(process.execPath, [c.hook, '--clear-cooldown'], {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env
+      });
+      assert.equal(unlock.status, 0, `${c.name} --clear-cooldown failed: ${unlock.stderr}`);
+      assert.deepEqual(readModelCooldowns(c.name, { cooldownPath: cdPath }), {});
+    }
+
+    // 4. Edge-case E2E branches on Antigravity runner:
+    // (a) cooldownMinutes: 0 -> falls back without writing cooldown
+    const edgeCdPath = path.join(dir, 'edge-cooldown.json');
+    const edgeCfg = path.join(dir, 'edge-cfg.json');
+    const edgeCalls = path.join(dir, 'edge-calls.log');
+    const edgeStub = path.join(dir, 'edge-stub.mjs');
+    fs.writeFileSync(edgeStub, [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'fs.appendFileSync(process.env.CALL_LOG, `${model}\\n`);',
+      'if (model === "bad-1" || model === "bad-2") { process.stderr.write("429 quota\\n"); process.exit(1); }',
+      'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+    ].join('\n'));
+    const edgeBin = makeShim(dir, 'agy-edge', edgeStub);
+    fs.writeFileSync(edgeCfg, JSON.stringify({ enabled: true, models: ['bad-1', 'good-2'], cooldownMinutes: 0 }));
+    const zeroCdRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: edgeCfg,
+        REVIEW_GATE_AGY_BIN: edgeBin,
+        REVIEW_GATE_COOLDOWN_FILE: edgeCdPath,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0',
+        CALL_LOG: edgeCalls
+      })
+    });
+    assert.equal(zeroCdRun.status, 0, zeroCdRun.stderr);
+    assert.deepEqual(readModelCooldowns('antigravity', { cooldownPath: edgeCdPath }), {}, 'cooldownMinutes=0 must not lock');
+
+    // (b) explicit --model bypasses cooldown
+    markModelCooldown('antigravity', 'good-2', { cooldownMinutes: 30, reason: 'quota', cooldownPath: edgeCdPath });
+    fs.writeFileSync(edgeCalls, '');
+    const explicitRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--model', 'good-2', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: edgeCfg,
+        REVIEW_GATE_AGY_BIN: edgeBin,
+        REVIEW_GATE_COOLDOWN_FILE: edgeCdPath,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0',
+        CALL_LOG: edgeCalls
+      })
+    });
+    assert.equal(explicitRun.status, 0, explicitRun.stderr);
+    assert.deepEqual(fs.readFileSync(edgeCalls, 'utf8').trim().split(/\r?\n/), ['good-2']);
+
+    // (c) shouldCooldown=false (missing binary ENOENT) stops immediately without trying model 2 or locking
+    clearModelCooldown('antigravity', '*', { cooldownPath: edgeCdPath });
+    fs.writeFileSync(edgeCfg, JSON.stringify({ enabled: true, models: ['bad-1', 'good-2'], cooldownMinutes: 30 }));
+    const enoentRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: edgeCfg,
+        REVIEW_GATE_AGY_BIN: path.join(dir, 'nonexistent-agy-binary-xyz'),
+        REVIEW_GATE_COOLDOWN_FILE: edgeCdPath,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.notEqual(enoentRun.status, 0);
+    assert.doesNotMatch(enoentRun.stderr, /Falling back to/i);
+    assert.deepEqual(readModelCooldowns('antigravity', { cooldownPath: edgeCdPath }), {});
+
+    // (d) all exact models fail with tier fallback configured -> prints tier fallback hint
+    fs.writeFileSync(edgeCfg, JSON.stringify({ enabled: true, models: ['bad-1', 'bad-2', 'inherit'], cooldownMinutes: 30 }));
+    const tierHintRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: edgeCfg,
+        REVIEW_GATE_AGY_BIN: edgeBin,
+        REVIEW_GATE_COOLDOWN_FILE: edgeCdPath,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0',
+        CALL_LOG: edgeCalls
+      })
+    });
+    assert.notEqual(tierHintRun.status, 0);
+    assert.match(tierHintRun.stderr, /fallback tier "inherit"/i);
+
+    // 5. OMP extension cooldown + user cancellation + fallback test
+    const ompExtPath = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts');
+    const ompCfgPath = path.join(dir, 'omp-cfg.json');
+    const ompCdPath = path.join(dir, 'omp-cooldown.json');
+    fs.writeFileSync(ompCfgPath, JSON.stringify({
+      enabled: true,
+      models: ['omp-m1', 'omp-m2'],
+      cooldownMinutes: 30
+    }));
+    const ompProbeScript = path.join(dir, 'omp-probe.mjs');
+    fs.writeFileSync(ompProbeScript, [
+      `import { pathToFileURL } from 'node:url';`,
+      `const { default: register } = await import(pathToFileURL(${JSON.stringify(ompExtPath)}).href);`,
+      `const handlers = {};`,
+      `const messages = [];`,
+      `register({`,
+      `  on: (ev, fn) => { handlers[ev] = fn; },`,
+      `  sendUserMessage: (msg) => { messages.push(msg); }`,
+      `});`,
+      `handlers.tool_call({ toolName: 'edit', input: { path: 'a.js' } });`,
+      `// First agent_end sets blockedOnce=true and picks omp-m1`,
+      `handlers.agent_end({});`,
+      `// Cancelled task on omp-m2 must NOT lock omp-m2`,
+      `handlers.tool_call({ toolName: 'task', toolCallId: 'c1', input: { agent: 'advisor-readonly', model: 'omp-m2' } });`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'c1', status: 'cancelled' });`,
+      `// Real failure on omp-m1 locks omp-m1 and re-arms blockedOnce for fallback retry`,
+      `handlers.tool_call({ toolName: 'task', toolCallId: 'c2', input: { agent: 'advisor-readonly', model: 'omp-m1' } });`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'c2', isError: true, error: '429 quota exceeded' });`,
+      `handlers.agent_end({});`,
+      `console.log(JSON.stringify({ messages }));`
+    ].join('\n'));
+    const ompProbe = spawnSync(process.execPath, [ompProbeScript], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        OMP_REVIEW_GATE_CONFIG: ompCfgPath,
+        REVIEW_GATE_COOLDOWN_FILE: ompCdPath
+      })
+    });
+    assert.equal(ompProbe.status, 0, ompProbe.stderr);
+    const ompOut = JSON.parse(ompProbe.stdout);
+    assert.equal(ompOut.messages.length, 2, 'OMP must re-arm and emit a second followUp after omp-m1 fails');
+    assert.match(ompOut.messages[0], /model `omp-m1`/, 'OMP first agent_end must pick omp-m1');
+    assert.match(ompOut.messages[1], /model `omp-m2`/, 'OMP second agent_end must fall back to omp-m2');
+    assert.doesNotMatch(ompOut.messages[1], /model `omp-m1`/, 'OMP second agent_end must not pick locked omp-m1');
+    const ompCd = readModelCooldowns('omp', { cooldownPath: ompCdPath });
+    assert.ok(ompCd['omp-m1'], 'OMP must lock failed model omp-m1');
+    assert.equal(ompCd['omp-m1'].reason, 'quota');
+    assert.equal(ompCd['omp-m2'], undefined, 'Cancelled task on omp-m2 must not lock omp-m2');
+  } finally {
     trashTempDir(dir);
   }
 });

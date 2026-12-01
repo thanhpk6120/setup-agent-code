@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|flash_lite|flash|pro|<model-id>|on|off|status] to switch reviewer speed/model or toggle review-gate.
+description: Configure or inspect the Independent Reviewer (review-gate) model and enabled state. Use when the user runs /advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|on|off|unlock|status] to switch reviewer speed/model, manage cooldowns, or toggle review-gate.
 ---
 
 # /advisor — Configure Independent Reviewer (`review-gate`)
@@ -13,28 +13,35 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.gemini/ant
   - Subagent tiers (runs via read-only `invoke_subagent` with `TypeName: "research"` — unlimited dependency-tracing file reads, bug + spec compliance review; no file edits): `"inherit"` | `"flash_lite"` | `"flash"` | `"pro"` (default: `"inherit"`)
   - Exact model ID (runs via `review-gate.mjs --run` using `agy` `stdin` `stream-json` with `--agent advisor-readonly` when installed + inline `--settings` deny rules [temp file for `.cmd`/`.ps1` shims, fail-closed] + selective `PreToolUse` guard when `REVIEW_GATE_READONLY=1`, loading customizable `~/.gemini/antigravity-cli/review-prompt.md` [`REVIEW_GATE_PROMPT_FILE`], Stop-hook temp `--packet` + `--task-file` for overflow-safe context & multi-turn `--transcript` user request [`16 KB`] + `250 KB` inline / `10 MB` patch + prioritized repo file index [`2,000` files], auto-filtering lockfiles, unlimited read-only file tracing, `1800s` / 30m timeout, and live `stderr` tool/thinking/heartbeat telemetry configurable via `REVIEW_GATE_HEARTBEAT_MS` and `REVIEW_GATE_QUIET=1`): any model ID from `agy models` matching `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` (e.g., `"gemini-4-neon-high"`, `"gemini-4-neon-medium"`, `"claude-sonnet-5-5-high"`, `"claude-opus-5-5-medium"`)
 - `enabled`: `true` | `false` (default: `true`)
+- `models`: optional ordered array of fallback models (e.g., `["claude-sonnet-5-5-high", "gemini-4-neon-high", "inherit"]`). Backward-compatible with single `model`. Automatic failure/quota locking (`model-cooldown-antigravity.json`) and fallback apply to exact model IDs run via `--run`; subagent tiers (`inherit`, `flash_lite`, `flash`, `pro`) do not auto-lock and should only be placed at the end as a final fallback.
+- `cooldownMinutes`: number of minutes to lock a failed/rate-limited model before retrying (default: `30`; `0` disables cooldown).
+- Unlock command: `node ~/.gemini/antigravity-cli/hooks/review-gate.mjs --clear-cooldown` (or `/advisor unlock`) clears active cooldowns immediately.
 - Acceleration flags (`--run`): `--full`, `--no-cache`, `--reset-checkpoint`, `--continue`, `--no-shard`, `--no-precheck` (`review-gate-accel.mjs`).
 - Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
 
 ## Behavior by Argument
 
-Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "model": "inherit"}`):
+Read the existing JSON file first (if missing or invalid, treat as `{"enabled": true, "models": ["inherit"], "cooldownMinutes": 30}`):
 
 1. **No argument or `status`** (case-insensitive):
    - Do not modify the file.
-   - Report the current `enabled` and `model` values, plus valid options (`inherit`, `flash_lite`, `flash`, `pro`, `<model-id>` from `agy models`, `on`, `off`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-antigravity.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-antigravity.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-antigravity.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `flash_lite`, `flash`, `pro`, `<model-id>`, comma-separated list, `on`, `off`, `unlock`).
 2. **`on` or `enable`** (case-insensitive):
-   - Set `enabled: true` (keep existing `model`, or `"inherit"` if unset).
+   - Set `enabled: true` (preserve existing `models`/`model` and `cooldownMinutes`).
    - Write the updated JSON back and confirm.
 3. **`off` or `disable`** (case-insensitive):
-   - Set `enabled: false` (keep existing `model`, or `"inherit"` if unset).
+   - Set `enabled: false` (preserve existing `models`/`model` and `cooldownMinutes`).
    - Write the updated JSON back and confirm.
-4. **Tier (`inherit`, `flash_lite`, `flash`, `pro`, case-insensitive, normalizing `flash-lite` -> `flash_lite`) OR an exact model ID**:
-   - First check fixed keywords (`status`, `on`, `enable`, `off`, `disable`, `flash-lite`, and the 4 tiers `inherit`, `flash_lite`, `flash`, `pro`) case-insensitively.
-   - If the argument is not one of those keywords, validate it matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` AND appears as an exact first-column model ID on a model row in `agy models` output (ignore header/status lines). If `agy models` fails (non-zero exit, not logged in, or `agy` unavailable) or does not list the ID, fail closed: do NOT modify `review-gate.json` and report the error or usage.
-   - Once validated, set `model` to the normalized lowercase tier (`"inherit"`, `"flash_lite"`, `"flash"`, or `"pro"`) for tiers, or the exact matched model ID from `agy models` for exact model IDs (keep existing `enabled`, or `true` if unset).
-   - Write the updated JSON back to `review-gate.json`.
-   - Confirm the new active configuration in 1-2 lines.
-5. **Any other argument (whitespace-only, contains spaces, invalid characters, or unknown model ID)**:
+4. **`unlock`** (case-insensitive):
    - Do not modify `review-gate.json`.
-   - Show usage: `/advisor [inherit|flash_lite|flash|pro|<model-id>|on|off|status]`.
+   - Run `node ~/.gemini/antigravity-cli/hooks/review-gate.mjs --clear-cooldown` (Windows PowerShell: `node "$env:USERPROFILE\.gemini\antigravity-cli\hooks\review-gate.mjs" --clear-cooldown`) and confirm cooldowns are cleared.
+5. **Tier (`inherit`, `flash_lite`, `flash`, `pro`, case-insensitive, normalizing `flash-lite` -> `flash_lite`), exact model ID, or comma-separated list**:
+   - First check single fixed keywords (`status`, `on`, `enable`, `off`, `disable`, `unlock`) case-insensitively.
+   - Otherwise split the argument on `,`, trim each segment, and fail closed if any segment is empty (e.g. `a,,b` or trailing `,`), contains spaces, is a reserved keyword, or is duplicated (case-insensitive).
+   - Validate **each** item: either one of the 4 tiers (`inherit`, `flash_lite`, `flash`, `pro`, normalizing `flash-lite` -> `flash_lite`), OR matching `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` AND listed as an exact first-column model ID in `agy models` output (ignore header/status lines). If `agy models` fails or any item is invalid, fail closed without modifying `review-gate.json`.
+   - For a comma-separated list, if a tier appears before the last position, reject (or warn) because tiers do not auto-lock/fallback; set `models` to the validated list.
+   - For a single value: if it is a tier, replace `models` with `[<tier>]` (and note if previous fallbacks were replaced); if it is an exact model ID and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled` and `cooldownMinutes`.
+   - Write the updated JSON back to `review-gate.json` and confirm in 1-2 lines.
+6. **Any other argument (whitespace-only, contains spaces, invalid characters, empty list segment, or unknown model ID)**:
+   - Do not modify `review-gate.json`.
+   - Show usage: `/advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|on|off|unlock|status]`.

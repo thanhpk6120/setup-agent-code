@@ -13,8 +13,9 @@ const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
 const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
 const accel = await import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
 
-const DEFAULT_CONFIG = { enabled: true, model: 'inherit' };
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help']);
+const DEFAULT_CONFIG = { enabled: true, model: 'inherit', models: ['inherit'], cooldownMinutes: 30 };
+const DEFAULT_COOLDOWN_MINUTES = 30;
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -39,7 +40,7 @@ const DEFAULT_TIMEOUT_MS = (DEFAULT_TIMEOUT_SEC + 10) * 1000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
-  '--run', '--dry-run', '--model', '--cwd', '--files', '--max-inline-chars',
+  '--run', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files', '--max-inline-chars',
   '--transcript', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
@@ -58,23 +59,36 @@ function isValidConfiguredModel(rawModel) {
   return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
 }
 
+function normalizeConfiguredModel(rawModel) {
+  const val = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!val || !isValidConfiguredModel(val)) return '';
+  return val.toLowerCase() === 'inherit' ? 'inherit' : val;
+}
+
+function getConfigModels(config) {
+  if (Array.isArray(config?.models) && config.models.length > 0) return config.models;
+  const m = typeof config?.model === 'string' ? config.model.trim() : '';
+  return m ? [m] : [DEFAULT_CONFIG.model];
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG };
-    const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
-    const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
-    const model = isValidConfiguredModel(rawModel) ? (rawModel.toLowerCase() === 'inherit' ? 'inherit' : rawModel) : DEFAULT_CONFIG.model;
-    return { enabled, model };
+    return accel.normalizeReviewGateConfig(parsed, {
+      defaultModel: DEFAULT_CONFIG.model,
+      validateModel: isValidConfiguredModel,
+      normalizeModel: normalizeConfiguredModel
+    });
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models] };
   }
 }
 
 function parseCliArgs(argv) {
   const out = {
     run: false,
+    clearCooldown: false,
     dryRun: false,
     hasModelFlag: false,
     hasCwdFlag: false,
@@ -104,6 +118,7 @@ function parseCliArgs(argv) {
     const a = argv[i];
     if (a === '--') break;
     if (a === '--run') out.run = true;
+    else if (a === '--clear-cooldown') out.clearCooldown = true;
     else if (a === '--dry-run') out.dryRun = true;
     else if (a.startsWith('--model=')) { out.hasModelFlag = true; out.model = a.slice('--model='.length).trim(); }
     else if (a === '--model') {
@@ -1347,12 +1362,29 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
 }
 
 async function runCliReview(opts) {
-  const rawModel = (opts.hasModelFlag ? opts.model : (loadConfig().model || 'inherit')).trim();
-  if (!isValidConfiguredModel(rawModel)) {
-    process.stderr.write(`[Review Gate] Invalid model for --run: "${rawModel}"\n`);
-    process.exitCode = 2;
-    return;
+  const cfg = loadConfig();
+  let candidateModels = [];
+  let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
+  if (opts.hasModelFlag) {
+    const explicit = (opts.model || '').trim();
+    if (!isValidConfiguredModel(explicit)) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${explicit}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    candidateModels = [explicit];
+    modelPlan = accel.planModelCandidates([explicit], 'opencode', { explicitModel: explicit });
+  } else {
+    const configModels = getConfigModels(cfg).filter((m) => isValidConfiguredModel(m));
+    if (configModels.length === 0) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${cfg.model || ''}"\n`);
+      process.exitCode = 2;
+      return;
+    }
+    modelPlan = accel.planModelCandidates(configModels, 'opencode');
+    candidateModels = modelPlan.candidates;
   }
+  const rawModel = candidateModels[0];
   let packetData = null;
   let resolvedPacketPath = null;
   let packetToCleanup = null;
@@ -1538,6 +1570,9 @@ function buildOpenCodeDisableMcpEnv() {
   if (opts.dryRun) {
     process.stdout.write(`${JSON.stringify({
       model: rawModel,
+      models: candidateModels,
+      skippedModels: modelPlan.skipped,
+      cooldownMinutes: cfg.cooldownMinutes,
       agent: agentName || 'explore',
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -1582,43 +1617,66 @@ function buildOpenCodeDisableMcpEnv() {
   const timeoutMs = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_TIMEOUT_MS;
   const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
   const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
+  if (!quiet && modelPlan.skipped.length > 0) {
+    const skippedSummary = modelPlan.skipped
+      .map((s) => `${s.model} (${s.reason}, ${accel.formatCooldownRemaining(s.remainingMs)} left)`)
+      .join(', ');
+    if (modelPlan.allBlocked) {
+      process.stderr.write(`[Review Gate] All configured models are in cooldown (${skippedSummary}); retrying earliest-expiring model ${candidateModels[0]}\n`);
+    } else {
+      process.stderr.write(`[Review Gate] Skipping cooled-down model(s): ${skippedSummary}; starting with ${candidateModels[0]}\n`);
+    }
+  }
 
   const isOpenCodeResultFailed = (r) => Boolean(
     !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim()
   );
 
-  const runSingleOpenCodePass = async (passPrompt, { resumeId = '' } = {}) => {
-    const execPass = async (sid) => {
-      const ocArgs = [
-        'run',
-        '--agent', agentName || 'explore',
-        '--format', 'json',
-        '--thinking'
-      ];
-      if (sid) ocArgs.push('--session', sid);
-      if (rawModel !== 'inherit') ocArgs.push('--model', rawModel);
-      return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
-        cwd: effectiveCwd,
-        input: passPrompt,
-        timeoutMs,
-        stallTimeoutMs,
-        model: rawModel,
-        agentName: agentName || 'explore',
-        heartbeatMs: resolveHeartbeatMs(),
-        quiet,
-        extraEnv: childExtraEnv
-      });
-    };
-    let passRes = await execPass(resumeId);
-    if (resumeId && isOpenCodeResultFailed(passRes)) {
-      if (!quiet) process.stderr.write('[Review Gate] OpenCode session --continue failed; falling back to fresh review...\n');
-      passRes = await execPass('');
-    }
-    return passRes;
-  };
+  const overallDeadline = Date.now() + timeoutMs;
+  let activeModel = candidateModels[0];
+  let res = null;
+  let emptyOutput = true;
+  let failed = true;
 
-  {
-    let res;
+  for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+    const remainingMs = overallDeadline - Date.now();
+    if (candIdx > 0 && remainingMs <= 5_000) {
+      process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+      break;
+    }
+    const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
+    const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+    activeModel = candidateModels[candIdx];
+    const runSingleOpenCodePass = async (passPrompt, { resumeId = '' } = {}) => {
+      const execPass = async (sid) => {
+        const ocArgs = [
+          'run',
+          '--agent', agentName || 'explore',
+          '--format', 'json',
+          '--thinking'
+        ];
+        if (sid) ocArgs.push('--session', sid);
+        if (activeModel !== 'inherit') ocArgs.push('--model', activeModel);
+        return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
+          cwd: effectiveCwd,
+          input: passPrompt,
+          timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
+          model: activeModel,
+          agentName: agentName || 'explore',
+          heartbeatMs: resolveHeartbeatMs(),
+          quiet,
+          extraEnv: childExtraEnv
+        });
+      };
+      let passRes = await execPass(resumeId);
+      if (resumeId && isOpenCodeResultFailed(passRes)) {
+        if (!quiet) process.stderr.write('[Review Gate] OpenCode session --continue failed; falling back to fresh review...\n');
+        passRes = await execPass('');
+      }
+      return passRes;
+    };
+
     if (shardPlan.enabled) {
       if (!quiet) {
         process.stderr.write(`[Review Gate] Sharded parallel review (${shardPlan.shards.length} shards)...\n`);
@@ -1711,10 +1769,30 @@ function buildOpenCodeDisableMcpEnv() {
         sessionId: ''
       };
     } else {
-      res = await runSingleOpenCodePass(prompt, { resumeId: prevSessionId });
+      res = await runSingleOpenCodePass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
     }
-    const emptyOutput = !res.parsedText || !res.parsedText.trim();
-    const failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    emptyOutput = !res.parsedText || !res.parsedText.trim();
+    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+    if (!failed) {
+      accel.clearModelCooldown('opencode', activeModel);
+      break;
+    }
+    const cls = accel.classifyModelFailure(res);
+    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+      accel.markModelCooldown('opencode', activeModel, {
+        cooldownMinutes: cfg.cooldownMinutes,
+        reason: cls.reason,
+        detail: cls.detail
+      });
+    }
+    if (!cls.shouldCooldown) break;
+    if (candIdx + 1 < candidateModels.length) {
+      const nextModel = candidateModels[candIdx + 1];
+      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
+    }
+  }
+  {
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -1731,7 +1809,7 @@ function buildOpenCodeDisableMcpEnv() {
       accel.saveCheckpoint(ckptPath, {
         status: failed ? 'error' : 'done',
         headCommit: changes.headCommit,
-        model: rawModel,
+        model: activeModel,
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
@@ -1790,9 +1868,13 @@ function buildOpenCodeDisableMcpEnv() {
 }
 
 const cliOpts = parseCliArgs(process.argv.slice(2));
-if (cliOpts.run) {
+if (cliOpts.clearCooldown && !cliOpts.run) {
+  const target = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+  accel.clearModelCooldown('opencode', target);
+  process.stdout.write(`[Review Gate] Cleared cooldown for ${target === '*' ? 'all models' : target}\n`);
+} else if (cliOpts.run && !cliOpts.clearCooldown) {
   await runCliReview(cliOpts);
 } else {
-  process.stderr.write('Usage: node review-gate-run.mjs --run [--dry-run] [--model <provider/model>] [--cwd <dir>] [--files ...]\n');
+  process.stderr.write('Usage: node review-gate-run.mjs --run [--dry-run] [--model <provider/model>] [--cwd <dir>] [--files ...] | --clear-cooldown [--model <id>]\n');
   process.exitCode = 2;
 }
