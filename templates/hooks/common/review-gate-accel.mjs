@@ -1299,8 +1299,36 @@ export function normalizeParallelConfig(raw) {
   return { enabled, mode, maxWorkers, minFiles, minBytes, synthesis };
 }
 
-function groupFilesForSharding(files) {
-  const byTopDir = new Map();
+export function buildFileWeightsFromSnapshots(snapshots) {
+  if (!snapshots || typeof snapshots !== 'object') return null;
+  const weights = {};
+  for (const [rel, snap] of Object.entries(snapshots)) {
+    if (!rel || !snap || typeof snap !== 'object') continue;
+    const w = Number(snap.bytes) || Number(snap.size) || (Number(snap.lines) ? Number(snap.lines) * 40 : 1);
+    weights[rel] = Math.max(1, Math.round(w));
+  }
+  return Object.keys(weights).length > 0 ? weights : null;
+}
+
+function splitGroupByDepth(groupFiles, mode) {
+  const out = new Map();
+  for (const f of groupFiles) {
+    let key;
+    if (mode === 'subdir') {
+      const parts = f.split('/').filter(Boolean);
+      key = parts.length >= 3 ? `${parts[0]}/${parts[1]}` : (path.posix.dirname(f) || '(root)');
+    } else {
+      key = path.posix.dirname(f) || '(root)';
+    }
+    if (!out.has(key)) out.set(key, []);
+    out.get(key).push(f);
+  }
+  return out;
+}
+
+function groupFilesForSharding(files, maxWorkers = DEFAULT_MAX_WORKERS, getWeight = () => 1) {
+  const targetGroups = Math.min(Math.max(2, maxWorkers), files.length);
+  const grouped = new Map();
   for (const f of files) {
     let group;
     if (path.posix.isAbsolute(f) || /^[A-Za-z]:\//.test(f)) {
@@ -1309,31 +1337,45 @@ function groupFilesForSharding(files) {
       const slash = f.indexOf('/');
       group = slash > 0 ? f.slice(0, slash) : '(root)';
     }
-    if (!byTopDir.has(group)) byTopDir.set(group, []);
-    byTopDir.get(group).push(f);
+    if (!grouped.has(group)) grouped.set(group, []);
+    grouped.get(group).push(f);
   }
-  if (byTopDir.size >= 2) return byTopDir;
 
-  // Fallback 1: split by deeper subdirectory (2 levels) when all files share one top-level dir
-  const bySubDir = new Map();
-  for (const f of files) {
-    const parts = f.split('/').filter(Boolean);
-    const group = parts.length >= 3 ? `${parts[0]}/${parts[1]}` : (path.posix.dirname(f) || '(root)');
-    if (!bySubDir.has(group)) bySubDir.set(group, []);
-    bySubDir.get(group).push(f);
+  const groupWeight = (list) => list.reduce((sum, f) => sum + getWeight(f), 0);
+  const totalWeight = groupWeight(files);
+  const balanceThreshold = totalWeight / targetGroups;
+
+  // Refine large/heavy groups down to 2-level subdir / full parent dir when either:
+  // (a) we have fewer groups than workers, OR
+  // (b) the heaviest multi-file group exceeds the balanced per-worker share (totalWeight / targetGroups)
+  const triedRefine = new Set();
+  const maxIterations = Math.max(16, files.length * 2);
+  for (let iter = 0; iter < maxIterations; iter++) {
+    const candidates = [...grouped.entries()]
+      .filter(([k, list]) => list.length >= 2 && !triedRefine.has(k))
+      .map(([k, list]) => ({ key: k, files: list, weight: groupWeight(list) }))
+      .sort((a, b) => (b.weight - a.weight) || (b.files.length - a.files.length));
+    if (candidates.length === 0) break;
+    const heaviest = candidates[0];
+    if (grouped.size >= targetGroups && heaviest.weight <= balanceThreshold) break;
+    triedRefine.add(heaviest.key);
+
+    let refined = splitGroupByDepth(heaviest.files, 'subdir');
+    if (refined.size < 2) {
+      refined = splitGroupByDepth(heaviest.files, 'fulldir');
+    }
+    if (refined.size >= 2) {
+      grouped.delete(heaviest.key);
+      for (const [subKey, subFiles] of refined.entries()) {
+        if (!grouped.has(subKey)) grouped.set(subKey, []);
+        grouped.get(subKey).push(...subFiles);
+      }
+    }
   }
-  if (bySubDir.size >= 2) return bySubDir;
 
-  // Fallback 2: split by full parent directory to preserve module boundaries deeper than 2 levels
-  const byFullDir = new Map();
-  for (const f of files) {
-    const group = path.posix.dirname(f) || '(root)';
-    if (!byFullDir.has(group)) byFullDir.set(group, []);
-    byFullDir.get(group).push(f);
-  }
-  if (byFullDir.size >= 2) return byFullDir;
+  if (grouped.size >= 2) return grouped;
 
-  // Fallback 3: all changed files live in the same directory -> key by full normalized path (never basename)
+  // Fallback: all changed files live in the same directory -> key by full normalized path (never basename)
   const byFile = new Map();
   for (const f of files) {
     byFile.set(f, [f]);
@@ -1342,13 +1384,12 @@ function groupFilesForSharding(files) {
 }
 
 function buildFileShards(files, maxWorkers, fileWeights = null) {
-  const grouped = groupFilesForSharding(files);
-  if (grouped.size < 2) return [];
-
   const getWeight = (f) => {
     const w = fileWeights && typeof fileWeights === 'object' ? Number(fileWeights[f]) : 0;
     return Number.isFinite(w) && w > 0 ? w : 1;
   };
+  const grouped = groupFilesForSharding(files, maxWorkers, getWeight);
+  if (grouped.size < 2) return [];
   const bucketCount = Math.min(maxWorkers, grouped.size);
   const buckets = Array.from({ length: bucketCount }, () => ({
     groups: [],

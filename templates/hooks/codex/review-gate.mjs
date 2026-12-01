@@ -2098,6 +2098,7 @@ async function runCliReview(opts) {
   const shardPlan = accel.planReviewShards({
     changedFiles: changes.changedFiles,
     diffLength: (changes.text || '').length,
+    fileWeights: accel.buildFileWeightsFromSnapshots(currentSnapshots),
     forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
     isContinue: Boolean(prevSessionId),
     isIncremental: incrementalPlan.mode === 'incremental',

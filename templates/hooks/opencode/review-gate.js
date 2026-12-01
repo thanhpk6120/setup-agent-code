@@ -533,7 +533,17 @@ export default Plugin.define({
     const getState = (sessionID) => {
       let st = sessions.get(sessionID);
       if (!st) {
-        st = { files: new Set(), unknownEdit: false, blockedOnce: false, inFlightReviews: 0, reviewBatchFailed: false };
+        st = {
+          files: new Set(),
+          unknownEdit: false,
+          blockedOnce: false,
+          editSeq: 0,
+          reviewRetries: 0,
+          pendingReviewById: new Map(),
+          pendingAnonReviews: [],
+          failedReviewSeqs: new Set(),
+          retriedBatchSeqs: new Set()
+        };
         sessions.set(sessionID, st);
       }
       return st;
@@ -556,13 +566,16 @@ export default Plugin.define({
           if (READONLY_TOOLS.has(tool)) return;
           throw new Error(READONLY_DENY_REASON);
         }
-        const st = event?.sessionID ? sessions.get(event.sessionID) : null;
-        if (st && (st.files.size > 0 || st.unknownEdit)) {
+        if (event?.sessionID) {
           const cfg = loadConfig();
           const isReviewCall = (REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg))
             || isCliReviewRunCall(tool, event.input, cfg);
           if (isReviewCall) {
-            st.inFlightReviews = (st.inFlightReviews || 0) + 1;
+            const st = getState(event.sessionID);
+            const callId = String(event?.callID || event?.callId || event?.toolCallId || event?.id || '').trim();
+            const rec = { seq: st.editSeq };
+            if (callId) st.pendingReviewById.set(callId, rec);
+            else st.pendingAnonReviews.push(rec);
           }
         }
       });
@@ -574,22 +587,57 @@ export default Plugin.define({
         const isCliReview = isCliReviewRunCall(tool, event.input, cfg);
         if (isSubagentReview || isCliReview) {
           const st = sessions.get(event.sessionID);
-          if (st && st.inFlightReviews > 0) st.inFlightReviews -= 1;
-          if (event.status !== 'completed') {
+          const callId = String(event?.callID || event?.callId || event?.toolCallId || event?.id || '').trim();
+          let recorded = null;
+          if (st) {
+            if (callId && st.pendingReviewById.has(callId)) {
+              recorded = st.pendingReviewById.get(callId);
+              st.pendingReviewById.delete(callId);
+            } else if ((!callId || st.pendingReviewById.size === 0) && st.pendingAnonReviews.length > 0) {
+              recorded = st.pendingAnonReviews.shift();
+            } else {
+              recorded = { seq: st.editSeq };
+            }
+          }
+          const recSeq = recorded ? recorded.seq : 0;
+          const hasSiblingPending = Boolean(st && (
+            [...st.pendingReviewById.values()].some((p) => p.seq === recSeq)
+            || st.pendingAnonReviews.some((p) => p.seq === recSeq)
+          ));
+          const hasPendingEdits = Boolean(st && (st.files.size > 0 || st.unknownEdit));
+          const noPendingReviews = Boolean(!st || (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0));
+          const statusStr = String(event.status || '').trim().toLowerCase();
+          if (statusStr !== 'completed') {
             if (st) {
-              st.reviewBatchFailed = true;
-              st.blockedOnce = false;
-              if (st.inFlightReviews === 0) st.reviewBatchFailed = false;
+              const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
+              const isCurrentBatch = recSeq === st.editSeq && hasPendingEdits;
+              if (isCurrentBatch) {
+                st.failedReviewSeqs.add(recSeq);
+              }
+              if (!userCancelled && isCurrentBatch && st.blockedOnce) {
+                const maxRetries = Math.max(1, getConfigModels(cfg).length - 1);
+                if (!st.retriedBatchSeqs.has(recSeq) && st.reviewRetries < maxRetries) {
+                  st.retriedBatchSeqs.add(recSeq);
+                  st.reviewRetries += 1;
+                  st.blockedOnce = false;
+                }
+              }
+              if (!hasSiblingPending) {
+                st.failedReviewSeqs.delete(recSeq);
+                st.retriedBatchSeqs.delete(recSeq);
+              }
+              if (!hasPendingEdits && noPendingReviews) {
+                sessions.delete(event.sessionID);
+              }
             }
             return;
           }
-          const hasPendingEdits = Boolean(st && (st.files.size > 0 || st.unknownEdit));
           const shouldToast = isCliReview || isExplicitReviewSubagent(event.input, hasPendingEdits);
-          if (!st || (st.inFlightReviews === 0 && !st.reviewBatchFailed)) {
+          if (!st || (!hasPendingEdits && noPendingReviews) || (recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq))) {
             sessions.delete(event.sessionID);
-          } else if (st.inFlightReviews === 0 && st.reviewBatchFailed) {
-            // Keep dirty session so idle triggers retry, reset batch failure flag for next batch
-            st.reviewBatchFailed = false;
+          } else if (!hasSiblingPending && st.failedReviewSeqs.has(recSeq)) {
+            st.failedReviewSeqs.delete(recSeq);
+            st.retriedBatchSeqs.delete(recSeq);
           }
           const rawOut = extractReviewOutputText(event.output)
             || extractReviewOutputText(event.result)
@@ -611,8 +659,11 @@ export default Plugin.define({
         if (event.status !== 'completed') return;
         if (EDIT_TOOLS.has(tool)) {
           const st = getState(event.sessionID);
+          st.editSeq += 1;
           st.blockedOnce = false;
-          st.reviewBatchFailed = false;
+          st.reviewRetries = 0;
+          st.failedReviewSeqs.clear();
+          st.retriedBatchSeqs.clear();
           const p = extractPath(event.input);
           if (p) st.files.add(p);
           else st.unknownEdit = true;

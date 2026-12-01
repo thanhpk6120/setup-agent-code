@@ -48,6 +48,7 @@ function cleanAccelEnv(dir, extra = {}) {
   const env = {};
   const blockedKeys = new Set([
     'OPENCODE_REVIEW_GATE_CONFIG',
+    'OMP_REVIEW_GATE_CONFIG',
     'OPENCODE_CONFIG',
     'OPENCODE_CONFIG_DIR',
     'OPENCODE_CONFIG_CONTENT',
@@ -63,12 +64,14 @@ function cleanAccelEnv(dir, extra = {}) {
   const homeSub = path.join(dir, 'home');
   const xdgCfg = path.join(homeSub, '.config');
   const xdgData = path.join(homeSub, '.local', 'share');
+  const xdgCache = path.join(homeSub, '.cache');
   const appData = path.join(homeSub, 'AppData', 'Roaming');
   const localAppData = path.join(homeSub, 'AppData', 'Local');
   fs.mkdirSync(tmpSub, { recursive: true });
   fs.mkdirSync(ckptSub, { recursive: true });
   fs.mkdirSync(xdgCfg, { recursive: true });
   fs.mkdirSync(xdgData, { recursive: true });
+  fs.mkdirSync(xdgCache, { recursive: true });
   fs.mkdirSync(appData, { recursive: true });
   fs.mkdirSync(localAppData, { recursive: true });
   return {
@@ -77,6 +80,7 @@ function cleanAccelEnv(dir, extra = {}) {
     USERPROFILE: homeSub,
     XDG_CONFIG_HOME: xdgCfg,
     XDG_DATA_HOME: xdgData,
+    XDG_CACHE_HOME: xdgCache,
     APPDATA: appData,
     LOCALAPPDATA: localAppData,
     TMP: tmpSub,
@@ -1604,7 +1608,10 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     REVIEW_GATE_MAX_WORKERS: process.env.REVIEW_GATE_MAX_WORKERS,
     REVIEW_GATE_SHARD_MIN_FILES: process.env.REVIEW_GATE_SHARD_MIN_FILES,
     REVIEW_GATE_SHARD_MIN_BYTES: process.env.REVIEW_GATE_SHARD_MIN_BYTES,
-    REVIEW_GATE_PARALLEL_SYNTHESIS: process.env.REVIEW_GATE_PARALLEL_SYNTHESIS
+    REVIEW_GATE_PARALLEL_SYNTHESIS: process.env.REVIEW_GATE_PARALLEL_SYNTHESIS,
+    REVIEW_GATE_SKIP: process.env.REVIEW_GATE_SKIP,
+    REVIEW_GATE_READONLY: process.env.REVIEW_GATE_READONLY,
+    REVIEW_GATE_COOLDOWN_FILE: process.env.REVIEW_GATE_COOLDOWN_FILE
   };
   for (const k of Object.keys(savedEnv)) delete process.env[k];
   try {
@@ -1678,6 +1685,39 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       [...dupBasenameFiles].sort(),
       'Every duplicate-basename file must be preserved across shards'
     );
+
+    // 4c. Balanced multi-level sharding: 7 files under templates/hooks/* + 1 test file uses all 3 workers instead of lumping 7 into 1 shard
+    const skewedFiles = [
+      'templates/hooks/common/review-gate-accel.mjs',
+      'templates/hooks/antigravity/review-gate.mjs',
+      'templates/hooks/claude/review-gate.mjs',
+      'templates/hooks/codex/review-gate.mjs',
+      'templates/hooks/opencode/review-gate-run.mjs',
+      'templates/hooks/opencode/review-gate.js',
+      'templates/hooks/omp/review-gate.ts',
+      'tests/review-gate-accel.test.mjs'
+    ];
+    const balancedPlan = planReviewShards({
+      changedFiles: skewedFiles,
+      diffLength: 10_000,
+      fileWeights: Object.fromEntries(skewedFiles.map((f, i) => [f, (i + 1) * 1000]))
+    });
+    assert.equal(balancedPlan.enabled, true);
+    assert.equal(balancedPlan.strategy, 'shard');
+    assert.equal(balancedPlan.shards.length, 3, 'Must refine large top-level dir to utilize all 3 workers');
+    assert.deepEqual(balancedPlan.shards.flatMap((s) => s.files).sort(), [...skewedFiles].sort());
+
+    // 4d. Skewed 3-top-dir PR (templates/hooks/* + tests/* + docs/*): heaviest top-dir must be split instead of lumping all 7 files into 1 shard
+    const skewed3TopFiles = [...skewedFiles, 'docs/review-gate.md'];
+    const skewed3Plan = planReviewShards({
+      changedFiles: skewed3TopFiles,
+      diffLength: 20_000,
+      fileWeights: Object.fromEntries(skewed3TopFiles.map((f) => [f, f.startsWith('templates/') ? 10_000 : 1_000]))
+    });
+    assert.equal(skewed3Plan.enabled, true);
+    assert.equal(skewed3Plan.shards.length, 3);
+    assert.ok(skewed3Plan.shards.every((s) => s.files.length <= 5), `Templates must not all lump into 1 shard: ${JSON.stringify(skewed3Plan.shards)}`);
+    assert.deepEqual(skewed3Plan.shards.flatMap((s) => s.files).sort(), [...skewed3TopFiles].sort());
 
     // 5. Auto mode: single large file switches to perspective splitting
     const singleBig = planReviewShards({ changedFiles: ['core/engine.mjs'], diffLength: 30_000 });
@@ -2120,7 +2160,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     assert.match(scopeNote, /Assigned shard files \(1\): src\/a\.js/);
     assert.match(scopeNote, /Other changed files reviewed concurrently by sibling shards \(2\): src\/b\.js, docs\/guide\.md/);
 
-    // 13. Antigravity synthesis fail-closed E2E: all 3 shards OK, synthesis fails -> non-zero exit, stdout not OK
+    // 13. Antigravity synthesis fail-closed E2E: all 3 shards OK, synthesis fails -> non-zero exit, 3 shard + 1 synth calls logged
     fs.writeFileSync(agyStubLog, '');
     const agyFailSynthRun = spawnSync(
       process.execPath,
@@ -2129,6 +2169,10 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     );
     assert.notEqual(agyFailSynthRun.status, 0, 'Failed synthesis must fail closed with non-zero exit');
     assert.doesNotMatch(agyFailSynthRun.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
+    assert.match(`${agyFailSynthRun.stdout}\n${agyFailSynthRun.stderr}`, /Cross-cutting synthesis failed|simulated synthesis failure/i);
+    const agyFailSynthCalls = fs.readFileSync(agyStubLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(agyFailSynthCalls.filter((c) => c.shard && !c.isSynth).length, 3);
+    assert.equal(agyFailSynthCalls.filter((c) => c.isSynth).length, 1);
 
     // 14. Parallel + multi-model cooldown fallback E2E: bad-model hits 429 on shard-2 -> locks cooldown -> falls back to good-model
     const agyFallbackCfg = path.join(dir, 'agy-parallel-fallback.json');
@@ -2151,7 +2195,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     assert.ok(savedCd['bad-model'] && savedCd['bad-model'].reason === 'quota', 'bad-model must be locked in cooldown');
     assert.equal(savedCd['good-model'], undefined, 'good-model must remain unlocked');
 
-    // 15. Native parallel subagent batch fail-closed on OpenCode plugin (worker 1 OK + worker 2 fail keeps dirty state)
+    // 15. Native parallel subagent batch fail-closed on OpenCode plugin (fail->complete order, retry cap, editSeq race)
     const ocParDir = path.join(dir, 'oc-par-plugin');
     const ocPkgDir = path.join(ocParDir, 'node_modules', '@opencode', 'plugin');
     fs.mkdirSync(ocPkgDir, { recursive: true });
@@ -2166,6 +2210,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     const ocToasts = [];
     const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
     process.env.OPENCODE_REVIEW_GATE_CONFIG = codexFailCfg;
+    process.env.REVIEW_GATE_COOLDOWN_FILE = path.join(dir, 'oc-par-cd.json');
     try {
       await ocPluginMod.default.setup({
         tool: { hook: async (ev, fn) => { ocHooks[`tool:${ev}`] = fn; } },
@@ -2182,33 +2227,65 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       await ocHooks['session:experimental.idle']({ sessionID: 's-par' });
       assert.equal(ocSynthetics.length, 1);
       assert.match(ocSynthetics[0].text, /đồng thời 3 `task` subagents/);
-      // Launch 2 sibling review subagents in parallel: worker 1 completes, worker 2 fails
-      await ocHooks['tool:execute.before']({ sessionID: 's-par', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
-      await ocHooks['tool:execute.before']({ sessionID: 's-par', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
-      await ocHooks['tool:execute.after']({ sessionID: 's-par', status: 'completed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: 'OK — no issues' });
-      await ocHooks['tool:execute.after']({ sessionID: 's-par', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
-      // Session must remain dirty (fail-closed) and re-prompt on next idle
+      // Reverse order: worker 1 fails FIRST, worker 2 completes SECOND -> must stay dirty and re-prompt once
+      await ocHooks['tool:execute.before']({ sessionID: 's-par', callID: 'r1', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.before']({ sessionID: 's-par', callID: 'r2', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-par', callID: 'r1', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
+      await ocHooks['tool:execute.after']({ sessionID: 's-par', callID: 'r2', status: 'completed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: 'OK — no issues' });
       await ocHooks['session:experimental.idle']({ sessionID: 's-par' });
-      assert.equal(ocSynthetics.length, 2, 'OpenCode must NOT fail-open when a sibling review worker fails');
+      assert.equal(ocSynthetics.length, 2, 'OpenCode must NOT fail-open on fail -> complete order');
+      // Repeated failures must hit retry cap (no infinite loop)
+      await ocHooks['tool:execute.before']({ sessionID: 's-par', callID: 'r3', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-par', callID: 'r3', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-par' });
+      assert.equal(ocSynthetics.length, 2, 'OpenCode must cap retries instead of infinite looping');
+
+      // editSeq race: stale review completing after a newer edit must NOT clear the newer edit
+      await ocHooks['tool:execute.after']({ sessionID: 's-race', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['tool:execute.before']({ sessionID: 's-race', callID: 'old-r', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-race', status: 'completed', tool: 'edit', input: { filePath: 'src/b.js' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-race', callID: 'old-r', status: 'completed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: 'OK — no issues' });
+      const beforeRaceIdle = ocSynthetics.length;
+      await ocHooks['session:experimental.idle']({ sessionID: 's-race' });
+      assert.equal(ocSynthetics.length, beforeRaceIdle + 1, 'Stale review must NOT clear newer edit');
+
+      // Pre-edit explore completing after first edit must NOT bypass Review Gate
+      await ocHooks['tool:execute.before']({ sessionID: 's-pre', callID: 'pre-exp', tool: 'task', input: { subagent_type: 'explore' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-pre', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-pre', callID: 'pre-exp', status: 'completed', tool: 'task', input: { subagent_type: 'explore' }, output: 'OK' });
+      const beforePreIdle = ocSynthetics.length;
+      await ocHooks['session:experimental.idle']({ sessionID: 's-pre' });
+      assert.equal(ocSynthetics.length, beforePreIdle + 1, 'Pre-edit explore must NOT clear subsequent edit');
+
+      // Proactive pre-idle review failure must NOT consume post-idle retry budget
+      await ocHooks['tool:execute.after']({ sessionID: 's-pro', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['tool:execute.before']({ sessionID: 's-pro', callID: 'pro-1', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-pro', callID: 'pro-1', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
+      const beforeProIdle = ocSynthetics.length;
+      await ocHooks['session:experimental.idle']({ sessionID: 's-pro' });
+      assert.equal(ocSynthetics.length, beforeProIdle + 1);
+      await ocHooks['tool:execute.before']({ sessionID: 's-pro', callID: 'pro-2', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-pro', callID: 'pro-2', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-pro' });
+      assert.equal(ocSynthetics.length, beforeProIdle + 2, 'Pre-idle failure must not burn post-idle retry budget');
     } finally {
       if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
       else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
     }
 
-    // 16. Native parallel subagent batch fail-closed on OMP extension (worker 1 OK + worker 2 fail keeps dirty state & re-prompts fallback)
+    // 16. Native parallel subagent batch fail-closed on OMP extension (fail->complete preserves cooldown, 1-model retry, batch retry budget)
     const ompExtMod = await import(pathToFileURL(path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts')).href + `?t=${Date.now()}`);
     const ompHandlers = {};
     const ompMessages = [];
     const ompMultiCfg = path.join(dir, 'omp-multi-parallel.json');
     fs.writeFileSync(ompMultiCfg, JSON.stringify({
       enabled: true,
-      models: ['m1', 'm2'],
+      models: ['m1', 'm2', 'm3'],
       cooldownMinutes: 30,
       parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3 }
     }));
     const ompCdFile = path.join(dir, 'omp-batch-cd.json');
     const prevOmpCfg = process.env.OMP_REVIEW_GATE_CONFIG;
-    const prevOmpCd = process.env.REVIEW_GATE_COOLDOWN_FILE;
     process.env.OMP_REVIEW_GATE_CONFIG = ompMultiCfg;
     process.env.REVIEW_GATE_COOLDOWN_FILE = ompCdFile;
     try {
@@ -2219,29 +2296,57 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       for (const f of ['src/a.js', 'src/b.js', 'src/c.js']) {
         ompHandlers.tool_call({ toolName: 'edit', input: { path: f } });
       }
-      // First agent_end triggers parallel hint
       ompHandlers.agent_end({});
       assert.equal(ompMessages.length, 1);
       assert.match(ompMessages[0], /mảng song song 3 subagents `advisor-readonly`/);
-      // Launch 2 sibling review tasks in parallel: worker 1 succeeds, worker 2 fails
+      // Reverse order: 2 workers fail FIRST (same batch -> counts as 1 retry), 1 worker completes LAST -> m1 cooldown MUST remain & fallback to m2
       ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c1', input: { agent: 'advisor-readonly', model: 'm1' } });
       ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c2', input: { agent: 'advisor-readonly', model: 'm1' } });
-      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c1', status: 'completed', output: 'OK — no issues' });
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c3', input: { agent: 'advisor-readonly', model: 'm1' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c1', status: 'failed', isError: true, error: '429 rate limit' });
       ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c2', status: 'failed', isError: true, error: '429 rate limit' });
-      // Dirty state must remain intact so agent_end re-prompts with fallback model m2 (no fail-open!)
-      ompHandlers.agent_end({});
-      assert.equal(ompMessages.length, 2, 'OMP must NOT fail-open when a sibling review task fails');
-      assert.match(ompMessages[1], /model `m2`/);
-      // Clean retry task clears dirty state
-      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c3', input: { agent: 'advisor-readonly', model: 'm2' } });
       ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c3', status: 'completed', output: 'OK — no issues' });
+      const ompCdAfter = JSON.parse(fs.readFileSync(ompCdFile, 'utf8'));
+      assert.ok(ompCdAfter.m1, 'Worker completing after sibling failure must NOT clear m1 cooldown');
       ompHandlers.agent_end({});
-      assert.equal(ompMessages.length, 2, 'After clean retry task c3, dirty state clears cleanly');
+      assert.equal(ompMessages.length, 2, 'OMP must NOT fail-open on fail -> complete');
+      assert.match(ompMessages[1], /model `m2`/);
+      // Batch 2 on m2 fails -> must still have retry budget left to fall back to m3!
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c4', input: { agent: 'advisor-readonly', model: 'm2' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c4', status: 'failed', isError: true, error: '429 rate limit' });
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, 3, '2 failures in batch 1 must not exhaust fallback budget for m3');
+      assert.match(ompMessages[2], /model `m3`/);
+      // Clean retry task clears dirty state
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c5', input: { agent: 'advisor-readonly', model: 'm3' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c5', status: 'completed', output: 'OK — no issues' });
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, 3, 'Clean retry clears dirty state');
+
+      // Single-model default config (["inherit"]) must still re-prompt once on failure (no immediate fail-open)
+      process.env.OMP_REVIEW_GATE_CONFIG = codexFailCfg;
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/x.js' } });
+      ompHandlers.agent_end({});
+      const afterSinglePrompt = ompMessages.length;
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 's1', input: { agent: 'advisor-readonly', model: 'inherit' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 's1', status: 'failed', isError: true, error: 'transient error' });
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, afterSinglePrompt + 1, '1-model config must allow 1 bounded retry instead of failing open');
+
+      // Stale review failure after newer edit must NOT burn retry budget of newer edit
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/y.js' } });
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'stale-f', input: { agent: 'advisor-readonly', model: 'inherit' } });
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/z.js' } });
+      ompHandlers.agent_end({});
+      const afterStalePrompt = ompMessages.length;
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'stale-f', status: 'failed', isError: true, error: 'stale err' });
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'fresh-f', input: { agent: 'advisor-readonly', model: 'inherit' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'fresh-f', status: 'failed', isError: true, error: 'fresh err' });
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, afterStalePrompt + 1, 'Stale review failure must NOT exhaust retry budget of newer edit');
     } finally {
       if (prevOmpCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
       else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfg;
-      if (prevOmpCd === undefined) delete process.env.REVIEW_GATE_COOLDOWN_FILE;
-      else process.env.REVIEW_GATE_COOLDOWN_FILE = prevOmpCd;
     }
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
