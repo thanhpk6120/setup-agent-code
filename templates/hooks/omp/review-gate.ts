@@ -323,12 +323,14 @@ export default function (pi: PiInstance) {
   let fallbackRetries = 0;
   const pendingReviewById = new Map<string, { seq: number; report: boolean; model: string }>();
   const pendingAnonymousReviewSeqs: Array<{ seq: number; report: boolean; model: string }> = [];
+  const failedReviewSeqs = new Set<number>();
 
   const resetDirty = (clearSession = false) => {
     editedFiles = new Set<string>();
     unknownEdit = false;
     blockedOnce = false;
     fallbackRetries = 0;
+    failedReviewSeqs.clear();
     if (clearSession) {
       editSeq = 0;
       pendingReviewById.clear();
@@ -392,19 +394,35 @@ export default function (pi: PiInstance) {
       || statusStr === 'error'
       || statusStr === 'failed'
       || userCancelled;
+    const hasSiblingPending = [...pendingReviewById.values()].some((p) => p.seq === recorded!.seq)
+      || pendingAnonymousReviewSeqs.some((p) => p.seq === recorded!.seq);
     if (!failed) {
       if (recorded.model) clearOmpModelCooldown(recorded.model);
-      if (recorded.seq === editSeq) resetDirty();
-    } else if (!userCancelled && recorded.model) {
-      const cfg = loadConfig();
-      const errDetail = typeof obj.error === 'string'
-        ? obj.error
-        : extractReviewResultText(obj);
-      markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
-      const nextPlan = selectActiveModels(cfg.models);
-      if (!nextPlan.allBlocked && fallbackRetries < cfg.models.length - 1) {
-        fallbackRetries += 1;
-        blockedOnce = false;
+      if (recorded.seq === editSeq && !hasSiblingPending) {
+        if (!failedReviewSeqs.has(recorded.seq)) {
+          resetDirty();
+        } else {
+          // Batch finished with at least one sibling failure: keep dirty files for retry, clear seq flag for next attempt
+          failedReviewSeqs.delete(recorded.seq);
+        }
+      }
+    } else {
+      failedReviewSeqs.add(recorded.seq);
+      if (!hasSiblingPending) {
+        // Keep dirty files so agent_end re-prompts/falls back; reset failed flag once batch settles
+        failedReviewSeqs.delete(recorded.seq);
+      }
+      if (!userCancelled && recorded.model) {
+        const cfg = loadConfig();
+        const errDetail = typeof obj.error === 'string'
+          ? obj.error
+          : extractReviewResultText(obj);
+        markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
+        const nextPlan = selectActiveModels(cfg.models);
+        if (!nextPlan.allBlocked && fallbackRetries < cfg.models.length - 1) {
+          fallbackRetries += 1;
+          blockedOnce = false;
+        }
       }
     }
     if (!failed && recorded.report) {

@@ -533,7 +533,7 @@ export default Plugin.define({
     const getState = (sessionID) => {
       let st = sessions.get(sessionID);
       if (!st) {
-        st = { files: new Set(), unknownEdit: false, blockedOnce: false };
+        st = { files: new Set(), unknownEdit: false, blockedOnce: false, inFlightReviews: 0, reviewBatchFailed: false };
         sessions.set(sessionID, st);
       }
       return st;
@@ -551,22 +551,46 @@ export default Plugin.define({
 
     if (ctx.tool && typeof ctx.tool.hook === 'function') {
       await ctx.tool.hook('execute.before', (event) => {
-        if (!isEnvReadOnly() && !isAdvisorReadOnlyAgent(event?.agent)) return;
         const tool = String(event?.tool || '').trim().toLowerCase();
-        if (READONLY_TOOLS.has(tool)) return;
-        throw new Error(READONLY_DENY_REASON);
+        if (isEnvReadOnly() || isAdvisorReadOnlyAgent(event?.agent)) {
+          if (READONLY_TOOLS.has(tool)) return;
+          throw new Error(READONLY_DENY_REASON);
+        }
+        const st = event?.sessionID ? sessions.get(event.sessionID) : null;
+        if (st && (st.files.size > 0 || st.unknownEdit)) {
+          const cfg = loadConfig();
+          const isReviewCall = (REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg))
+            || isCliReviewRunCall(tool, event.input, cfg);
+          if (isReviewCall) {
+            st.inFlightReviews = (st.inFlightReviews || 0) + 1;
+          }
+        }
       });
 
       await ctx.tool.hook('execute.after', async (event) => {
-        if (event.status !== 'completed') return;
         const tool = String(event.tool || '').toLowerCase();
-        const isSubagentReview = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, loadConfig());
-        const isCliReview = isCliReviewRunCall(tool, event.input, loadConfig());
+        const cfg = loadConfig();
+        const isSubagentReview = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
+        const isCliReview = isCliReviewRunCall(tool, event.input, cfg);
         if (isSubagentReview || isCliReview) {
           const st = sessions.get(event.sessionID);
+          if (st && st.inFlightReviews > 0) st.inFlightReviews -= 1;
+          if (event.status !== 'completed') {
+            if (st) {
+              st.reviewBatchFailed = true;
+              st.blockedOnce = false;
+              if (st.inFlightReviews === 0) st.reviewBatchFailed = false;
+            }
+            return;
+          }
           const hasPendingEdits = Boolean(st && (st.files.size > 0 || st.unknownEdit));
           const shouldToast = isCliReview || isExplicitReviewSubagent(event.input, hasPendingEdits);
-          sessions.delete(event.sessionID);
+          if (!st || (st.inFlightReviews === 0 && !st.reviewBatchFailed)) {
+            sessions.delete(event.sessionID);
+          } else if (st.inFlightReviews === 0 && st.reviewBatchFailed) {
+            // Keep dirty session so idle triggers retry, reset batch failure flag for next batch
+            st.reviewBatchFailed = false;
+          }
           const rawOut = extractReviewOutputText(event.output)
             || extractReviewOutputText(event.result)
             || extractReviewOutputText(event.metadata?.output);
@@ -584,9 +608,11 @@ export default Plugin.define({
           }
           return;
         }
+        if (event.status !== 'completed') return;
         if (EDIT_TOOLS.has(tool)) {
           const st = getState(event.sessionID);
           st.blockedOnce = false;
+          st.reviewBatchFailed = false;
           const p = extractPath(event.input);
           if (p) st.files.add(p);
           else st.unknownEdit = true;

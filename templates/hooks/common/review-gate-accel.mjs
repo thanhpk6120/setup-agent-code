@@ -1478,6 +1478,26 @@ export function planReviewShards({
   return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
 }
 
+export function buildShardScopeNote(shard, allChangedFiles = []) {
+  if (!shard || typeof shard !== 'object') return '';
+  if (shard.focus) {
+    return `[Perspective ${shard.id}: ${shard.label}]\n${shard.focus}`;
+  }
+  const assigned = Array.isArray(shard.files) ? shard.files.filter(Boolean) : [];
+  const assignedSet = new Set(assigned);
+  const siblings = [...new Set((allChangedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))]
+    .filter((f) => !assignedSet.has(f));
+  const lines = [`[Shard ${shard.id}: ${shard.label}]`];
+  if (assigned.length > 0) {
+    lines.push(`Assigned shard files (${assigned.length}): ${assigned.join(', ')}`);
+  }
+  if (siblings.length > 0) {
+    lines.push(`Other changed files reviewed concurrently by sibling shards (${siblings.length}): ${siblings.join(', ')}`);
+    lines.push('Scope rule: Focus on concrete bugs, regressions, and spec compliance within your assigned shard files (still inspect related files/callers read-only as needed). Do NOT report missing deliverables handled by sibling shard files — Cross-Cutting Synthesis verifies cross-module completeness.');
+  }
+  return lines.join('\n');
+}
+
 export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], userRequest = '', taskNotes = '', prechecks = null, promptTemplate = null, strategy = 'shard' } = {}) {
   const shardBlocks = shardReports.map((s) => `--- ${s.id} (${s.label}: ${s.files.join(', ')}) ---\n${s.text}`).join('\n\n');
   const strategyIntro = strategy === 'perspective'

@@ -14,6 +14,7 @@ import {
   DEFAULT_STALL_TIMEOUT_MS,
   buildDeterministicReviewPrompt,
   buildFileSnapshots,
+  buildShardScopeNote,
   buildSynthesisPrompt,
   classifyModelFailure,
   clearModelCooldown,
@@ -1593,7 +1594,7 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
   }
 });
 
-test('Parallel review-gate config (auto/shard/perspective), sub-dir/file sharding, and CLI execution', () => {
+test('Parallel review-gate config (auto/shard/perspective), sub-dir/file sharding, and CLI execution', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-parallel-'));
   const savedEnv = {
     REVIEW_GATE_SHARD: process.env.REVIEW_GATE_SHARD,
@@ -1814,7 +1815,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       'import fs from "node:fs";',
       'const input = fs.readFileSync(0, "utf8");',
       'const m = input.match(/\\[Perspective (perspective-\\d+):/);',
-      'fs.appendFileSync(process.env.CALLS_LOG, JSON.stringify({ perspectiveId: m ? m[1] : null, hasSynth: /Cross-Cutting Synthesis/.test(input) }) + "\\n");',
+      'fs.appendFileSync(process.env.CALLS_LOG, JSON.stringify({ perspectiveId: m ? m[1] : null, hasSynth: /Independent Reviewer \\(Cross-Cutting Synthesis Pass\\):/.test(input) }) + "\\n");',
       'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
     ].join('\n'));
     const claudePerspBin = makeShim(dir, 'claude-persp', claudePerspStub);
@@ -1916,7 +1917,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     ].join('\n'));
     const agyTierCfg = path.join(dir, 'agy-tier-parallel.json');
     fs.writeFileSync(agyTierCfg, JSON.stringify({ enabled: true, models: ['inherit'], parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3 } }));
-    const agyStopPayload = JSON.stringify({ stopReason: 'NO_TOOL_CALL', transcript_path: agyTranscript, cwd: repo });
+    const agyStopPayload = JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcript_path: agyTranscript, cwd: repo });
     const agyStopShard = spawnSync(process.execPath, [AGY_HOOK], {
       encoding: 'utf8',
       input: agyStopPayload,
@@ -1974,13 +1975,23 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       'const raw = fs.readFileSync(0, "utf8").trim();',
       'let prompt = raw;',
       'try { prompt = JSON.parse(raw)?.message?.content || raw; } catch {}',
-      'const isSynth = /Cross-Cutting Synthesis/.test(prompt);',
+      'const isSynth = /Independent Reviewer \\(Cross-Cutting Synthesis Pass\\):/.test(prompt);',
       'const mPersp = prompt.match(/\\[Perspective (perspective-\\d+):/);',
       'const mShard = prompt.match(/\\[Shard (shard-\\d+):/);',
       'const mode = process.env.STUB_MODE || "ok";',
       'fs.appendFileSync(process.env.AGY_LOG, JSON.stringify({ isSynth, persp: mPersp ? mPersp[1] : null, shard: mShard ? mShard[1] : null }) + "\\n");',
       'if (mode === "fail-shard-2" && mShard && mShard[1] === "shard-2") {',
       '  console.error("AGY_ERROR: simulated shard failure");',
+      '  process.exit(1);',
+      '}',
+      'if (mode === "fail-synth" && isSynth) {',
+      '  console.error("AGY_ERROR: simulated synthesis failure");',
+      '  process.exit(1);',
+      '}',
+      'const mIdx = process.argv.indexOf("--model");',
+      'const reqModel = mIdx >= 0 ? process.argv[mIdx + 1] : "";',
+      'if (mode === "fallback-on-shard" && reqModel === "bad-model" && mShard && mShard[1] === "shard-2") {',
+      '  console.error("AGY_ERROR: 429 quota exceeded");',
       '  process.exit(1);',
       '}',
       'let reply = "OK — no issues";',
@@ -2059,7 +2070,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     fs.writeFileSync(codexFailStub, [
       'import fs from "node:fs";',
       'const prompt = fs.readFileSync(0, "utf8");',
-      'const isSynth = /Cross-Cutting Synthesis/.test(prompt);',
+      'const isSynth = /Independent Reviewer \\(Cross-Cutting Synthesis Pass\\):/.test(prompt);',
       'const mShard = prompt.match(/\\[Shard (shard-\\d+):/);',
       'fs.appendFileSync(process.env.CODEX_LOG, JSON.stringify({ isSynth, shard: mShard ? mShard[1] : null }) + "\\n");',
       'if (mShard && mShard[1] === "shard-2") { console.error("codex shard failure"); process.exit(1); }',
@@ -2083,7 +2094,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     fs.writeFileSync(ocFailStub, [
       'import fs from "node:fs";',
       'const prompt = fs.readFileSync(0, "utf8");',
-      'const isSynth = /Cross-Cutting Synthesis/.test(prompt);',
+      'const isSynth = /Independent Reviewer \\(Cross-Cutting Synthesis Pass\\):/.test(prompt);',
       'const mShard = prompt.match(/\\[Shard (shard-\\d+):/);',
       'fs.appendFileSync(process.env.OC_LOG, JSON.stringify({ isSynth, shard: mShard ? mShard[1] : null }) + "\\n");',
       'if (mShard && mShard[1] === "shard-2") { console.error("opencode shard failure"); process.exit(1); }',
@@ -2099,6 +2110,139 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
     assert.doesNotMatch(ocFailRun.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
     const ocFailCalls = fs.readFileSync(ocFailLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
     assert.equal(ocFailCalls.filter((c) => c.isSynth).length, 0);
+
+    // 12. buildShardScopeNote lists assigned shard files and sibling files to prevent false missing-spec findings
+    const scopeNote = buildShardScopeNote(
+      { id: 'shard-1', label: 'src', files: ['src/a.js'] },
+      ['src/a.js', 'src/b.js', 'docs/guide.md']
+    );
+    assert.match(scopeNote, /\[Shard shard-1: src\]/);
+    assert.match(scopeNote, /Assigned shard files \(1\): src\/a\.js/);
+    assert.match(scopeNote, /Other changed files reviewed concurrently by sibling shards \(2\): src\/b\.js, docs\/guide\.md/);
+
+    // 13. Antigravity synthesis fail-closed E2E: all 3 shards OK, synthesis fails -> non-zero exit, stdout not OK
+    fs.writeFileSync(agyStubLog, '');
+    const agyFailSynthRun = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyAutoCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'fail-synth' }) }
+    );
+    assert.notEqual(agyFailSynthRun.status, 0, 'Failed synthesis must fail closed with non-zero exit');
+    assert.doesNotMatch(agyFailSynthRun.stdout.trim(), /^OK\s*(?:—|--|-)\s*no issues$/i);
+
+    // 14. Parallel + multi-model cooldown fallback E2E: bad-model hits 429 on shard-2 -> locks cooldown -> falls back to good-model
+    const agyFallbackCfg = path.join(dir, 'agy-parallel-fallback.json');
+    fs.writeFileSync(agyFallbackCfg, JSON.stringify({
+      enabled: true,
+      models: ['bad-model', 'good-model'],
+      cooldownMinutes: 30,
+      parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+    }));
+    const agyCooldownFile = path.join(dir, 'agy-parallel-cooldown.json');
+    fs.writeFileSync(agyStubLog, '');
+    const agyFallbackRun = spawnSync(
+      process.execPath,
+      [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'src/a.js', 'src/b.js', 'src/c.js'],
+      { encoding: 'utf8', timeout: 25_000, env: cleanAccelEnv(dir, { REVIEW_GATE_CONFIG: agyFallbackCfg, REVIEW_GATE_AGY_BIN: agyStubBin, AGY_LOG: agyStubLog, STUB_MODE: 'fallback-on-shard', REVIEW_GATE_COOLDOWN_FILE: agyCooldownFile }) }
+    );
+    assert.equal(agyFallbackRun.status, 0, agyFallbackRun.stderr);
+    assert.equal(agyFallbackRun.stdout.trim(), 'OK — no issues');
+    const savedCd = JSON.parse(fs.readFileSync(agyCooldownFile, 'utf8'));
+    assert.ok(savedCd['bad-model'] && savedCd['bad-model'].reason === 'quota', 'bad-model must be locked in cooldown');
+    assert.equal(savedCd['good-model'], undefined, 'good-model must remain unlocked');
+
+    // 15. Native parallel subagent batch fail-closed on OpenCode plugin (worker 1 OK + worker 2 fail keeps dirty state)
+    const ocParDir = path.join(dir, 'oc-par-plugin');
+    const ocPkgDir = path.join(ocParDir, 'node_modules', '@opencode', 'plugin');
+    fs.mkdirSync(ocPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(ocPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
+    fs.writeFileSync(path.join(ocPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
+    fs.writeFileSync(path.join(ocParDir, 'package.json'), JSON.stringify({ type: 'module' }));
+    const ocPluginCopy = path.join(ocParDir, 'review-gate.js');
+    fs.copyFileSync(path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate.js'), ocPluginCopy);
+    const ocPluginMod = await import(pathToFileURL(ocPluginCopy).href + `?t=${Date.now()}`);
+    const ocHooks = {};
+    const ocSynthetics = [];
+    const ocToasts = [];
+    const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
+    process.env.OPENCODE_REVIEW_GATE_CONFIG = codexFailCfg;
+    try {
+      await ocPluginMod.default.setup({
+        tool: { hook: async (ev, fn) => { ocHooks[`tool:${ev}`] = fn; } },
+        session: {
+          hook: async (ev, fn) => { ocHooks[`session:${ev}`] = fn; },
+          synthetic: async (msg) => { ocSynthetics.push(msg); }
+        },
+        tui: { showToast: async (t) => { ocToasts.push(t); } }
+      });
+      for (const f of ['src/a.js', 'src/b.js', 'src/c.js']) {
+        await ocHooks['tool:execute.after']({ sessionID: 's-par', status: 'completed', tool: 'edit', input: { filePath: f } });
+      }
+      // First idle triggers parallel hint
+      await ocHooks['session:experimental.idle']({ sessionID: 's-par' });
+      assert.equal(ocSynthetics.length, 1);
+      assert.match(ocSynthetics[0].text, /đồng thời 3 `task` subagents/);
+      // Launch 2 sibling review subagents in parallel: worker 1 completes, worker 2 fails
+      await ocHooks['tool:execute.before']({ sessionID: 's-par', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.before']({ sessionID: 's-par', tool: 'task', input: { subagent_type: 'advisor-readonly' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-par', status: 'completed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: 'OK — no issues' });
+      await ocHooks['tool:execute.after']({ sessionID: 's-par', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
+      // Session must remain dirty (fail-closed) and re-prompt on next idle
+      await ocHooks['session:experimental.idle']({ sessionID: 's-par' });
+      assert.equal(ocSynthetics.length, 2, 'OpenCode must NOT fail-open when a sibling review worker fails');
+    } finally {
+      if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
+      else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
+    }
+
+    // 16. Native parallel subagent batch fail-closed on OMP extension (worker 1 OK + worker 2 fail keeps dirty state & re-prompts fallback)
+    const ompExtMod = await import(pathToFileURL(path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts')).href + `?t=${Date.now()}`);
+    const ompHandlers = {};
+    const ompMessages = [];
+    const ompMultiCfg = path.join(dir, 'omp-multi-parallel.json');
+    fs.writeFileSync(ompMultiCfg, JSON.stringify({
+      enabled: true,
+      models: ['m1', 'm2'],
+      cooldownMinutes: 30,
+      parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3 }
+    }));
+    const ompCdFile = path.join(dir, 'omp-batch-cd.json');
+    const prevOmpCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+    const prevOmpCd = process.env.REVIEW_GATE_COOLDOWN_FILE;
+    process.env.OMP_REVIEW_GATE_CONFIG = ompMultiCfg;
+    process.env.REVIEW_GATE_COOLDOWN_FILE = ompCdFile;
+    try {
+      ompExtMod.default({
+        on: (ev, fn) => { ompHandlers[ev] = fn; },
+        sendUserMessage: (msg) => { ompMessages.push(msg); }
+      });
+      for (const f of ['src/a.js', 'src/b.js', 'src/c.js']) {
+        ompHandlers.tool_call({ toolName: 'edit', input: { path: f } });
+      }
+      // First agent_end triggers parallel hint
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, 1);
+      assert.match(ompMessages[0], /mảng song song 3 subagents `advisor-readonly`/);
+      // Launch 2 sibling review tasks in parallel: worker 1 succeeds, worker 2 fails
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c1', input: { agent: 'advisor-readonly', model: 'm1' } });
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c2', input: { agent: 'advisor-readonly', model: 'm1' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c1', status: 'completed', output: 'OK — no issues' });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c2', status: 'failed', isError: true, error: '429 rate limit' });
+      // Dirty state must remain intact so agent_end re-prompts with fallback model m2 (no fail-open!)
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, 2, 'OMP must NOT fail-open when a sibling review task fails');
+      assert.match(ompMessages[1], /model `m2`/);
+      // Clean retry task clears dirty state
+      ompHandlers.tool_call({ toolName: 'task', toolCallId: 'c3', input: { agent: 'advisor-readonly', model: 'm2' } });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'c3', status: 'completed', output: 'OK — no issues' });
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, 2, 'After clean retry task c3, dirty state clears cleanly');
+    } finally {
+      if (prevOmpCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+      else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfg;
+      if (prevOmpCd === undefined) delete process.env.REVIEW_GATE_COOLDOWN_FILE;
+      else process.env.REVIEW_GATE_COOLDOWN_FILE = prevOmpCd;
+    }
   } finally {
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];

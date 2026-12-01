@@ -2705,9 +2705,7 @@ async function runCliReview(opts) {
                 })
               : null;
           }
-          const workerScopeNote = isPerspective
-            ? `[Perspective ${shard.id}: ${shard.label}]\n${shard.focus || ''}`
-            : `[Shard ${shard.id}: ${shard.label}]`;
+          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
           const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
             userRequest,
             taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
@@ -2753,8 +2751,18 @@ async function runCliReview(opts) {
             passTracker: createPassTracker('synthesis'),
             timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
           });
-        } else if (!quiet) {
-          process.stderr.write('[Review Gate] Overall timeout budget nearly exhausted; skipping synthesis pass and merging worker reports deterministically.\n');
+        } else {
+          if (!quiet) {
+            process.stderr.write('[Review Gate] Overall timeout budget exhausted before synthesis pass; failing closed.\n');
+          }
+          synthRes = {
+            timedOut: true,
+            status: 1,
+            parsedText: '',
+            parsedError: 'Overall timeout budget exhausted before synthesis pass',
+            stderr: '',
+            error: null
+          };
         }
       }
       const synthFailed = synthRes ? isClaudeResultFailed(synthRes) : false;
