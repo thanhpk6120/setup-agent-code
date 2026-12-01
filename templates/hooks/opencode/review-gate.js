@@ -1,6 +1,7 @@
 // @opencode-plugin: review-gate
 // OpenCode v2 plugin: enforces runtime read-only locking for advisor-readonly/REVIEW_GATE_READONLY
 // and prompts for a thorough strictly read-only independent subagent review before going idle.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -481,28 +482,86 @@ function readOpenCodeActiveCooldowns(now = Date.now()) {
   }
 }
 
+function trashFileSafe(filePath) {
+  if (!filePath) return;
+  try {
+    if (!fs.lstatSync(filePath).isFile()) return;
+  } catch {
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('powershell', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        'Add-Type -AssemblyName Microsoft.VisualBasic; if ($env:REVIEW_GATE_TRASH_FILE) { try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($env:REVIEW_GATE_TRASH_FILE, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } catch {} }'
+      ], { encoding: 'utf8', timeout: 5000, env: { ...process.env, REVIEW_GATE_TRASH_FILE: filePath }, stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true });
+    } catch {}
+    return;
+  }
+  if (process.platform === 'darwin') {
+    const trashDir = path.join(os.homedir(), '.Trash');
+    try {
+      fs.mkdirSync(trashDir, { recursive: true });
+      fs.renameSync(filePath, path.join(trashDir, `${path.basename(filePath)}.${Date.now()}`));
+    } catch {}
+    return;
+  }
+  for (const [cmd, args] of [['gio', ['trash', filePath]], ['trash-put', [filePath]]]) {
+    try {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'ignore', 'ignore'] });
+      if (r.status === 0) return;
+    } catch {}
+  }
+  const xdgTrashFiles = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash', 'files');
+  try {
+    fs.mkdirSync(xdgTrashFiles, { recursive: true });
+    fs.renameSync(filePath, path.join(xdgTrashFiles, `${path.basename(filePath)}.${Date.now()}`));
+  } catch {}
+}
+
 function writeOpenCodeCooldownsAtomic(state) {
   const filePath = getOpenCodeCooldownPath();
+  let tmpPath = '';
+  let renamed = false;
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     const payload = `${JSON.stringify(state, null, 2)}\n`;
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    try {
-      fs.renameSync(tmpPath, filePath);
-    } catch {
-      let safeDirect = true;
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        if (fs.lstatSync(filePath).isSymbolicLink()) safeDirect = false;
+        fs.renameSync(tmpPath, filePath);
+        renamed = true;
+        return;
       } catch (err) {
-        if (err?.code !== 'ENOENT') safeDirect = false;
+        if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 2) {
+          try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15); } catch {}
+          continue;
+        }
+        break;
       }
-      if (safeDirect) {
-        fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    }
+    if (process.platform === 'win32') {
+      try {
+        const st = fs.lstatSync(filePath);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+        }
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          try {
+            fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          } catch {}
+        }
       }
     }
   } catch {
     // Best-effort cache write.
+  } finally {
+    if (tmpPath && !renamed) {
+      try { fs.writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+      trashFileSafe(tmpPath);
+    }
   }
 }
 
@@ -681,6 +740,7 @@ export default Plugin.define({
       });
 
       await ctx.tool.hook('execute.after', async (event) => {
+        if (isEnvReadOnly() || isAdvisorReadOnlyAgent(event?.agent)) return;
         const tool = String(event.tool || '').toLowerCase();
         const cfg = loadConfig();
         const st = event?.sessionID ? sessions.get(event.sessionID) : null;
@@ -800,6 +860,10 @@ export default Plugin.define({
     }
 
     await ctx.session.hook('experimental.idle', async (event) => {
+      if (isEnvReadOnly() || isAdvisorReadOnlyAgent(event?.agent)) {
+        clearDirty(event?.sessionID);
+        return;
+      }
       if (process.env.REVIEW_GATE_SKIP === '1' || process.env.REVIEW_GATE_SKIP === 'true') {
         clearDirty(event.sessionID);
         return;

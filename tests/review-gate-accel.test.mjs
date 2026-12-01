@@ -2302,6 +2302,19 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       await ocHooks['tool:execute.after']({ sessionID: 's-fb', callID: 'fb2', status: 'completed', isError: true, error: new Error('429 rate limit'), tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m2' } });
       const ocCdAfterErr = JSON.parse(fs.readFileSync(ocNativeCdFile, 'utf8'));
       assert.ok(ocCdAfterErr['prov/m2'] && ocCdAfterErr['prov/m2'].reason === 'quota', 'Error object with status=completed must still record quota cooldown');
+
+      // Read-only subagent (agent: advisor-readonly) failing nested task in execute.after must NOT poison shared cooldown cache
+      const ocRoCdFile = path.join(dir, 'oc-ro-cd.json');
+      process.env.REVIEW_GATE_COOLDOWN_FILE = ocRoCdFile;
+      await ocHooks['tool:execute.after']({
+        sessionID: 's-ro',
+        agent: 'advisor-readonly',
+        status: 'failed',
+        tool: 'task',
+        input: { subagent_type: 'advisor-readonly', model: 'prov/m1' },
+        error: 'denied'
+      });
+      assert.equal(fs.existsSync(ocRoCdFile), false, 'advisor-readonly execute.after must NOT poison shared cooldown cache');
     } finally {
       if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
       else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
