@@ -2268,6 +2268,32 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       await ocHooks['tool:execute.after']({ sessionID: 's-pro', callID: 'pro-2', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly' }, output: '' });
       await ocHooks['session:experimental.idle']({ sessionID: 's-pro' });
       assert.equal(ocSynthetics.length, beforeProIdle + 2, 'Pre-idle failure must not burn post-idle retry budget');
+
+      // Pending old review surviving doc-only clearDirty must NOT bypass review of subsequent code edit
+      await ocHooks['tool:execute.before']({ sessionID: 's-doc', callID: 'exp0', tool: 'task', input: { subagent_type: 'explore' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-doc', status: 'completed', tool: 'edit', input: { filePath: 'README.md' } });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-doc' });
+      await ocHooks['tool:execute.after']({ sessionID: 's-doc', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-doc', callID: 'exp0', status: 'completed', tool: 'task', input: { subagent_type: 'explore' }, output: 'OK' });
+      const beforeDocIdle = ocSynthetics.length;
+      await ocHooks['session:experimental.idle']({ sessionID: 's-doc' });
+      assert.equal(ocSynthetics.length, beforeDocIdle + 1, 'Pending pre-edit explore surviving doc-only skip must NOT bypass subsequent code edit');
+
+      // Native multi-model fallback records cooldown in model-cooldown-opencode.json and switches to prov/m2
+      const ocMultiCfg = path.join(dir, 'oc-multi-native.json');
+      fs.writeFileSync(ocMultiCfg, JSON.stringify({ enabled: true, models: ['prov/m1', 'prov/m2'], cooldownMinutes: 30 }));
+      const ocNativeCdFile = path.join(dir, 'oc-native-cd.json');
+      process.env.OPENCODE_REVIEW_GATE_CONFIG = ocMultiCfg;
+      process.env.REVIEW_GATE_COOLDOWN_FILE = ocNativeCdFile;
+      await ocHooks['tool:execute.after']({ sessionID: 's-fb', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-fb' });
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m1`/);
+      await ocHooks['tool:execute.before']({ sessionID: 's-fb', callID: 'fb1', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-fb', callID: 'fb1', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' }, error: '429 quota' });
+      const ocCdData = JSON.parse(fs.readFileSync(ocNativeCdFile, 'utf8'));
+      assert.ok(ocCdData['prov/m1'] && ocCdData['prov/m1'].reason === 'quota', 'OpenCode native failure must lock prov/m1 in cooldown');
+      await ocHooks['session:experimental.idle']({ sessionID: 's-fb' });
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m2`/, 'OpenCode retry must fall back to prov/m2');
     } finally {
       if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
       else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
@@ -2344,6 +2370,28 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       ompHandlers.tool_result({ toolName: 'task', toolCallId: 'fresh-f', status: 'failed', isError: true, error: 'fresh err' });
       ompHandlers.agent_end({});
       assert.equal(ompMessages.length, afterStalePrompt + 1, 'Stale review failure must NOT exhaust retry budget of newer edit');
+
+      // Batch tasks[] with parent agent: valid models accepted, non-readonly item inside tasks[] rejected
+      process.env.OMP_REVIEW_GATE_CONFIG = ompMultiCfg;
+      ompHandlers.tool_call({ toolName: 'edit', input: { path: 'src/batch.js' } });
+      ompHandlers.tool_call({
+        toolName: 'task',
+        toolCallId: 'b-bad',
+        input: { agent: 'advisor-readonly', model: 'm3', tasks: [{ agent: 'task', model: 'm3' }] }
+      });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'b-bad', status: 'completed', output: 'OK — no issues' });
+      const beforeBadBatch = ompMessages.length;
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, beforeBadBatch + 1, 'Non-readonly item inside tasks[] must NOT clear Review Gate');
+
+      ompHandlers.tool_call({
+        toolName: 'task',
+        toolCallId: 'b-good',
+        input: { agent: 'advisor-readonly', tasks: [{ model: 'm3' }, { model: 'm3' }] }
+      });
+      ompHandlers.tool_result({ toolName: 'task', toolCallId: 'b-good', status: 'completed', output: 'OK — no issues' });
+      ompHandlers.agent_end({});
+      assert.equal(ompMessages.length, beforeBadBatch + 1, 'Valid tasks[] inheriting parent advisor-readonly must clear Review Gate');
     } finally {
       if (prevOmpCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
       else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfg;

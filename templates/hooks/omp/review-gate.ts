@@ -245,23 +245,22 @@ function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
   const hasInherit = list.some((m) => m.toLowerCase() === 'inherit');
   const allowedLower = hasInherit ? null : new Set(list.map((m) => m.trim().toLowerCase()));
   const directKind = String(obj.agent || obj.subagent_type || obj.agent_type || obj.type || '').trim().toLowerCase();
-  if (directKind) {
-    if (!READONLY_AGENT_TYPES.has(directKind)) return false;
-    if (!allowedLower) return true;
-    const directModel = String(obj.model || '').trim().toLowerCase();
-    return allowedLower.has(directModel);
-  }
+  const parentModel = String(obj.model || '').trim().toLowerCase();
   if (Array.isArray(obj.tasks) && obj.tasks.length > 0) {
-    const parentModel = String(obj.model || '').trim().toLowerCase();
     return obj.tasks.every((item) => {
       if (!item || typeof item !== 'object') return false;
       const t = item as Record<string, unknown>;
-      const kind = String(t.agent || t.subagent_type || t.agent_type || t.type || '').trim().toLowerCase();
+      const kind = String(t.agent || t.subagent_type || t.agent_type || t.type || directKind || '').trim().toLowerCase();
       if (!READONLY_AGENT_TYPES.has(kind)) return false;
       if (!allowedLower) return true;
       const itemModel = String(t.model || parentModel || '').trim().toLowerCase();
       return allowedLower.has(itemModel);
     });
+  }
+  if (directKind) {
+    if (!READONLY_AGENT_TYPES.has(directKind)) return false;
+    if (!allowedLower) return true;
+    return allowedLower.has(parentModel);
   }
   return false;
 }

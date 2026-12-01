@@ -452,17 +452,22 @@ function loadConfig() {
   }
 }
 
+const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resource_exhausted|limit reached|usage limit|insufficient[\s_-]?quota|credit|billing|overloaded|capacity|529|503)\b/i;
+
+function getOpenCodeCooldownPath() {
+  const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || '').trim();
+  if (override) return path.resolve(override);
+  return path.join(
+    process.platform === 'win32'
+      ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+      : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate'),
+    'model-cooldown-opencode.json'
+  );
+}
+
 function readOpenCodeActiveCooldowns(now = Date.now()) {
   try {
-    const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || '').trim();
-    const filePath = override
-      ? path.resolve(override)
-      : path.join(
-          process.platform === 'win32'
-            ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
-            : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate'),
-          'model-cooldown-opencode.json'
-        );
+    const filePath = getOpenCodeCooldownPath();
     if (!fs.existsSync(filePath)) return {};
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
@@ -474,6 +479,57 @@ function readOpenCodeActiveCooldowns(now = Date.now()) {
   } catch {
     return {};
   }
+}
+
+function writeOpenCodeCooldownsAtomic(state) {
+  const filePath = getOpenCodeCooldownPath();
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const payload = `${JSON.stringify(state, null, 2)}\n`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch {
+    // Best-effort cache write.
+  }
+}
+
+function markOpenCodeModelCooldown(model, cooldownMinutes, detail = '') {
+  const key = String(model || '').trim();
+  if (!key || !Number.isFinite(cooldownMinutes) || cooldownMinutes <= 0) return;
+  const now = Date.now();
+  const state = readOpenCodeActiveCooldowns(now);
+  const reason = QUOTA_ERROR_RE.test(detail) ? 'quota' : 'error';
+  state[key] = {
+    blockedUntil: now + Math.round(cooldownMinutes * 60_000),
+    failedAt: now,
+    reason,
+    detail: String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 300)
+  };
+  writeOpenCodeCooldownsAtomic(state);
+}
+
+function clearOpenCodeModelCooldown(model) {
+  const key = String(model || '').trim();
+  if (!key) return;
+  const state = readOpenCodeActiveCooldowns();
+  if (!(key in state)) return;
+  delete state[key];
+  writeOpenCodeCooldownsAtomic(state);
+}
+
+function resolveOpenCodeTaskModel(input, cfg) {
+  const raw = typeof input?.model === 'string' ? input.model.trim() : '';
+  if (!raw) return 'inherit';
+  const lower = raw.toLowerCase();
+  if (lower === 'inherit') return 'inherit';
+  const configured = getConfigModels(cfg);
+  const match = configured.find((m) => m.toLowerCase() === lower);
+  return match || raw;
 }
 
 function selectActiveOpenCodeModels(models) {
@@ -549,6 +605,20 @@ export default Plugin.define({
       return st;
     };
 
+    const clearDirty = (sessionID) => {
+      const st = sessions.get(sessionID);
+      if (!st) return;
+      st.files.clear();
+      st.unknownEdit = false;
+      st.blockedOnce = false;
+      st.reviewRetries = 0;
+      st.failedReviewSeqs.clear();
+      st.retriedBatchSeqs.clear();
+      if (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0) {
+        sessions.delete(sessionID);
+      }
+    };
+
     if (ctx.permission && typeof ctx.permission.hook === 'function') {
       await ctx.permission.hook('evaluate', (event) => {
         if (!isEnvReadOnly() && !isAdvisorReadOnlyAgent(event?.agent)) return;
@@ -573,7 +643,7 @@ export default Plugin.define({
           if (isReviewCall) {
             const st = getState(event.sessionID);
             const callId = String(event?.callID || event?.callId || event?.toolCallId || event?.id || '').trim();
-            const rec = { seq: st.editSeq };
+            const rec = { seq: st.editSeq, model: resolveOpenCodeTaskModel(event.input, cfg) };
             if (callId) st.pendingReviewById.set(callId, rec);
             else st.pendingAnonReviews.push(rec);
           }
@@ -596,10 +666,11 @@ export default Plugin.define({
             } else if ((!callId || st.pendingReviewById.size === 0) && st.pendingAnonReviews.length > 0) {
               recorded = st.pendingAnonReviews.shift();
             } else {
-              recorded = { seq: st.editSeq };
+              recorded = { seq: st.editSeq, model: resolveOpenCodeTaskModel(event.input, cfg) };
             }
           }
           const recSeq = recorded ? recorded.seq : 0;
+          const recModel = recorded?.model || resolveOpenCodeTaskModel(event.input, cfg);
           const hasSiblingPending = Boolean(st && (
             [...st.pendingReviewById.values()].some((p) => p.seq === recSeq)
             || st.pendingAnonReviews.some((p) => p.seq === recSeq)
@@ -608,9 +679,15 @@ export default Plugin.define({
           const noPendingReviews = Boolean(!st || (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0));
           const statusStr = String(event.status || '').trim().toLowerCase();
           if (statusStr !== 'completed') {
+            const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
+            const isCurrentBatch = Boolean(st && recSeq === st.editSeq && hasPendingEdits);
+            if (!isCliReview && !userCancelled && cfg.cooldownMinutes > 0 && (isCurrentBatch || isExplicitReviewSubagent(event.input, hasPendingEdits))) {
+              const errDetail = typeof event.error === 'string'
+                ? event.error
+                : (extractReviewOutputText(event.output) || extractReviewOutputText(event.result) || statusStr);
+              markOpenCodeModelCooldown(recModel, cfg.cooldownMinutes, errDetail);
+            }
             if (st) {
-              const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
-              const isCurrentBatch = recSeq === st.editSeq && hasPendingEdits;
               if (isCurrentBatch) {
                 st.failedReviewSeqs.add(recSeq);
               }
@@ -633,8 +710,11 @@ export default Plugin.define({
             return;
           }
           const shouldToast = isCliReview || isExplicitReviewSubagent(event.input, hasPendingEdits);
-          if (!st || (!hasPendingEdits && noPendingReviews) || (recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq))) {
+          if (!st || (!hasPendingEdits && noPendingReviews)) {
             sessions.delete(event.sessionID);
+          } else if (recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq)) {
+            if (!isCliReview && recModel) clearOpenCodeModelCooldown(recModel);
+            clearDirty(event.sessionID);
           } else if (!hasSiblingPending && st.failedReviewSeqs.has(recSeq)) {
             st.failedReviewSeqs.delete(recSeq);
             st.retriedBatchSeqs.delete(recSeq);
@@ -673,12 +753,12 @@ export default Plugin.define({
 
     await ctx.session.hook('experimental.idle', async (event) => {
       if (process.env.REVIEW_GATE_SKIP === '1' || process.env.REVIEW_GATE_SKIP === 'true') {
-        sessions.delete(event.sessionID);
+        clearDirty(event.sessionID);
         return;
       }
       const config = loadConfig();
       if (!config.enabled) {
-        sessions.delete(event.sessionID);
+        clearDirty(event.sessionID);
         return;
       }
       if (Array.isArray(event.background) && event.background.length > 0) return;
@@ -686,7 +766,7 @@ export default Plugin.define({
       const st = sessions.get(event.sessionID);
       if (!st || (st.files.size === 0 && !st.unknownEdit)) return;
       if (st.blockedOnce) {
-        sessions.delete(event.sessionID);
+        clearDirty(event.sessionID);
         return;
       }
 
@@ -694,7 +774,7 @@ export default Plugin.define({
       if (!st.unknownEdit && files.length === 1) {
         const ext = path.extname(files[0]).toLowerCase();
         if (DOC_ONLY_EXTS.has(ext)) {
-          sessions.delete(event.sessionID);
+          clearDirty(event.sessionID);
           return;
         }
       }
@@ -706,7 +786,9 @@ export default Plugin.define({
       const fallbackNote = orderedModels.length > 1
         ? ` (fallback: ${orderedModels.slice(1).map((m) => `\`${m}\``).join(' → ')})`
         : '';
-      const modelHint = activePrimary === 'inherit' ? 'model mặc định (`inherit`)' : `model \`${activePrimary}\`${fallbackNote}`;
+      const modelHint = activePrimary === 'inherit'
+        ? `model mặc định (\`inherit\`)${fallbackNote}`
+        : `model \`${activePrimary}\`${fallbackNote}`;
       const packetPath = (activePrimary === 'inherit' && orderedModels.length <= 1)
         ? null
         : writeReviewRequestPacket({ cwd: process.cwd(), files });
