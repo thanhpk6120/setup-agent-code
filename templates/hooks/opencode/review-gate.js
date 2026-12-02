@@ -453,7 +453,7 @@ function loadConfig() {
   }
 }
 
-const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resource_exhausted|limit reached|usage limit|insufficient[\s_-]?quota|credit|billing|overloaded|capacity|529|503)\b/i;
+const RATE_LIMIT_429_RE = /(?:\b(?:[a-z0-9_]*error|http(?:\/[\d.]+)?(?:[ \t_-]?(?:status|code))?|(?:http[ \t_-]?)?status(?:[ \t_-]?code)?|(?:err(?:or)?[ \t_-]?)?code|err|returned|response|failed(?:[ \t]+with)?)\b(?:\\?["'])?[ \t]*(?:[:=#][ \t]*)?(?:[\(\[][ \t]*)?(?:\\?["'])?429\b|\b429[\]\)]?[ \t]*(?:[:\-][ \t]*)?(?:[\(\[][ \t]*)?(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|error)\b|(?:^|[\r\n])[ \t]*\[?429\]?(?:[ \t]*(?:$|[\r\n])|[ \t]*[:\-][ \t]*(?!\d)|[ \t]*\{)|\\?["']429[ \t]*\{|\b429\b[^\r\n]{0,80}\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b|\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|insufficient[ \t_-]?quota|quota[ \t_-]?exceeded|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b[^\r\n]{0,40}(?:\([ \t]*429[ \t]*\)|\[[ \t]*429[ \t]*\])|\btoo many requests\b)/i;
 
 function getOpenCodeCooldownPath() {
   const override = (process.env.REVIEW_GATE_COOLDOWN_FILE || '').trim();
@@ -565,32 +565,71 @@ function writeOpenCodeCooldownsAtomic(state) {
   }
 }
 
+const SKIP_BODY_STATUSES = new Set(['timeout', 'timed_out', 'stalled', 'partial']);
+
+function collectStructuredErrorParts(src, parts, seen = new Set()) {
+  if (!src || typeof src !== 'object' || seen.has(src)) return;
+  seen.add(src);
+  if (Array.isArray(src)) {
+    for (const item of src) {
+      if (typeof item === 'string' && item.trim()) parts.push(item.trim());
+      else if (item && typeof item === 'object') collectStructuredErrorParts(item, parts, seen);
+    }
+    return;
+  }
+  for (const key of ['status', 'statusCode', 'status_code', 'httpStatus', 'http_status', 'code', 'errorCode', 'error_code']) {
+    const val = src[key];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      parts.push(`status ${val}`);
+    } else if (typeof val === 'string' && val.trim()) {
+      parts.push(`${key}: ${val.trim()}`);
+    }
+  }
+  for (const key of ['message', 'stderr', 'responseBody']) {
+    const val = src[key];
+    if (typeof val === 'string' && val.trim()) parts.push(val.trim());
+  }
+  for (const key of ['data', 'error', 'cause', 'lastError', 'errors', 'response']) {
+    const nested = src[key];
+    if (typeof nested === 'string' && nested.trim()) parts.push(nested.trim());
+    else if (nested && typeof nested === 'object') collectStructuredErrorParts(nested, parts, seen);
+  }
+}
+
 function extractOpenCodeErrorDetail(event, fallbackStatus = '') {
   const parts = [];
   const err = event?.error;
   if (typeof err === 'string' && err.trim()) parts.push(err.trim());
-  else if (err && typeof err === 'object') {
-    if (typeof err.message === 'string' && err.message.trim()) parts.push(err.message.trim());
-    if (err.error && typeof err.error === 'object' && typeof err.error.message === 'string' && err.error.message.trim()) {
-      parts.push(err.error.message.trim());
-    }
+  else if (err && typeof err === 'object') collectStructuredErrorParts(err, parts);
+  const metaErr = event?.metadata?.error;
+  if (typeof metaErr === 'string' && metaErr.trim()) parts.push(metaErr.trim());
+  else if (metaErr && typeof metaErr === 'object') collectStructuredErrorParts(metaErr, parts);
+  for (const key of ['statusCode', 'status_code', 'httpStatus', 'http_status', 'code', 'errorCode', 'error_code']) {
+    const val = event?.[key];
+    if (typeof val === 'number' && Number.isFinite(val)) parts.push(`status ${val}`);
+    else if (typeof val === 'string' && val.trim()) parts.push(`${key}: ${val.trim()}`);
   }
-  const out = extractReviewOutputText(event?.output) || extractReviewOutputText(event?.result) || extractReviewOutputText(event?.metadata?.output);
-  if (out) parts.push(out);
+  if (typeof event?.stderr === 'string' && event.stderr.trim()) parts.push(event.stderr.trim());
+  if (typeof event?.metadata?.stderr === 'string' && event.metadata.stderr.trim()) parts.push(event.metadata.stderr.trim());
+  const normStatus = String(fallbackStatus || '').trim().toLowerCase();
+  if (parts.length === 0 && !SKIP_BODY_STATUSES.has(normStatus)) {
+    const out = extractReviewOutputText(event?.output) || extractReviewOutputText(event?.result) || extractReviewOutputText(event?.metadata?.output);
+    if (out) parts.push(out);
+  }
   if (parts.length === 0 && fallbackStatus) parts.push(fallbackStatus);
-  return parts.join(' ').trim();
+  return parts.join('\n').trim();
 }
 
 function markOpenCodeModelCooldown(model, cooldownMinutes, detail = '') {
   const key = String(model || '').trim();
   if (!key || !Number.isFinite(cooldownMinutes) || cooldownMinutes <= 0) return;
+  if (!RATE_LIMIT_429_RE.test(String(detail || ''))) return;
   const now = Date.now();
   const state = readOpenCodeActiveCooldowns(now);
-  const reason = QUOTA_ERROR_RE.test(detail) ? 'quota' : 'error';
   state[key] = {
     blockedUntil: now + Math.round(cooldownMinutes * 60_000),
     failedAt: now,
-    reason,
+    reason: 'quota',
     detail: String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 300)
   };
   writeOpenCodeCooldownsAtomic(state);
@@ -615,12 +654,23 @@ function resolveOpenCodeTaskModel(input, cfg) {
   return match || raw;
 }
 
-function selectActiveOpenCodeModels(models) {
+function selectActiveOpenCodeModels(models, failedInBatch) {
   const list = Array.isArray(models) && models.length > 0 ? models : [DEFAULT_CONFIG.model];
   const active = readOpenCodeActiveCooldowns();
   const avail = list.filter((m) => !active[m]);
-  if (avail.length > 0) return avail;
-  return [...list].sort((a, b) => Number(active[a]?.blockedUntil || 0) - Number(active[b]?.blockedUntil || 0));
+  if (avail.length > 0) {
+    if (failedInBatch && failedInBatch.size > 0) {
+      const fresh = avail.filter((m) => !failedInBatch.has(m.toLowerCase()));
+      if (fresh.length > 0) return fresh;
+    }
+    return avail;
+  }
+  const sorted = [...list].sort((a, b) => Number(active[a]?.blockedUntil || 0) - Number(active[b]?.blockedUntil || 0));
+  if (failedInBatch && failedInBatch.size > 0) {
+    const fresh = sorted.filter((m) => !failedInBatch.has(m.toLowerCase()));
+    if (fresh.length > 0) return fresh;
+  }
+  return sorted;
 }
 
 function extractPath(input) {
@@ -681,7 +731,8 @@ export default Plugin.define({
           pendingReviewById: new Map(),
           pendingAnonReviews: [],
           failedReviewSeqs: new Set(),
-          retriedBatchSeqs: new Set()
+          retriedBatchSeqs: new Set(),
+          failedModelsInBatch: new Set()
         };
         sessions.set(sessionID, st);
       }
@@ -697,6 +748,7 @@ export default Plugin.define({
       st.reviewRetries = 0;
       st.failedReviewSeqs.clear();
       st.retriedBatchSeqs.clear();
+      st.failedModelsInBatch.clear();
       if (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0) {
         sessions.delete(sessionID);
       }
@@ -793,6 +845,9 @@ export default Plugin.define({
             if (st) {
               if (isCurrentBatch) {
                 st.failedReviewSeqs.add(recSeq);
+                if (!recIsCli && !userCancelled && recModel) {
+                  st.failedModelsInBatch.add(String(recModel).toLowerCase());
+                }
               }
               if (!userCancelled && isCurrentBatch && st.blockedOnce) {
                 const maxRetries = Math.max(1, getConfigModels(cfg).length - 1);
@@ -852,6 +907,7 @@ export default Plugin.define({
           st.reviewRetries = 0;
           st.failedReviewSeqs.clear();
           st.retriedBatchSeqs.clear();
+          st.failedModelsInBatch.clear();
           const p = extractPath(event.input);
           if (p) st.files.add(p);
           else st.unknownEdit = true;
@@ -893,7 +949,7 @@ export default Plugin.define({
 
       st.blockedOnce = true;
       const targetHint = files.length ? ` (${files.map((f) => path.basename(f)).join(', ')})` : '';
-      const orderedModels = selectActiveOpenCodeModels(getConfigModels(config));
+      const orderedModels = selectActiveOpenCodeModels(getConfigModels(config), st.failedModelsInBatch);
       const activePrimary = orderedModels[0] || config.model;
       const fallbackNote = orderedModels.length > 1
         ? ` (fallback: ${orderedModels.slice(1).map((m) => `\`${m}\``).join(' → ')})`

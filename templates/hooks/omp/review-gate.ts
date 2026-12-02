@@ -59,7 +59,7 @@ const DEFAULT_CONFIG: ReviewGateConfig = {
   cooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
   parallel: { ...DEFAULT_PARALLEL_CONFIG }
 };
-const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resource_exhausted|limit reached|usage limit|insufficient[\s_-]?quota|credit|billing|overloaded|capacity|529|503)\b/i;
+const RATE_LIMIT_429_RE = /(?:\b(?:[a-z0-9_]*error|http(?:\/[\d.]+)?(?:[ \t_-]?(?:status|code))?|(?:http[ \t_-]?)?status(?:[ \t_-]?code)?|(?:err(?:or)?[ \t_-]?)?code|err|returned|response|failed(?:[ \t]+with)?)\b(?:\\?["'])?[ \t]*(?:[:=#][ \t]*)?(?:[\(\[][ \t]*)?(?:\\?["'])?429\b|\b429[\]\)]?[ \t]*(?:[:\-][ \t]*)?(?:[\(\[][ \t]*)?(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|error)\b|(?:^|[\r\n])[ \t]*\[?429\]?(?:[ \t]*(?:$|[\r\n])|[ \t]*[:\-][ \t]*(?!\d)|[ \t]*\{)|\\?["']429[ \t]*\{|\b429\b[^\r\n]{0,80}\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b|\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|insufficient[ \t_-]?quota|quota[ \t_-]?exceeded|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b[^\r\n]{0,40}(?:\([ \t]*429[ \t]*\)|\[[ \t]*429[ \t]*\])|\btoo many requests\b)/i;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch', 'write_file', 'edit_file', 'ast_edit']);
 const DOC_ONLY_EXTS = new Set(['.md', '.txt', '.mdx']);
 const READONLY_TOOLS = new Set([
@@ -206,13 +206,13 @@ function writeCooldownsAtomic(state: Record<string, CooldownEntry>): void {
 function markOmpModelCooldown(model: string, cooldownMinutes: number, detail = ''): void {
   const key = String(model || '').trim();
   if (!key || !Number.isFinite(cooldownMinutes) || cooldownMinutes <= 0) return;
+  if (!RATE_LIMIT_429_RE.test(String(detail || ''))) return;
   const now = Date.now();
   const state = readActiveCooldowns(now);
-  const reason = QUOTA_ERROR_RE.test(detail) ? 'quota' : 'error';
   state[key] = {
     blockedUntil: now + Math.round(cooldownMinutes * 60_000),
     failedAt: now,
-    reason,
+    reason: 'quota',
     detail: String(detail || '').replace(/\s+/g, ' ').trim().slice(0, 300)
   };
   writeCooldownsAtomic(state);
@@ -227,12 +227,22 @@ function clearOmpModelCooldown(model: string): void {
   writeCooldownsAtomic(state);
 }
 
-function selectActiveModels(models: string[]): { candidates: string[]; allBlocked: boolean } {
+function selectActiveModels(models: string[], failedInBatch?: Set<string>): { candidates: string[]; allBlocked: boolean } {
   const list = Array.isArray(models) && models.length > 0 ? models : [DEFAULT_CONFIG.model];
   const active = readActiveCooldowns();
   const avail = list.filter((m) => !active[m]);
-  if (avail.length > 0) return { candidates: avail, allBlocked: false };
+  if (avail.length > 0) {
+    if (failedInBatch && failedInBatch.size > 0) {
+      const fresh = avail.filter((m) => !failedInBatch.has(m.toLowerCase()));
+      if (fresh.length > 0) return { candidates: fresh, allBlocked: false };
+    }
+    return { candidates: avail, allBlocked: false };
+  }
   const sorted = [...list].sort((a, b) => Number(active[a]?.blockedUntil || 0) - Number(active[b]?.blockedUntil || 0));
+  if (failedInBatch && failedInBatch.size > 0) {
+    const fresh = sorted.filter((m) => !failedInBatch.has(m.toLowerCase()));
+    if (fresh.length > 0) return { candidates: fresh, allBlocked: true };
+  }
   return { candidates: sorted, allBlocked: true };
 }
 
@@ -315,21 +325,54 @@ function resolveOmpTaskModel(input: unknown, config: ReviewGateConfig): string {
   return canonical || raw;
 }
 
-function extractErrorDetail(obj: Record<string, unknown>): string {
-  const err = obj.error;
-  const parts: string[] = [];
-  if (typeof err === 'string' && err.trim()) parts.push(err.trim());
-  else if (err && typeof err === 'object') {
-    const eObj = err as Record<string, unknown>;
-    if (typeof eObj.message === 'string' && eObj.message.trim()) parts.push(eObj.message.trim());
-    const nested = eObj.error as Record<string, unknown> | undefined;
-    if (nested && typeof nested === 'object' && typeof nested.message === 'string' && nested.message.trim()) {
-      parts.push(nested.message.trim());
+const SKIP_BODY_STATUSES = new Set(['timeout', 'timed_out', 'stalled', 'partial']);
+
+function collectStructuredErrorParts(src: unknown, parts: string[], seen = new Set<unknown>()): void {
+  if (!src || typeof src !== 'object' || seen.has(src)) return;
+  seen.add(src);
+  if (Array.isArray(src)) {
+    for (const item of src) {
+      if (typeof item === 'string' && item.trim()) parts.push(item.trim());
+      else if (item && typeof item === 'object') collectStructuredErrorParts(item, parts, seen);
+    }
+    return;
+  }
+  const o = src as Record<string, unknown>;
+  for (const key of ['status', 'statusCode', 'status_code', 'httpStatus', 'http_status', 'code', 'errorCode', 'error_code']) {
+    const val = o[key];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      parts.push(`status ${val}`);
+    } else if (typeof val === 'string' && val.trim()) {
+      parts.push(`${key}: ${val.trim()}`);
     }
   }
-  const body = extractReviewResultText(obj);
-  if (body) parts.push(body);
-  return parts.join(' ').trim();
+  for (const key of ['message', 'stderr', 'responseBody']) {
+    const val = o[key];
+    if (typeof val === 'string' && val.trim()) parts.push(val.trim());
+  }
+  for (const key of ['data', 'error', 'cause', 'lastError', 'errors', 'response']) {
+    const nested = o[key];
+    if (typeof nested === 'string' && nested.trim()) parts.push(nested.trim());
+    else if (nested && typeof nested === 'object') collectStructuredErrorParts(nested, parts, seen);
+  }
+}
+
+function extractErrorDetail(obj: Record<string, unknown>, statusStr = ''): string {
+  const parts: string[] = [];
+  const err = obj.error;
+  if (typeof err === 'string' && err.trim()) parts.push(err.trim());
+  else if (err && typeof err === 'object') collectStructuredErrorParts(err, parts);
+  for (const key of ['statusCode', 'status_code', 'httpStatus', 'http_status', 'code', 'errorCode', 'error_code']) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val)) parts.push(`status ${val}`);
+    else if (typeof val === 'string' && val.trim()) parts.push(`${key}: ${val.trim()}`);
+  }
+  if (typeof obj.stderr === 'string' && obj.stderr.trim()) parts.push(obj.stderr.trim());
+  if (parts.length === 0 && !SKIP_BODY_STATUSES.has(statusStr)) {
+    const body = extractReviewResultText(obj);
+    if (body) parts.push(body);
+  }
+  return parts.join('\n').trim();
 }
 
 function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
@@ -419,6 +462,7 @@ export default function (pi: PiInstance) {
   const pendingAnonymousReviewSeqs: Array<{ seq: number; report: boolean; model: string }> = [];
   const failedReviewSeqs = new Set<number>();
   const retriedBatchSeqs = new Set<number>();
+  const failedModelsInBatch = new Set<string>();
 
   const resetDirty = (clearSession = false) => {
     editedFiles = new Set<string>();
@@ -427,6 +471,7 @@ export default function (pi: PiInstance) {
     fallbackRetries = 0;
     failedReviewSeqs.clear();
     retriedBatchSeqs.clear();
+    failedModelsInBatch.clear();
     if (clearSession) {
       editSeq = 0;
       pendingReviewById.clear();
@@ -469,6 +514,7 @@ export default function (pi: PiInstance) {
       fallbackRetries = 0;
       failedReviewSeqs.clear();
       retriedBatchSeqs.clear();
+      failedModelsInBatch.clear();
       const p = extractEditedPath(obj.input);
       if (p) editedFiles.add(p);
       else unknownEdit = true;
@@ -521,7 +567,8 @@ export default function (pi: PiInstance) {
       if (!userCancelled) {
         const cfg = loadConfig();
         if (recorded.model) {
-          const errDetail = extractErrorDetail(obj);
+          if (isCurrentBatch) failedModelsInBatch.add(recorded.model.toLowerCase());
+          const errDetail = extractErrorDetail(obj, statusStr);
           markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
         }
         const maxRetries = Math.max(1, cfg.models.length - 1);
@@ -579,7 +626,7 @@ export default function (pi: PiInstance) {
     blockedOnce = true;
 
     const targetHint = files.length ? ` (${files.map((f) => path.basename(f)).join(', ')})` : '';
-    const plan = selectActiveModels(config.models);
+    const plan = selectActiveModels(config.models, failedModelsInBatch);
     const activePrimary = plan.candidates[0] || config.model;
     const fallbackNote = plan.candidates.length > 1
       ? ` (fallback: ${plan.candidates.slice(1).map((m) => `\`${m}\``).join(' → ')})`

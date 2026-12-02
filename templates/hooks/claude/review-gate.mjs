@@ -1926,7 +1926,7 @@ function summarizeReviewVerdict(parsedText) {
   return 'Review feedback returned';
 }
 
-function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, liveTracker = null }) {
+function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, liveTracker = null, accel }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -2104,6 +2104,7 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
         status,
         parsedText,
         parsedError: finalError,
+        stdout: sawJson ? '' : rawFallback,
         stderr,
         error,
         timedOut,
@@ -2251,8 +2252,11 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
             recomputeOutputTokens();
           }
           if (obj.is_error || obj.error) {
-            const errVal = obj.error || obj.errors || obj.result || 'claude returned error result';
-            finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+            const errText = accel.formatStreamError([obj.error, obj.errors, obj.result], {
+              envelopes: [obj],
+              fallback: finalError ? '' : 'claude returned error result'
+            });
+            finalError = accel.appendStreamError(finalError, errText, { priority: true });
           } else if (typeof obj.result === 'string') {
             finalResponse = obj.result;
           }
@@ -2264,8 +2268,11 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
           }
         } else if (obj.type === 'error' || (!obj.type && obj.error)) {
           flushThinking(4);
-          const errVal = obj.error || obj.message || 'claude stream error';
-          finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+          const errText = accel.formatStreamError([obj.error, obj.message], {
+            envelopes: [obj],
+            fallback: finalError ? '' : 'claude stream error'
+          });
+          finalError = accel.appendStreamError(finalError, errText, { priority: true });
           sawTerminal = true;
           if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
           if (!resultKillTimer) {
@@ -2621,7 +2628,8 @@ async function runCliReview(opts) {
           agentName,
           heartbeatMs: resolveHeartbeatMs(),
           quiet,
-          liveTracker: passTracker
+          liveTracker: passTracker,
+          accel
         });
       };
       let passRes = await execPass(resumeId);
@@ -2774,16 +2782,24 @@ async function runCliReview(opts) {
         shardOutputs,
         synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
       );
-      const allRawPasses = [...shardOutputs.map((s) => s?.raw), synthRes].filter(Boolean);
-      const firstFail = shardOutputs.find((s) => s?.failed)?.raw || (synthFailed ? synthRes : null);
+      const failedRawPasses = [
+        ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
+        ...(synthFailed ? [synthRes] : [])
+      ].filter(Boolean);
+      const firstFail = failedRawPasses[0] || null;
+      const failedParsedErrors = failedRawPasses
+        .map((r) => r?.parsedError)
+        .filter((s) => typeof s === 'string' && s.trim());
+      const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
       res = {
         status: merged.failed ? (firstFail?.status || 1) : 0,
         parsedText: merged.text,
-        parsedError: merged.failed ? (firstFail?.parsedError || synthErr || 'One or more review shards failed') : '',
-        stderr: allRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n'),
+        parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
+        stderr: failedStderr,
         error: merged.failed ? (firstFail?.error || null) : null,
-        timedOut: allRawPasses.some((r) => r?.timedOut),
-        stalled: allRawPasses.some((r) => r?.stalled),
+        timedOut: failedRawPasses.some((r) => r?.timedOut),
+        stalled: failedRawPasses.some((r) => r?.stalled),
+        failedPasses: failedRawPasses,
         reads: shardOutputs.reduce((sum, s) => sum + (s?.raw?.reads || 0), 0) + (synthRes?.reads || 0),
         thinkingChars: shardOutputs.reduce((sum, s) => sum + (s?.raw?.thinkingChars || 0), 0) + (synthRes?.thinkingChars || 0),
         outputTokens: shardOutputs.reduce((sum, s) => sum + (s?.raw?.outputTokens || 0), 0) + (synthRes?.outputTokens || 0),
@@ -2798,18 +2814,21 @@ async function runCliReview(opts) {
       accel.clearModelCooldown('claude', activeModel);
       break;
     }
-    const cls = accel.classifyModelFailure(res);
-    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+    const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
+      ? accel.classifyModelFailures(res.failedPasses)
+      : accel.classifyModelFailure(res);
+    const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
+    if (locked) {
       accel.markModelCooldown('claude', activeModel, {
         cooldownMinutes: cfg.cooldownMinutes,
         reason: cls.reason,
         detail: cls.detail
       });
     }
-    if (!cls.shouldCooldown) break;
+    if (cls.shouldFallback === false) break;
     if (candIdx + 1 < candidateModels.length) {
       const nextModel = candidateModels[candIdx + 1];
-      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
       process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
     }
   }

@@ -1688,7 +1688,7 @@ function extractCodexReasoningText(item) {
   return '';
 }
 
-function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, heartbeatMs, quiet }) {
+function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, heartbeatMs, quiet, accel }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -1820,7 +1820,7 @@ function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
       const parsedText = sawJson
         ? (finalResponse && finalResponse.trim() ? finalResponse : lastMsg)
         : rawFallback;
-      resolve({ status, parsedText, parsedError: finalError, stderr, error, timedOut, stalled, threadId });
+      resolve({ status, parsedText, parsedError: finalError, stdout: sawJson ? '' : rawFallback, stderr, error, timedOut, stalled, threadId });
     };
 
     let threadId = '';
@@ -1884,19 +1884,25 @@ function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
             resultKillTimer.unref();
           }
         } else if (obj.type === 'turn.failed') {
-          const errVal = obj.error?.message || obj.error || obj.message || 'codex turn failed';
-          finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+          const errText = accel.formatStreamError([obj.error, obj.message], {
+            envelopes: [obj],
+            fallback: finalError ? '' : 'codex turn failed'
+          });
+          finalError = accel.appendStreamError(finalError, errText, { priority: true });
           sawTerminal = true;
           if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
           if (!resultKillTimer) {
             resultKillTimer = setTimeout(() => { killProcessTree(child.pid); finish(0); }, 1500);
             resultKillTimer.unref();
           }
-        } else if (obj.type === 'error') {
-          const errVal = obj.error?.message || obj.error || obj.message || 'codex stream notice';
-          finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+        } else if (obj.type === 'error' || (!obj.type && obj.error)) {
+          const errText = accel.formatStreamError([obj.error, obj.message], {
+            envelopes: [obj],
+            fallback: finalError ? '' : 'codex stream notice'
+          });
+          finalError = accel.appendStreamError(finalError, errText, { priority: false });
           lastActivity = 'reconnecting/error';
-          emitProgress(`[${formatElapsed(Date.now() - startTime)}] Notice: ${finalError.slice(0, 120)}`);
+          emitProgress(`[${formatElapsed(Date.now() - startTime)}] Notice: ${errText.slice(0, 120)}`);
         }
       } catch {
         if (!sawJson && rawFallback.length < 256 * 1024) rawFallback += `${rawLine}\n`;
@@ -2243,7 +2249,8 @@ async function runCliReview(opts) {
           stallTimeoutMs: effectiveStallTimeoutMs,
           model: activeModel,
           heartbeatMs: resolveHeartbeatMs(),
-          quiet
+          quiet,
+          accel
         });
       };
       let passRes = await execPass(resumeId);
@@ -2363,16 +2370,24 @@ async function runCliReview(opts) {
         shardOutputs,
         synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
       );
-      const allRawPasses = [...shardOutputs.map((s) => s?.raw), synthRes].filter(Boolean);
-      const firstFail = shardOutputs.find((s) => s?.failed)?.raw || (synthFailed ? synthRes : null);
+      const failedRawPasses = [
+        ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
+        ...(synthFailed ? [synthRes] : [])
+      ].filter(Boolean);
+      const firstFail = failedRawPasses[0] || null;
+      const failedParsedErrors = failedRawPasses
+        .map((r) => r?.parsedError)
+        .filter((s) => typeof s === 'string' && s.trim());
+      const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
       res = {
         status: merged.failed ? (firstFail?.status || 1) : 0,
         parsedText: merged.text,
-        parsedError: merged.failed ? (firstFail?.parsedError || synthErr || 'One or more review shards failed') : '',
-        stderr: allRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n'),
+        parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
+        stderr: failedStderr,
         error: merged.failed ? (firstFail?.error || null) : null,
-        timedOut: allRawPasses.some((r) => r?.timedOut),
-        stalled: allRawPasses.some((r) => r?.stalled),
+        timedOut: failedRawPasses.some((r) => r?.timedOut),
+        stalled: failedRawPasses.some((r) => r?.stalled),
+        failedPasses: failedRawPasses,
         threadId: ''
       };
     } else {
@@ -2384,18 +2399,21 @@ async function runCliReview(opts) {
       accel.clearModelCooldown('codex', activeModel);
       break;
     }
-    const cls = accel.classifyModelFailure(res);
-    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+    const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
+      ? accel.classifyModelFailures(res.failedPasses)
+      : accel.classifyModelFailure(res);
+    const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
+    if (locked) {
       accel.markModelCooldown('codex', activeModel, {
         cooldownMinutes: cfg.cooldownMinutes,
         reason: cls.reason,
         detail: cls.detail
       });
     }
-    if (!cls.shouldCooldown) break;
+    if (cls.shouldFallback === false) break;
     if (candIdx + 1 < candidateModels.length) {
       const nextModel = candidateModels[candIdx + 1];
-      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
       process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
     }
   }

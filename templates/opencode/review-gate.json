@@ -1,5 +1,5 @@
 {
-  "_comment": "Priority list of review models. If a model fails or hits quota, it is locked for cooldownMinutes and review-gate falls back to the next model. Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
+  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
   "enabled": true,
   "models": [
     "inherit"

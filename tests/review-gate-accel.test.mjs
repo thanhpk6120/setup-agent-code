@@ -12,18 +12,23 @@ import {
   DEFAULT_COOLDOWN_MINUTES,
   DEFAULT_PARALLEL_CONFIG,
   DEFAULT_STALL_TIMEOUT_MS,
+  appendStreamError,
   buildDeterministicReviewPrompt,
   buildFileSnapshots,
   buildShardScopeNote,
   buildSynthesisPrompt,
   classifyModelFailure,
+  classifyModelFailures,
   clearModelCooldown,
   collectExpandedDiff,
   collectPrepackedContext,
   evaluateIncrementalPlan,
+  extractHttpStatusCode,
   formatCooldownRemaining,
+  formatStreamError,
   getCheckpointPath,
   getCodexDisableMcpArgs,
+  isRateLimit429,
   loadCheckpoint,
   markModelCooldown,
   mergeShardResults,
@@ -31,6 +36,7 @@ import {
   normalizeReviewGateConfig,
   planModelCandidates,
   planReviewShards,
+  prefixHttpStatus,
   readModelCooldowns,
   resolvePriorCheckpoint,
   resolveStallTimeoutMs,
@@ -1211,11 +1217,147 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
     assert.equal(after31m.allBlocked, false);
     assert.deepEqual(after31m.candidates, ['model-a', 'model-b']);
 
-    // Classify failures
-    assert.equal(classifyModelFailure({ status: 1, stderr: 'HTTP 429 Too Many Requests: quota exceeded' }).reason, 'quota');
-    assert.equal(classifyModelFailure({ status: 1, error: { code: 'ENOENT', message: 'not found' } }).shouldCooldown, false);
-    assert.equal(classifyModelFailure({ status: 1, timedOut: true }).reason, 'timeout');
-    assert.equal(classifyModelFailure({ status: 1, stalled: true }).reason, 'stalled');
+    // Classify failures (only HTTP 429 triggers cooldown; other non-launch failures still fall back without locking)
+    const cls429 = classifyModelFailure({ status: 1, stderr: 'HTTP 429 Too Many Requests: quota exceeded' });
+    assert.equal(cls429.reason, 'quota');
+    assert.equal(cls429.shouldCooldown, true);
+    assert.equal(cls429.shouldFallback, true);
+
+    const cls429Json = classifyModelFailure({ status: 1, stdout: '{"error":{"code":429,"message":"RESOURCE_EXHAUSTED"}}' });
+    assert.equal(cls429Json.reason, 'quota');
+    assert.equal(cls429Json.shouldCooldown, true);
+
+    const clsEnoent = classifyModelFailure({ status: 1, error: { code: 'ENOENT', message: 'not found' } });
+    assert.equal(clsEnoent.shouldCooldown, false);
+    assert.equal(clsEnoent.shouldFallback, false);
+
+    const clsTimeout = classifyModelFailure({ status: 1, timedOut: true, stdout: 'Reviewing HTTP 429 handler...' });
+    assert.equal(clsTimeout.reason, 'timeout');
+    assert.equal(clsTimeout.shouldCooldown, false);
+    assert.equal(clsTimeout.shouldFallback, true);
+
+    const clsStalled = classifyModelFailure({ status: 1, stalled: true });
+    assert.equal(clsStalled.reason, 'stalled');
+    assert.equal(clsStalled.shouldCooldown, false);
+    assert.equal(clsStalled.shouldFallback, true);
+
+    const cls503 = classifyModelFailure({ status: 1, stderr: 'HTTP 503 Service Unavailable: overloaded' });
+    assert.equal(cls503.reason, 'error');
+    assert.equal(cls503.shouldCooldown, false);
+    assert.equal(cls503.shouldFallback, true);
+
+    const cls529 = classifyModelFailure({ status: 1, stderr: '529 Overloaded: capacity limit' });
+    assert.equal(cls529.reason, 'error');
+    assert.equal(cls529.shouldCooldown, false);
+    assert.equal(cls529.shouldFallback, true);
+
+    const clsLine429 = classifyModelFailure({ status: 1, stderr: 'TypeError at src/app.js:429:12' });
+    assert.equal(clsLine429.reason, 'error');
+    assert.equal(clsLine429.shouldCooldown, false);
+    assert.equal(clsLine429.shouldFallback, true);
+
+    // SDK/JSON/bracket 429 patterns vs code-frame false positives
+    for (const sample of [
+      'RateLimitError: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
+      'APIError: 429 You exceeded your current quota',
+      'APICallError: 429 rate_limit_exceeded',
+      'AI_APICallError: 429 Too Many Requests',
+      'HTTPError: 429',
+      'AGY_ERROR: [429] RESOURCE_EXHAUSTED',
+      '{"httpStatus":429,"message":"limit"}',
+      '{"http_status":429}',
+      '{"errorCode":429}',
+      '{"error_code":429}',
+      '429: rate_limit_error',
+      '429 - quota_exceeded',
+      '429 {"error":"limit"}',
+      '429 You exceeded your current quota, please check your plan and billing details.',
+      '{"message":"429 You exceeded your current quota"}',
+      '["429 {\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"rate_limit_error\\",\\"message\\":\\"Rate limit exceeded\\"}}"]',
+      '429 (RESOURCE_EXHAUSTED)',
+      'Rate limit exceeded (429)',
+      'Quota exceeded (429)',
+      'RESOURCE_EXHAUSTED (429)',
+      '429 insufficient_quota',
+      '{"message":"429 insufficient_quota"}',
+      'insufficient_quota (429)',
+      '{"message":"Request failed: {\\"statusCode\\":429,\\"message\\":\\"Try again later\\"}"}',
+      '{"message":"{\\"code\\":\\"429\\",\\"type\\":\\"insufficient_quota\\"}"}',
+      '429\nRequest failed',
+      '[429]\nRequest failed'
+    ]) {
+      assert.equal(isRateLimit429(sample), true, `Expected 429 match for: ${sample}`);
+    }
+    assert.equal(extractHttpStatusCode({ code: 'rate_limit_error', statusCode: '429' }), 429);
+    assert.equal(extractHttpStatusCode({ status_code: 429 }), 429);
+    assert.equal(extractHttpStatusCode({ code: 100, status: 429 }), 429);
+    assert.equal(extractHttpStatusCode({ status: 429 }), 429);
+    assert.equal(
+      isRateLimit429(prefixHttpStatus(429, 'Request 1042908 rejected; retry in 429s')),
+      true,
+      'prefixHttpStatus must prepend status 429: even when substring 429 appears in body'
+    );
+    // formatStreamError & appendStreamError: no short-circuit, no whitespace-empty, preserve ^429:, preserve priority/429 over 4KB notice
+    assert.equal(
+      isRateLimit429(formatStreamError(['RESOURCE_EXHAUSTED', 'HTTP 429 Too Many Requests'], { fallback: 'err' })),
+      true
+    );
+    assert.equal(
+      isRateLimit429(formatStreamError([{ message: '429: Please retry later' }], { fallback: 'err' })),
+      true
+    );
+    assert.equal(formatStreamError(['   '], { fallback: 'codex turn failed' }), 'codex turn failed');
+    const hugeNotice = appendStreamError('', 'X'.repeat(5000), { maxChars: 4096, priority: false });
+    assert.ok(hugeNotice.length <= 1536, 'Non-priority notice must be capped');
+    const fullBuf = 'Y'.repeat(4096);
+    const preservedTerminal = appendStreamError(fullBuf, 'status 429: Rate limit exceeded', { maxChars: 4096, priority: true });
+    assert.ok(preservedTerminal.length <= 4096 && isRateLimit429(preservedTerminal), 'Priority terminal 429 must be preserved even when buffer is full');
+
+    // Nested statusCode: 429 with huge message (> 4096 chars), explicit HTTP key priority over generic code, Error instance, and preserving prior 429 across large priority non-429 frame
+    assert.equal(extractHttpStatusCode({ code: 100, statusCode: 429 }), 429);
+    const hugeNested = formatStreamError([{ name: 'APIError', data: { message: 'M'.repeat(5000), statusCode: 429 } }], { fallback: 'err' });
+    assert.ok(hugeNested.startsWith('status 429:'), 'Nested statusCode 429 must be prefixed before any truncation');
+    assert.ok(isRateLimit429(appendStreamError('', hugeNested, { maxChars: 4096, priority: false })));
+    assert.equal(formatStreamError([new Error('HTTP 429 from Error instance')], { fallback: 'err' }), 'HTTP 429 from Error instance');
+    const late429Notice = appendStreamError('', `${'A'.repeat(2000)} HTTP 429 Too Many Requests`, { maxChars: 4096, priority: false });
+    assert.ok(isRateLimit429(late429Notice), '429 past singleCap=1536 must still be preserved');
+    const prevWith429 = `${'R'.repeat(3000)}\nHTTP 429 Too Many Requests`;
+    const afterBigNon429 = appendStreamError(prevWith429, 'E'.repeat(4000), { maxChars: 4096, priority: true });
+    assert.ok(afterBigNon429.length <= 4096 && isRateLimit429(afterBigNon429), 'Large non-429 priority frame must NOT erase prior 429');
+    // Oversized prev (> maxChars) with 429 at tail must preserve 429 on empty/duplicate/non-priority next
+    const oversizedPrev = `${'Z'.repeat(5000)}\nHTTP 429 Too Many Requests`;
+    assert.ok(isRateLimit429(appendStreamError(oversizedPrev, '', { maxChars: 4096 })));
+    assert.ok(isRateLimit429(appendStreamError(oversizedPrev, 'HTTP 429 Too Many Requests', { maxChars: 4096 })));
+    assert.ok(isRateLimit429(appendStreamError(oversizedPrev, 'transient warning', { maxChars: 4096, priority: false })));
+    for (const non429 of [
+      '  429 | const x = foo();',
+      'SyntaxError\n  429 | const x = foo();',
+      'TypeError at src/app.js:429\nError: process failed',
+      'claude stream error\n429 bytes written',
+      '429 bytes written to stdout',
+      '429:12 SyntaxError: unexpected token',
+      'TypeError at src/app.js:429:12',
+      'ReferenceError: rate_limit_check at line 429',
+      'HTTP 503 Service Unavailable',
+      '529 Overloaded'
+    ]) {
+      assert.equal(isRateLimit429(non429), false, `Expected non-429 for: ${non429}`);
+    }
+
+    // classifyModelFailures evaluates failed passes independently (shard 1 timeout + shard 2 429 -> cooldown)
+    const mixedCls = classifyModelFailures([
+      { status: 1, timedOut: true, stderr: '' },
+      { status: 1, parsedError: '{"code":429,"message":"RESOURCE_EXHAUSTED"}', stderr: '' }
+    ]);
+    assert.equal(mixedCls.shouldCooldown, true);
+    assert.equal(mixedCls.reason, 'quota');
+
+    const non429MixedCls = classifyModelFailures([
+      { status: 1, timedOut: true, stdout: 'Reviewing HTTP 429 handler' },
+      { status: 1, stderr: 'HTTP 503 Service Unavailable' }
+    ]);
+    assert.equal(non429MixedCls.shouldCooldown, false);
+    assert.equal(non429MixedCls.shouldFallback, true);
 
     clearModelCooldown('antigravity', '*', { cooldownPath: cooldownFile });
     assert.deepEqual(readModelCooldowns('antigravity', { now: t0 + 1000, cooldownPath: cooldownFile }), {});
@@ -1402,6 +1544,251 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
     assert.doesNotMatch(enoentRun.stderr, /Falling back to/i);
     assert.deepEqual(readModelCooldowns('antigravity', { cooldownPath: edgeCdPath }), {});
 
+    // (c2) non-429 failure (HTTP 503) falls back to model 2 WITHOUT locking model 1 across ALL 4 CLI runners
+    for (const c of cases) {
+      const nCalls = path.join(dir, `${c.name}-non429-calls.log`);
+      const nCdPath = path.join(dir, `${c.name}-non429-cd.json`);
+      const nCfgPath = path.join(dir, `${c.name}-non429-cfg.json`);
+      const m1 = c.name === 'opencode' ? 'prov/flaky-503' : 'flaky-503';
+      const m2 = c.name === 'opencode' ? 'prov/good-2' : 'good-2';
+      fs.writeFileSync(nCfgPath, JSON.stringify({ enabled: true, models: [m1, m2], cooldownMinutes: 30 }));
+      const nStub = path.join(dir, `${c.name}-non429-stub.mjs`);
+      fs.writeFileSync(nStub, [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const mIdx = args.indexOf("--model");',
+        'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+        'fs.appendFileSync(process.env.CALL_LOG, `${model}\\n`);',
+        `if (model === ${JSON.stringify(m1)}) { process.stderr.write("HTTP 503 Service Unavailable\\n"); process.exit(1); }`,
+        c.okLine
+      ].join('\n'));
+      const nBin = makeShim(dir, `${c.name}-non429`, nStub);
+      const non429Run = spawnSync(process.execPath, [c.hook, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: cleanAccelEnv(dir, {
+          [c.cfgEnv]: nCfgPath,
+          [c.binEnv]: nBin,
+          REVIEW_GATE_COOLDOWN_FILE: nCdPath,
+          REVIEW_GATE_TIMEOUT_MS: '15000',
+          REVIEW_GATE_HEARTBEAT_MS: '0',
+          CALL_LOG: nCalls,
+          REVIEW_GATE_QUIET: '0'
+        })
+      });
+      assert.equal(non429Run.status, 0, `${c.name} non429Run failed: ${non429Run.stderr}`);
+      assert.deepEqual(fs.readFileSync(nCalls, 'utf8').trim().split(/\r?\n/), [m1, m2], `${c.name} must fall back on 503`);
+      assert.match(non429Run.stderr, /Falling back to/i, `${c.name} should log fallback`);
+      assert.doesNotMatch(non429Run.stderr, /locked for/i, `${c.name} non-429 failure must not log cooldown lock`);
+      assert.deepEqual(readModelCooldowns(c.name, { cooldownPath: nCdPath }), {}, `${c.name} non-429 failure must NOT write cooldown`);
+    }
+
+    // (c3) plain-text stdout 429 (empty stderr) & structured JSON 429 error on Codex/OpenCode CLI lock cooldown
+    const stdout429Stub = path.join(dir, 'stdout429-stub.mjs');
+    fs.writeFileSync(stdout429Stub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "plain-429") { process.stdout.write("HTTP 429 Too Many Requests\\n"); process.exit(1); }',
+      'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+    ].join('\n'));
+    const stdout429Bin = makeShim(dir, 'agy-stdout429', stdout429Stub);
+    const stdout429Cd = path.join(dir, 'stdout429-cd.json');
+    fs.writeFileSync(edgeCfg, JSON.stringify({ enabled: true, models: ['plain-429', 'good-2'], cooldownMinutes: 30 }));
+    const stdout429Run = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: edgeCfg,
+        REVIEW_GATE_AGY_BIN: stdout429Bin,
+        REVIEW_GATE_COOLDOWN_FILE: stdout429Cd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(stdout429Run.status, 0, stdout429Run.stderr);
+    assert.ok(readModelCooldowns('antigravity', { cooldownPath: stdout429Cd })['plain-429'], 'Plain-text stdout 429 must lock cooldown');
+
+    const codexJson429Stub = path.join(dir, 'codex-json429-stub.mjs');
+    fs.writeFileSync(codexJson429Stub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "json-429") {',
+      '  console.log(JSON.stringify({ error: { code: 429, message: "RESOURCE_EXHAUSTED" } }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "OK — no issues" } }));'
+    ].join('\n'));
+    const codexJson429Bin = makeShim(dir, 'codex-json429', codexJson429Stub);
+    const codexJson429Cd = path.join(dir, 'codex-json429-cd.json');
+    const codexJson429Cfg = path.join(dir, 'codex-json429-cfg.json');
+    fs.writeFileSync(codexJson429Cfg, JSON.stringify({ enabled: true, models: ['json-429', 'good-2'], cooldownMinutes: 30 }));
+    const codexJson429Run = spawnSync(process.execPath, [CODEX_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: codexJson429Cfg,
+        REVIEW_GATE_CODEX_BIN: codexJson429Bin,
+        REVIEW_GATE_COOLDOWN_FILE: codexJson429Cd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(codexJson429Run.status, 0, codexJson429Run.stderr);
+    assert.ok(readModelCooldowns('codex', { cooldownPath: codexJson429Cd })['json-429'], 'Codex structured JSON 429 error must lock cooldown');
+
+    // Claude CLI empty errors: [] must not short-circuit result containing 429
+    const claudeEmptyErrStub = path.join(dir, 'claude-empty-err-stub.mjs');
+    fs.writeFileSync(claudeEmptyErrStub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "claude-429") {',
+      '  console.log(JSON.stringify({ type: "result", is_error: true, errors: [], result: "API Error: 429 Too Many Requests" }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
+    ].join('\n'));
+    const claudeEmptyErrBin = makeShim(dir, 'claude-empty-err', claudeEmptyErrStub);
+    const claudeEmptyErrCd = path.join(dir, 'claude-empty-err-cd.json');
+    const claudeEmptyErrCfg = path.join(dir, 'claude-empty-err-cfg.json');
+    fs.writeFileSync(claudeEmptyErrCfg, JSON.stringify({ enabled: true, models: ['claude-429', 'good-2'], cooldownMinutes: 30 }));
+    const claudeEmptyErrRun = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: claudeEmptyErrCfg,
+        REVIEW_GATE_CLAUDE_BIN: claudeEmptyErrBin,
+        REVIEW_GATE_COOLDOWN_FILE: claudeEmptyErrCd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(claudeEmptyErrRun.status, 0, claudeEmptyErrRun.stderr);
+    assert.ok(readModelCooldowns('claude', { cooldownPath: claudeEmptyErrCd })['claude-429'], 'Claude is_error with errors:[] and 429 in result must lock cooldown');
+
+    // Antigravity numeric result.status: 429 without result.error must fail & lock cooldown
+    const agyNumStatusStub = path.join(dir, 'agy-num-status-stub.mjs');
+    fs.writeFileSync(agyNumStatusStub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "agy-status-429") {',
+      '  console.log(JSON.stringify({ event: "result", result: { status: 429, message: "retry in 429s" } }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+    ].join('\n'));
+    const agyNumStatusBin = makeShim(dir, 'agy-num-status', agyNumStatusStub);
+    const agyNumStatusCd = path.join(dir, 'agy-num-status-cd.json');
+    const agyNumStatusCfg = path.join(dir, 'agy-num-status-cfg.json');
+    fs.writeFileSync(agyNumStatusCfg, JSON.stringify({ enabled: true, models: ['agy-status-429', 'good-2'], cooldownMinutes: 30 }));
+    const agyNumStatusRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: agyNumStatusCfg,
+        REVIEW_GATE_AGY_BIN: agyNumStatusBin,
+        REVIEW_GATE_COOLDOWN_FILE: agyNumStatusCd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(agyNumStatusRun.status, 0, agyNumStatusRun.stderr);
+    assert.ok(readModelCooldowns('antigravity', { cooldownPath: agyNumStatusCd })['agy-status-429'], 'Antigravity numeric result.status=429 must lock cooldown');
+
+    // Antigravity error(429) followed by result(status: ERROR, response: "") must NOT overwrite 429
+    const agyMultiFrameStub = path.join(dir, 'agy-multiframe-stub.mjs');
+    fs.writeFileSync(agyMultiFrameStub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "agy-mf-429") {',
+      '  console.log(JSON.stringify({ event: "error", error: "HTTP 429 Too Many Requests" }));',
+      '  console.log(JSON.stringify({ event: "result", result: { status: "ERROR", response: "" } }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+    ].join('\n'));
+    const agyMultiFrameBin = makeShim(dir, 'agy-mf', agyMultiFrameStub);
+    const agyMultiFrameCd = path.join(dir, 'agy-mf-cd.json');
+    const agyMultiFrameCfg = path.join(dir, 'agy-mf-cfg.json');
+    fs.writeFileSync(agyMultiFrameCfg, JSON.stringify({ enabled: true, models: ['agy-mf-429', 'good-2'], cooldownMinutes: 30 }));
+    const agyMultiFrameRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        REVIEW_GATE_CONFIG: agyMultiFrameCfg,
+        REVIEW_GATE_AGY_BIN: agyMultiFrameBin,
+        REVIEW_GATE_COOLDOWN_FILE: agyMultiFrameCd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(agyMultiFrameRun.status, 0, agyMultiFrameRun.stderr);
+    assert.ok(readModelCooldowns('antigravity', { cooldownPath: agyMultiFrameCd })['agy-mf-429'], 'Following result(ERROR) frame must not erase prior 429 error');
+
+    // OpenCode CLI Bus event session.error with properties.error.data.statusCode=429 must lock cooldown
+    const ocBusErrStub = path.join(dir, 'oc-bus-err-stub.mjs');
+    fs.writeFileSync(ocBusErrStub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "prov/bus-429") {',
+      '  console.log(JSON.stringify({ type: "session.error", properties: { sessionID: "s1", error: { name: "APIError", data: { statusCode: 429, message: "Rate limit exceeded" } } } }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ type: "text", sessionID: "s1", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocBusErrBin = makeShim(dir, 'oc-bus-err', ocBusErrStub);
+    const ocBusErrCd = path.join(dir, 'oc-bus-err-cd.json');
+    const ocBusErrCfg = path.join(dir, 'oc-bus-err-cfg.json');
+    fs.writeFileSync(ocBusErrCfg, JSON.stringify({ enabled: true, models: ['prov/bus-429', 'prov/good-2'], cooldownMinutes: 30 }));
+    const ocBusErrRun = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        OPENCODE_REVIEW_GATE_CONFIG: ocBusErrCfg,
+        REVIEW_GATE_OPENCODE_BIN: ocBusErrBin,
+        REVIEW_GATE_COOLDOWN_FILE: ocBusErrCd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(ocBusErrRun.status, 0, ocBusErrRun.stderr);
+    assert.ok(readModelCooldowns('opencode', { cooldownPath: ocBusErrCd })['prov/bus-429'], 'OpenCode session.error Bus event with statusCode=429 must lock cooldown');
+
+    // OpenCode CLI standard type:"error" with huge nested statusCode=429 must lock cooldown
+    const ocTypeErrStub = path.join(dir, 'oc-type-err-stub.mjs');
+    fs.writeFileSync(ocTypeErrStub, [
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'if (model === "prov/type-429") {',
+      '  console.log(JSON.stringify({ type: "error", error: { name: "APIError", data: { message: "X".repeat(5000), statusCode: 429 } } }));',
+      '  process.exit(1);',
+      '}',
+      'console.log(JSON.stringify({ type: "text", sessionID: "s1", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocTypeErrBin = makeShim(dir, 'oc-type-err', ocTypeErrStub);
+    const ocTypeErrCd = path.join(dir, 'oc-type-err-cd.json');
+    const ocTypeErrCfg = path.join(dir, 'oc-type-err-cfg.json');
+    fs.writeFileSync(ocTypeErrCfg, JSON.stringify({ enabled: true, models: ['prov/type-429', 'prov/good-2'], cooldownMinutes: 30 }));
+    const ocTypeErrRun = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        OPENCODE_REVIEW_GATE_CONFIG: ocTypeErrCfg,
+        REVIEW_GATE_OPENCODE_BIN: ocTypeErrBin,
+        REVIEW_GATE_COOLDOWN_FILE: ocTypeErrCd,
+        REVIEW_GATE_TIMEOUT_MS: '15000',
+        REVIEW_GATE_HEARTBEAT_MS: '0'
+      })
+    });
+    assert.equal(ocTypeErrRun.status, 0, ocTypeErrRun.stderr);
+    assert.ok(readModelCooldowns('opencode', { cooldownPath: ocTypeErrCd })['prov/type-429'], 'OpenCode type:"error" with huge nested statusCode=429 must lock cooldown');
+
     // (d) all exact models fail with tier fallback configured -> prints tier fallback hint
     fs.writeFileSync(edgeCfg, JSON.stringify({ enabled: true, models: ['bad-1', 'bad-2', 'inherit'], cooldownMinutes: 30 }));
     const tierHintRun = spawnSync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
@@ -1438,15 +1825,22 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
       `  on: (ev, fn) => { handlers[ev] = fn; },`,
       `  sendUserMessage: (msg) => { messages.push(msg); }`,
       `});`,
+      `// Cycle 1: non-429 (HTTP 503) on omp-m1 must fall back to omp-m2 in-batch WITHOUT locking omp-m1`,
       `handlers.tool_call({ toolName: 'edit', input: { path: 'a.js' } });`,
-      `// First agent_end sets blockedOnce=true and picks omp-m1`,
       `handlers.agent_end({});`,
-      `// Cancelled task on omp-m2 must NOT lock omp-m2`,
       `handlers.tool_call({ toolName: 'task', toolCallId: 'c1', input: { agent: 'advisor-readonly', model: 'omp-m2' } });`,
-      `handlers.tool_result({ toolName: 'task', toolCallId: 'c1', status: 'cancelled' });`,
-      `// Real failure on omp-m1 locks omp-m1 and re-arms blockedOnce for fallback retry`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'c1', status: 'cancelled', error: 'HTTP 429 Too Many Requests' });`,
+      `handlers.tool_call({ toolName: 'task', toolCallId: 'c1b', input: { agent: 'advisor-readonly', model: 'omp-m1' } });`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'c1b', isError: true, error: 'HTTP 503 Service Unavailable' });`,
+      `handlers.agent_end({});`,
+      `// Complete cycle 1 on omp-m2`,
+      `handlers.tool_call({ toolName: 'task', toolCallId: 'c1c', input: { agent: 'advisor-readonly', model: 'omp-m2' } });`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'c1c', status: 'completed', output: 'OK — no issues' });`,
+      `// Cycle 2: fresh edit picks omp-m1 again (not locked!), then structured 429 error locks omp-m1 and re-arms blockedOnce`,
+      `handlers.tool_call({ toolName: 'edit', input: { path: 'b.js' } });`,
+      `handlers.agent_end({});`,
       `handlers.tool_call({ toolName: 'task', toolCallId: 'c2', input: { agent: 'advisor-readonly', model: 'omp-m1' } });`,
-      `handlers.tool_result({ toolName: 'task', toolCallId: 'c2', isError: true, error: '429 quota exceeded' });`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'c2', isError: true, error: { statusCode: 429, message: 'Rate limit exceeded' } });`,
       `handlers.agent_end({});`,
       `console.log(JSON.stringify({ messages }));`
     ].join('\n'));
@@ -1460,12 +1854,13 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
     });
     assert.equal(ompProbe.status, 0, ompProbe.stderr);
     const ompOut = JSON.parse(ompProbe.stdout);
-    assert.equal(ompOut.messages.length, 2, 'OMP must re-arm and emit a second followUp after omp-m1 fails');
-    assert.match(ompOut.messages[0], /model `omp-m1`/, 'OMP first agent_end must pick omp-m1');
-    assert.match(ompOut.messages[1], /model `omp-m2`/, 'OMP second agent_end must fall back to omp-m2');
-    assert.doesNotMatch(ompOut.messages[1], /model `omp-m1`/, 'OMP second agent_end must not pick locked omp-m1');
+    assert.equal(ompOut.messages.length, 4, 'OMP must emit 2 followUps per cycle (503 fallback + 429 fallback)');
+    assert.match(ompOut.messages[0], /model `omp-m1`/, 'OMP cycle 1 first agent_end must pick omp-m1');
+    assert.match(ompOut.messages[1], /model `omp-m2`/, 'OMP cycle 1 must fall back to omp-m2 after 503 on omp-m1');
+    assert.match(ompOut.messages[2], /model `omp-m1`/, 'OMP cycle 2 must pick omp-m1 again because 503 did NOT lock cooldown');
+    assert.match(ompOut.messages[3], /model `omp-m2`/, 'OMP cycle 2 must re-arm and fall back to omp-m2 after structured 429');
     const ompCd = readModelCooldowns('omp', { cooldownPath: ompCdPath });
-    assert.ok(ompCd['omp-m1'], 'OMP must lock failed model omp-m1');
+    assert.ok(ompCd['omp-m1'], 'OMP must lock 429-failed model omp-m1');
     assert.equal(ompCd['omp-m1'].reason, 'quota');
     assert.equal(ompCd['omp-m2'], undefined, 'Cancelled task on omp-m2 must not lock omp-m2');
 
@@ -2287,15 +2682,33 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       const ocNativeCdFile = path.join(dir, 'oc-native-cd.json');
       process.env.OPENCODE_REVIEW_GATE_CONFIG = ocMultiCfg;
       process.env.REVIEW_GATE_COOLDOWN_FILE = ocNativeCdFile;
+      // Separate session for non-429 native fallback: HTTP 503 on prov/m1 falls back to prov/m2 WITHOUT locking cooldown;
+      // timeout with review body mentioning "HTTP 429" also must NOT lock cooldown
+      const ocNon429CdFile = path.join(dir, 'oc-non429-cd.json');
+      process.env.REVIEW_GATE_COOLDOWN_FILE = ocNon429CdFile;
+      await ocHooks['tool:execute.after']({ sessionID: 's-non429', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-non429' });
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m1`/);
+      await ocHooks['tool:execute.before']({ sessionID: 's-non429', callID: 'n503', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-non429', callID: 'n503', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' }, error: 'HTTP 503 Service Unavailable' });
+      assert.equal(fs.existsSync(ocNon429CdFile), false, 'OpenCode non-429 failure must NOT lock prov/m1 in cooldown');
+      await ocHooks['session:experimental.idle']({ sessionID: 's-non429' });
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m2`/, 'OpenCode non-429 retry must still fall back to prov/m2');
+      await ocHooks['tool:execute.before']({ sessionID: 's-non429', callID: 'nto', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m2' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-non429', callID: 'nto', status: 'timeout', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m2' }, output: 'Reviewing HTTP 429 handling...' });
+      assert.equal(fs.existsSync(ocNon429CdFile), false, 'OpenCode timeout mentioning HTTP 429 in output must NOT lock cooldown');
+
+      // Dedicated session s-fb for 429 cooldown + non-vacuous re-arm + structured APIError { data: { statusCode: 429 } }
+      process.env.REVIEW_GATE_COOLDOWN_FILE = ocNativeCdFile;
       await ocHooks['tool:execute.after']({ sessionID: 's-fb', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
       await ocHooks['session:experimental.idle']({ sessionID: 's-fb' });
       assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m1`/);
       await ocHooks['tool:execute.before']({ sessionID: 's-fb', callID: 'fb1', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' } });
-      await ocHooks['tool:execute.after']({ sessionID: 's-fb', callID: 'fb1', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' }, error: '429 quota' });
+      await ocHooks['tool:execute.after']({ sessionID: 's-fb', callID: 'fb1', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m1' }, error: { name: 'APIError', data: { statusCode: 429, message: 'Rate limit exceeded' } } });
       const ocCdData = JSON.parse(fs.readFileSync(ocNativeCdFile, 'utf8'));
-      assert.ok(ocCdData['prov/m1'] && ocCdData['prov/m1'].reason === 'quota', 'OpenCode native failure must lock prov/m1 in cooldown');
+      assert.ok(ocCdData['prov/m1'] && ocCdData['prov/m1'].reason === 'quota', 'OpenCode native structured 429 failure must lock prov/m1 in cooldown');
       await ocHooks['session:experimental.idle']({ sessionID: 's-fb' });
-      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m2`/, 'OpenCode retry must fall back to prov/m2');
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `prov\/m2`/, 'OpenCode retry must re-arm and fall back to prov/m2');
 
       // Completed status with isError: true or Error object must be treated as failed (no fail-open)
       await ocHooks['tool:execute.before']({ sessionID: 's-fb', callID: 'fb2', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'prov/m2' } });
@@ -2303,7 +2716,19 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       const ocCdAfterErr = JSON.parse(fs.readFileSync(ocNativeCdFile, 'utf8'));
       assert.ok(ocCdAfterErr['prov/m2'] && ocCdAfterErr['prov/m2'].reason === 'quota', 'Error object with status=completed must still record quota cooldown');
 
-      // Read-only subagent (agent: advisor-readonly) failing nested task in execute.after must NOT poison shared cooldown cache
+      // Nested AI_RetryError (lastError.statusCode: 429) must lock cooldown
+      const ocRetryCdFile = path.join(dir, 'oc-retry-err-cd.json');
+      process.env.REVIEW_GATE_COOLDOWN_FILE = ocRetryCdFile;
+      await ocHooks['tool:execute.after']({
+        sessionID: 's-retry-err',
+        status: 'failed',
+        tool: 'task',
+        input: { subagent_type: 'advisor-readonly', model: 'prov/m1' },
+        error: { message: 'Failed after 3 attempts', lastError: { statusCode: 429 } }
+      });
+      assert.ok(JSON.parse(fs.readFileSync(ocRetryCdFile, 'utf8'))['prov/m1'], 'AI_RetryError with lastError.statusCode=429 must lock cooldown');
+
+      // Read-only subagent (agent: advisor-readonly) failing nested task with real 429 in execute.after must NOT poison shared cooldown cache
       const ocRoCdFile = path.join(dir, 'oc-ro-cd.json');
       process.env.REVIEW_GATE_COOLDOWN_FILE = ocRoCdFile;
       await ocHooks['tool:execute.after']({
@@ -2312,7 +2737,7 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
         status: 'failed',
         tool: 'task',
         input: { subagent_type: 'advisor-readonly', model: 'prov/m1' },
-        error: 'denied'
+        error: 'HTTP 429 Too Many Requests'
       });
       assert.equal(fs.existsSync(ocRoCdFile), false, 'advisor-readonly execute.after must NOT poison shared cooldown cache');
     } finally {

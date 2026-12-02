@@ -17,7 +17,7 @@ Cấu hình mặc định:
 
 ```json
 {
-  "_comment": "Priority list of review models. If a model fails or hits quota, it is locked for cooldownMinutes and review-gate falls back to the next model. Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
+  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
   "enabled": true,
   "models": [
     "inherit"
@@ -39,8 +39,8 @@ Cấu hình mặc định:
 | Trường | Kiểu | Mặc định | Ý nghĩa |
 |---|---|---|---|
 | `enabled` | `boolean` | `true` | Bật/tắt toàn bộ Stop-hook `review-gate`. |
-| `models` | `string[]` | `["inherit"]` | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Khi model đầu lỗi hoặc hết quota (`429`/timeout/stall), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp. |
-| `cooldownMinutes` | `number` | `30` | Thời gian khóa model lỗi (phút). Đặt `0` để tắt cooldown. |
+| `models` | `string[]` | `["inherit"]` | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Khi model đầu gặp lỗi HTTP `429` (rate-limit/quota), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp (các lỗi khác vẫn fallback trong lượt chạy hiện tại nhưng không khóa cooldown). |
+| `cooldownMinutes` | `number` | `30` | Thời gian khóa model khi gặp lỗi `429` (phút). Đặt `0` để tắt cooldown. |
 | `parallel.enabled` | `boolean` | `true` | Bật/tắt chạy nhiều worker/subagent song song. |
 | `parallel.mode` | `"auto" \| "shard" \| "perspective"` | `"auto"` | Chiến lược phân tách công việc song song (xem Mục 2). |
 | `parallel.maxWorkers` | `integer (1..5)` | `3` | Số worker/subagent chạy song song tối đa. |

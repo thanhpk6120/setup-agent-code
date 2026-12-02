@@ -1210,7 +1210,7 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
       const curText = currentTextParts.join('');
       const bestText = curText.trim() ? curText : lastNonEmptyText;
       const parsedText = sawJson ? bestText : rawFallback;
-      resolve({ status, parsedText, parsedError: finalError, stderr, error, timedOut, stalled, sessionId });
+      resolve({ status, parsedText, parsedError: finalError, stdout: sawJson ? '' : rawFallback, stderr, error, timedOut, stalled, sessionId });
     };
 
     let sessionId = '';
@@ -1232,10 +1232,13 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
             ? obj.properties.delta
             : (typeof part?.delta === 'string' ? part.delta : ''));
         const msgId = obj.messageID || part?.messageID || null;
-        if (obj.type === 'error' || (!obj.type && obj.error)) {
+        if (obj.type === 'error' || obj.type === 'session.error' || (!obj.type && (obj.error || obj.properties?.error))) {
           flushThinking(4);
-          const errVal = obj.error?.message || obj.error || obj.message || obj.text || 'opencode stream error';
-          finalError = typeof errVal === 'string' ? errVal : JSON.stringify(errVal);
+          const errText = accel.formatStreamError([obj.error, obj.properties?.error, obj.message, obj.properties?.message, obj.text], {
+            envelopes: [obj, obj.properties],
+            fallback: finalError ? '' : 'opencode stream error'
+          });
+          finalError = accel.appendStreamError(finalError, errText, { priority: true });
         } else if (obj.type === 'step_start' || part?.type === 'step-start') {
           commitStepText();
           if (msgId) currentMsgId = msgId;
@@ -1794,16 +1797,24 @@ function buildOpenCodeDisableMcpEnv() {
         shardOutputs,
         synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
       );
-      const allRawPasses = [...shardOutputs.map((s) => s?.raw), synthRes].filter(Boolean);
-      const firstFail = shardOutputs.find((s) => s?.failed)?.raw || (synthFailed ? synthRes : null);
+      const failedRawPasses = [
+        ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
+        ...(synthFailed ? [synthRes] : [])
+      ].filter(Boolean);
+      const firstFail = failedRawPasses[0] || null;
+      const failedParsedErrors = failedRawPasses
+        .map((r) => r?.parsedError)
+        .filter((s) => typeof s === 'string' && s.trim());
+      const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
       res = {
         status: merged.failed ? (firstFail?.status || 1) : 0,
         parsedText: merged.text,
-        parsedError: merged.failed ? (firstFail?.parsedError || synthErr || 'One or more review shards failed') : '',
-        stderr: allRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n'),
+        parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
+        stderr: failedStderr,
         error: merged.failed ? (firstFail?.error || null) : null,
-        timedOut: allRawPasses.some((r) => r?.timedOut),
-        stalled: allRawPasses.some((r) => r?.stalled),
+        timedOut: failedRawPasses.some((r) => r?.timedOut),
+        stalled: failedRawPasses.some((r) => r?.stalled),
+        failedPasses: failedRawPasses,
         sessionId: ''
       };
     } else {
@@ -1815,18 +1826,21 @@ function buildOpenCodeDisableMcpEnv() {
       accel.clearModelCooldown('opencode', activeModel);
       break;
     }
-    const cls = accel.classifyModelFailure(res);
-    if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+    const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
+      ? accel.classifyModelFailures(res.failedPasses)
+      : accel.classifyModelFailure(res);
+    const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
+    if (locked) {
       accel.markModelCooldown('opencode', activeModel, {
         cooldownMinutes: cfg.cooldownMinutes,
         reason: cls.reason,
         detail: cls.detail
       });
     }
-    if (!cls.shouldCooldown) break;
+    if (cls.shouldFallback === false) break;
     if (candIdx + 1 < candidateModels.length) {
       const nextModel = candidateModels[candIdx + 1];
-      const lockNote = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+      const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
       process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
     }
   }

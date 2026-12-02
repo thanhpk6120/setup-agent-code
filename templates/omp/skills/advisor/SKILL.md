@@ -11,8 +11,8 @@ Manage the Independent Reviewer (`review-gate`) configuration stored at `~/.omp/
 
 - `model`: `"inherit"` or a valid OMP model pattern/ID with no spaces (default: `"inherit"`, runs via strictly read-only `task` agent `~/.omp/agent/agents/advisor-readonly.md` enforced at runtime by `~/.omp/extensions/review-gate.ts`, using shared criteria `~/.omp/agent/review-prompt.md`, 30m review budget, unlimited dependency-tracing file reads)
 - `enabled`: `true` | `false` (default: `true`)
-- `models`: optional ordered array of fallback models. Backward-compatible with single `model`. When a review task fails or hits quota/rate-limit, that model is locked in cache (`model-cooldown-omp.json`) for `cooldownMinutes` (default: `30`) and review-gate automatically falls back to the next model.
-- `cooldownMinutes`: number of minutes to lock a failed/rate-limited model before retrying (default: `30`; `0` disables cooldown).
+- `models`: optional ordered array of fallback models. Backward-compatible with single `model`. When a review task hits HTTP `429` rate-limit/quota, that model is locked in cache (`model-cooldown-omp.json`) for `cooldownMinutes` (default: `30`) and review-gate automatically falls back to the next model (other errors do not lock cooldown).
+- `cooldownMinutes`: number of minutes to lock a `429` rate-limited model before retrying (default: `30`; `0` disables cooldown).
 - `parallel`: multi-worker parallel review settings (default: `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`): controls spawning parallel `advisor-readonly` `task` subagents when changed files reach `minFiles`.
 - Execution policy: Independent Reviewer / Advisor operates in strict read-only mode (unlimited dependency-tracing file reads, bug + spec compliance review, `[Critical]`/`[High]`/`[Medium]` findings; never edits files or runs commands/tests).
 - Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.

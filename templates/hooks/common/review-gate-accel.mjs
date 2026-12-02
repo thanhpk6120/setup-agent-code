@@ -1606,7 +1606,172 @@ export function mergeShardResults(shardResults = [], synthesisResult = null) {
 export const DEFAULT_COOLDOWN_MINUTES = 30;
 const MAX_COOLDOWN_MINUTES = 24 * 60;
 const MAX_CONFIG_MODELS = 16;
-const QUOTA_ERROR_RE = /\b(?:429|quota|rate[\s_-]?limit|too many requests|resource_exhausted|limit reached|usage limit|insufficient[\s_-]?quota|credit|billing|overloaded|capacity|529|503)\b/i;
+const RATE_LIMIT_429_RE = /(?:\b(?:[a-z0-9_]*error|http(?:\/[\d.]+)?(?:[ \t_-]?(?:status|code))?|(?:http[ \t_-]?)?status(?:[ \t_-]?code)?|(?:err(?:or)?[ \t_-]?)?code|err|returned|response|failed(?:[ \t]+with)?)\b(?:\\?["'])?[ \t]*(?:[:=#][ \t]*)?(?:[\(\[][ \t]*)?(?:\\?["'])?429\b|\b429[\]\)]?[ \t]*(?:[:\-][ \t]*)?(?:[\(\[][ \t]*)?(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|error)\b|(?:^|[\r\n])[ \t]*\[?429\]?(?:[ \t]*(?:$|[\r\n])|[ \t]*[:\-][ \t]*(?!\d)|[ \t]*\{)|\\?["']429[ \t]*\{|\b429\b[^\r\n]{0,80}\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b|\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|insufficient[ \t_-]?quota|quota[ \t_-]?exceeded|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b[^\r\n]{0,40}(?:\([ \t]*429[ \t]*\)|\[[ \t]*429[ \t]*\])|\btoo many requests\b)/i;
+
+export function extractHttpStatusCode(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  let firstCode = null;
+  for (const key of ['statusCode', 'status_code', 'httpStatus', 'http_status', 'status', 'code', 'errorCode', 'error_code']) {
+    const v = obj[key];
+    let n = null;
+    if (typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599) {
+      n = v;
+    } else if (typeof v === 'string') {
+      const m = v.trim().match(/^(\d{3})$/);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (parsed >= 100 && parsed <= 599) n = parsed;
+      }
+    }
+    if (n !== null) {
+      if (n === 429) return 429;
+      if (firstCode === null) firstCode = n;
+    }
+  }
+  return firstCode;
+}
+
+function extractNestedHttpStatusCode(roots) {
+  const seen = new Set();
+  let firstCode = null;
+  const visit = (val) => {
+    if (!val || typeof val !== 'object' || seen.has(val)) return false;
+    seen.add(val);
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (visit(item)) return true;
+      }
+      return false;
+    }
+    const direct = extractHttpStatusCode(val);
+    if (direct !== null) {
+      if (direct === 429) {
+        firstCode = 429;
+        return true;
+      }
+      if (firstCode === null) firstCode = direct;
+    }
+    for (const key of ['error', 'data', 'lastError', 'cause', 'response', 'errors']) {
+      if (val[key] && typeof val[key] === 'object') {
+        if (visit(val[key])) return true;
+      }
+    }
+    return false;
+  };
+  for (const r of (Array.isArray(roots) ? roots : [roots])) {
+    if (visit(r)) return 429;
+  }
+  return firstCode;
+}
+
+export function prefixHttpStatus(code, text) {
+  const body = String(text || '').trim();
+  if (code === null || code === undefined) return body;
+  const prefix = `status ${code}:`;
+  if (body.toLowerCase().startsWith(prefix)) return body;
+  return body ? `${prefix} ${body}` : `status ${code}`;
+}
+
+export function formatStreamError(sources, { envelopes = [], fallback = '' } = {}) {
+  const parts = [];
+  const pushUnique = (val) => {
+    const s = String(val || '').trim();
+    if (s && !parts.includes(s)) parts.push(s);
+  };
+  const collectValue = (val, seen = new Set()) => {
+    if (val === null || val === undefined || typeof val === 'boolean') return;
+    if (typeof val === 'number') {
+      if (Number.isFinite(val)) pushUnique(String(val));
+      return;
+    }
+    if (typeof val === 'string') {
+      pushUnique(val);
+      return;
+    }
+    if (typeof val !== 'object' || seen.has(val)) return;
+    seen.add(val);
+    if (Array.isArray(val)) {
+      if (val.length === 0) return;
+      for (const item of val) collectValue(item, seen);
+      return;
+    }
+    if (typeof val.message === 'string' && val.message.trim()) {
+      pushUnique(val.message);
+    }
+    if (val.error && typeof val.error === 'object' && typeof val.error.message === 'string' && val.error.message.trim()) {
+      pushUnique(val.error.message);
+    }
+    if (val.data && typeof val.data === 'object' && typeof val.data.message === 'string' && val.data.message.trim()) {
+      pushUnique(val.data.message);
+    }
+    if (Object.keys(val).length === 0) return;
+    try {
+      const json = JSON.stringify(val);
+      if (json && json !== '{}' && json !== '[]') pushUnique(json);
+    } catch {}
+  };
+
+  const srcList = Array.isArray(sources) ? sources : [sources];
+  const envList = Array.isArray(envelopes) ? envelopes : [envelopes];
+  for (const src of srcList) {
+    collectValue(src);
+  }
+  const code = extractNestedHttpStatusCode([...envList, ...srcList]);
+  const body = parts.join('\n').trim();
+  if (!body) {
+    return code !== null
+      ? prefixHttpStatus(code, fallback)
+      : String(fallback || '').trim();
+  }
+  return prefixHttpStatus(code, body);
+}
+
+function extract429Snippet(text, budget) {
+  const str = String(text || '').trim();
+  if (!str || budget <= 0) return '';
+  if (str.length <= budget) return str;
+  const m = RATE_LIMIT_429_RE.exec(str);
+  if (!m) return str.slice(0, budget);
+  const start = Math.max(0, m.index - Math.floor(Math.max(0, budget - m[0].length) / 2));
+  return str.slice(start, start + budget);
+}
+
+export function appendStreamError(prev, next, { maxChars = 4096, priority = false } = {}) {
+  const prevStr = String(prev || '').trim();
+  const rawNext = String(next || '').trim();
+  const capPrev = () => (prevStr.length > maxChars && isRateLimit429(prevStr) ? extract429Snippet(prevStr, maxChars) : prevStr.slice(0, maxChars));
+  if (!rawNext) return capPrev();
+  const nextIs429 = isRateLimit429(rawNext);
+  const singleCap = (priority || nextIs429) ? maxChars : Math.min(maxChars, 1536);
+  const nextStr = rawNext.length > singleCap
+    ? (nextIs429 ? extract429Snippet(rawNext, singleCap) : rawNext.slice(0, singleCap))
+    : rawNext;
+  if (!prevStr) return nextStr;
+  if (prevStr.includes(nextStr)) return capPrev();
+  const combined = `${prevStr}\n${nextStr}`;
+  if (combined.length <= maxChars) return combined;
+  const prevIs429 = isRateLimit429(prevStr);
+  if (nextIs429) {
+    const keepPrevLen = Math.max(0, maxChars - nextStr.length - 1);
+    return keepPrevLen > 0 ? `${prevStr.slice(0, keepPrevLen)}\n${nextStr}` : extract429Snippet(nextStr, maxChars);
+  }
+  if (priority) {
+    if (prevIs429) {
+      const m = RATE_LIMIT_429_RE.exec(prevStr);
+      const minKeep = Math.min(maxChars, Math.max(512, m ? m[0].length + 32 : 512));
+      const keep429 = extract429Snippet(prevStr, Math.min(minKeep, Math.max(Math.floor(maxChars / 4), m ? m[0].length + 16 : 0)));
+      const remForNext = Math.max(0, maxChars - keep429.length - 1);
+      return remForNext > 0 ? `${keep429}\n${nextStr.slice(0, remForNext)}` : keep429.slice(0, maxChars);
+    }
+    const keepPrevLen = Math.max(0, maxChars - nextStr.length - 1);
+    return keepPrevLen > 0 ? `${prevStr.slice(0, keepPrevLen)}\n${nextStr}` : nextStr.slice(0, maxChars);
+  }
+  return capPrev();
+}
+
+export function isRateLimit429(text) {
+  return typeof text === 'string' && text.length > 0 && RATE_LIMIT_429_RE.test(text);
+}
 
 export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', validateModel = null, normalizeModel = null } = {}) {
   const fallbackModel = String(defaultModel || 'inherit');
@@ -1747,33 +1912,49 @@ export function clearModelCooldown(runner = 'default', model = '*', { now = Date
 
 export function classifyModelFailure(result) {
   if (!result || typeof result !== 'object') {
-    return { shouldCooldown: true, reason: 'error', detail: 'missing result' };
+    return { shouldCooldown: false, shouldFallback: true, reason: 'error', detail: 'missing result' };
   }
   const errCode = String(result.error?.code || '').toUpperCase();
   if (errCode === 'ENOENT' || errCode === 'EACCES') {
-    return { shouldCooldown: false, reason: 'launch_error', detail: result.error?.message || errCode };
+    return { shouldCooldown: false, shouldFallback: false, reason: 'launch_error', detail: result.error?.message || errCode };
   }
-  const combined = [result.parsedError, result.stderr, result.error?.message, result.stdout]
-    .filter((s) => typeof s === 'string' && s.trim())
-    .join('\n');
+  const errorSources = [result.parsedError, result.stderr, result.error?.message]
+    .filter((s) => typeof s === 'string' && s.trim());
+  const stdoutText = typeof result.stdout === 'string' && result.stdout.trim() ? result.stdout : '';
+  const combined = [...errorSources, ...(stdoutText ? [stdoutText] : [])].join('\n');
   const firstLine = combined.split(/\r?\n/).find((l) => l.trim()) || '';
-  if (QUOTA_ERROR_RE.test(combined)) {
-    return { shouldCooldown: true, reason: 'quota', detail: firstLine || 'quota/rate limit' };
+  const rateLimitSources = (!result.timedOut && !result.stalled && stdoutText)
+    ? [...errorSources, stdoutText]
+    : errorSources;
+  if (rateLimitSources.some((s) => isRateLimit429(s))) {
+    return { shouldCooldown: true, shouldFallback: true, reason: 'quota', detail: firstLine || 'HTTP 429 rate limit' };
   }
   if (result.stalled) {
-    return { shouldCooldown: true, reason: 'stalled', detail: 'stalled without progress' };
+    return { shouldCooldown: false, shouldFallback: true, reason: 'stalled', detail: 'stalled without progress' };
   }
   if (result.timedOut) {
-    return { shouldCooldown: true, reason: 'timeout', detail: 'timed out' };
+    return { shouldCooldown: false, shouldFallback: true, reason: 'timeout', detail: 'timed out' };
   }
   if (result.error) {
-    return { shouldCooldown: true, reason: 'error', detail: result.error.message || 'process error' };
+    return { shouldCooldown: false, shouldFallback: true, reason: 'error', detail: result.error.message || 'process error' };
   }
   return {
-    shouldCooldown: true,
+    shouldCooldown: false,
+    shouldFallback: true,
     reason: 'error',
     detail: firstLine || (result.status !== 0 ? `exit ${result.status}` : 'empty output')
   };
+}
+
+export function classifyModelFailures(results) {
+  const list = Array.isArray(results) ? results.filter(Boolean) : [];
+  if (list.length === 0) return classifyModelFailure(null);
+  const classified = list.map((r) => classifyModelFailure(r));
+  const rateLimit = classified.find((c) => c.shouldCooldown);
+  if (rateLimit) return rateLimit;
+  const launchErr = classified.find((c) => c.shouldFallback === false);
+  if (launchErr) return launchErr;
+  return classified[0];
 }
 
 export function formatCooldownRemaining(ms) {
