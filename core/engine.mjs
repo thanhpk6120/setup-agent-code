@@ -501,7 +501,9 @@ const PHASE_IMPL = {
           for (const [dotted, varName] of Object.entries(cfg.preserveFromExisting)) {
             if (ctx.explicitVars.has(varName)) continue;
             const liveVal = R.getByPath(existing, dotted);
-            if (typeof liveVal === 'string' && liveVal !== '') R.setByPath(obj, dotted, liveVal);
+            if ((typeof liveVal === 'string' && liveVal !== '') || (Array.isArray(liveVal) && liveVal.length > 0)) {
+              R.setByPath(obj, dotted, Array.isArray(liveVal) ? [...liveVal] : liveVal);
+            }
           }
         }
         // `stripKeys` always applies (keys a new config version retired);
@@ -577,7 +579,16 @@ const PHASE_IMPL = {
         }
         writes.push({ dest, kind: 'yaml', content: ensureTrailingNewline(text), preserve: false });
       } else {
-        writes.push({ dest, kind: 'yaml', content: ensureTrailingNewline(rendered), preserve: cfg.preserve });
+        let text = rendered;
+        if (cfg.template === 'omp/models.yml' && U.exists(dest)) {
+          text = R.mergeOmpModelsYaml(U.readText(dest), rendered, {
+            preserveBaseUrl: !ctx.explicitVars.has('AI_BASE_URL'),
+            preserveApiKey: !ctx.explicitVars.has('AI_API_KEY')
+          });
+        } else if (cfg.template === 'omp/config.yml' && U.exists(dest)) {
+          text = R.mergeOmpConfigYaml(U.readText(dest), rendered);
+        }
+        writes.push({ dest, kind: 'yaml', content: ensureTrailingNewline(text), preserve: cfg.preserve });
       }
     }
 

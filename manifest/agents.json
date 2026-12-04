@@ -102,6 +102,9 @@
           "template": "omp/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
+          "preserveFromExisting": {
+            "models": "REVIEW_GATE_MODELS"
+          },
           "preserve": true
         },
         {
@@ -246,6 +249,9 @@
           "template": "claude/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
+          "preserveFromExisting": {
+            "models": "REVIEW_GATE_MODELS"
+          },
           "preserve": true
         },
         {
@@ -511,6 +517,9 @@
           "template": "opencode/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
+          "preserveFromExisting": {
+            "models": "REVIEW_GATE_MODELS"
+          },
           "preserve": true
         },
         {
@@ -652,6 +661,9 @@
           "template": "codex/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
+          "preserveFromExisting": {
+            "models": "REVIEW_GATE_MODELS"
+          },
           "preserve": true
         },
         {
@@ -1064,6 +1076,9 @@
           "template": "antigravity/review-gate.json",
           "dest": "<dir>/review-gate.json",
           "kind": "json",
+          "preserveFromExisting": {
+            "models": "REVIEW_GATE_MODELS"
+          },
           "preserve": true
         },
         {

@@ -1,7 +1,7 @@
 // core/lib/render.mjs - placeholder substitution + per-format config rendering.
 import fs from 'node:fs';
 import path from 'node:path';
-import { ensureDir, exists, readText, writeFileAtomic } from './util.mjs';
+import { ensureDir, exists, log, readText, writeFileAtomic } from './util.mjs';
 
 export function substitutePlaceholders(text, vars, { json = false } = {}) {
   let out = text;
@@ -825,4 +825,460 @@ export function readJsonIfExists(file, { fallbackOnInvalid = false } = {}) {
 
 export function fileHasMarker(file, marker) {
   return exists(file) && readText(file).includes(marker);
+}
+
+function parseYamlHeaderKey(line, indentSpaces) {
+  const re = new RegExp(`^ {${indentSpaces}}(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):\\s*(?:#.*)?$`);
+  const m = line.match(re);
+  return m ? (m[1] || m[2] || m[3]) : null;
+}
+
+function parseOmpProvidersSection(yamlText) {
+  const lines = String(yamlText || '').replace(/\r\n/g, '\n').split('\n');
+  const providersIdx = lines.findIndex((line) => /^providers:\s*(?:#.*)?$/.test(line));
+  if (providersIdx === -1) return null;
+
+  let endIdx = lines.length;
+  for (let i = providersIdx + 1; i < lines.length; i += 1) {
+    if (/^[^\s#]/.test(lines[i])) {
+      endIdx = i;
+      break;
+    }
+  }
+
+  const providers = [];
+  let cur = null;
+  for (let i = providersIdx + 1; i < endIdx; i += 1) {
+    const line = lines[i];
+    if (/^ {2}[^\s#]/.test(line)) {
+      const name = parseYamlHeaderKey(line, 2);
+      if (!name) return null;
+      if (cur) providers.push(cur);
+      cur = { name, lines: [line] };
+    } else if (cur) {
+      cur.lines.push(line);
+    } else if (!/^\s*(?:#.*)?$/.test(line)) {
+      return null;
+    }
+  }
+  if (cur) providers.push(cur);
+  if (providers.length === 0) return null;
+
+  return {
+    before: lines.slice(0, providersIdx + 1),
+    providers,
+    after: lines.slice(endIdx)
+  };
+}
+
+function splitOmpProviderModels(providerLines) {
+  const firstChildLine = providerLines.slice(1).find((line) => !/^\s*(?:#.*)?$/.test(line));
+  if (firstChildLine && (/^\t/.test(firstChildLine) || !/^ {4}[^\s]/.test(firstChildLine))) {
+    return { beforeModels: providerLines, models: [], afterModels: [], hasModels: false, hasEmptyFlowModels: false, itemIndent: null, unparsed: true };
+  }
+  const modelsIdx = providerLines.findIndex((line) => /^ {4}(?:"models"|'models'|models):(.*)$/.test(line));
+  if (modelsIdx === -1) {
+    return { beforeModels: providerLines, models: [], afterModels: [], hasModels: false, hasEmptyFlowModels: false, itemIndent: null, unparsed: false };
+  }
+  const modelsHeaderRest = stripYamlInlineComment(providerLines[modelsIdx].replace(/^ {4}(?:"models"|'models'|models):/, ''));
+  const hasEmptyFlowModels = modelsHeaderRest === '[]';
+  if (modelsHeaderRest !== '' && !hasEmptyFlowModels) {
+    return { beforeModels: providerLines, models: [], afterModels: [], hasModels: true, hasEmptyFlowModels: false, itemIndent: null, unparsed: true };
+  }
+
+  let endModelsIdx = providerLines.length;
+  for (let i = modelsIdx + 1; i < providerLines.length; i += 1) {
+    if (/^ {0,4}(?!-(?:\s|$))[^\s#]/.test(providerLines[i])) {
+      endModelsIdx = i;
+      break;
+    }
+  }
+  const models = [];
+  let cur = null;
+  let itemIndent = null;
+  let unparsed = false;
+
+  const unquoteMatchedScalar = (raw) => {
+    const cleaned = stripYamlInlineComment(raw);
+    if ((cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2)
+      || (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)) {
+      return cleaned.slice(1, -1);
+    }
+    return cleaned;
+  };
+
+  const extractInlineDashId = (line) => {
+    const m = line.match(/^ +-\s+id:\s*(.*)$/);
+    return m ? unquoteMatchedScalar(m[1]) : null;
+  };
+
+  const extractPropId = (line, propIndent) => {
+    const re = new RegExp(`^ {${propIndent}}id:\\s*(.*)$`);
+    const m = line.match(re);
+    return m ? unquoteMatchedScalar(m[1]) : null;
+  };
+
+  for (let i = modelsIdx + 1; i < endModelsIdx; i += 1) {
+    const line = providerLines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) {
+      if (cur) cur.lines.push(line);
+      continue;
+    }
+    const dashMatch = line.match(/^( +)-(?:\s+|$)/);
+    if (dashMatch && (itemIndent === null || dashMatch[1].length === itemIndent)) {
+      if (itemIndent === null) itemIndent = dashMatch[1].length;
+      if (cur) models.push(cur);
+      const inlineKey = /^ +-\s+[A-Za-z0-9_.-]+:/.test(line);
+      cur = {
+        id: extractInlineDashId(line),
+        propIndent: inlineKey ? itemIndent + 2 : null,
+        lines: [line]
+      };
+      continue;
+    }
+    if (!cur) {
+      unparsed = true;
+      break;
+    }
+    if (cur.propIndent === null) {
+      const lead = (line.match(/^ */) || [''])[0].length;
+      cur.propIndent = lead;
+    }
+    if (!cur.id) cur.id = extractPropId(line, cur.propIndent);
+    cur.lines.push(line);
+  }
+  if (cur) models.push(cur);
+  if (models.some((m) => !m.id)) unparsed = true;
+
+  return {
+    beforeModels: providerLines.slice(0, modelsIdx + 1),
+    models,
+    afterModels: providerLines.slice(endModelsIdx),
+    hasModels: true,
+    hasEmptyFlowModels,
+    itemIndent,
+    unparsed
+  };
+}
+
+function shiftModelLines(lines, delta) {
+  if (!delta) return lines;
+  return lines.map((line) => {
+    if (!line.trim()) return line;
+    if (delta > 0) return `${' '.repeat(delta)}${line}`;
+    const leading = (line.match(/^ */) || [''])[0].length;
+    return line.slice(Math.min(-delta, leading));
+  });
+}
+
+function stripYamlInlineComment(raw) {
+  const s = String(raw || '').trim();
+  let quote = null;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '#' && (i === 0 || /\s/.test(s[i - 1]))) {
+      return s.slice(0, i).trim();
+    }
+  }
+  return s;
+}
+
+function isEmptyOrPlaceholderYamlScalar(value) {
+  const cleaned = stripYamlInlineComment(value);
+  if (!cleaned || cleaned === '""' || cleaned === "''" || cleaned === '~' || /^null$/i.test(cleaned)) {
+    return true;
+  }
+  return /^['"]?__[A-Z0-9_]+__['"]?$/.test(cleaned);
+}
+
+function extractProviderScalar(lines, key) {
+  const re = new RegExp(`^ {4}(?:"${key}"|'${key}'|${key}):\\s*(.*?)\\s*$`);
+  for (const line of lines) {
+    const m = line.match(re);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+function replaceProviderScalar(lines, key, value) {
+  const re = new RegExp(`^( {4}(?:"${key}"|'${key}'|${key}):)\\s*.*$`);
+  return lines.map((line) => (re.test(line) ? line.replace(re, (_, prefix) => `${prefix} ${value}`) : line));
+}
+
+function extractExtraProviderBlocks(liveLines, tplLines) {
+  const keyRe = /^ {4}(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):/;
+  const tplKeys = new Set();
+  for (const line of tplLines) {
+    const m = line.match(keyRe);
+    if (m) tplKeys.add(m[1] || m[2] || m[3]);
+  }
+  const extraLines = [];
+  let curKey = null;
+  let curLines = [];
+  const flush = () => {
+    if (curKey && curKey !== 'models' && !tplKeys.has(curKey)) {
+      extraLines.push(...curLines);
+    }
+    curKey = null;
+    curLines = [];
+  };
+  for (const line of liveLines.slice(1)) {
+    const m = line.match(keyRe);
+    if (m) {
+      flush();
+      curKey = m[1] || m[2] || m[3];
+      curLines = [line];
+    } else if (curKey) {
+      curLines.push(line);
+    }
+  }
+  flush();
+  return extraLines;
+}
+
+/**
+ * Merge live OMP `models.yml` with a freshly rendered template so `--overwrite-all`
+ * preserves `baseUrl`, `apiKey`, extra provider-level blocks absent from the template
+ * (e.g. `headers`, `authHeader`), custom providers, and older user-added models.
+ */
+export function mergeOmpModelsYaml(existingText, templateText, { preserveBaseUrl = true, preserveApiKey = true } = {}) {
+  const existing = parseOmpProvidersSection(existingText);
+  const template = parseOmpProvidersSection(templateText);
+  if (!existing || !template) return existingText || templateText;
+
+  const existingMap = new Map(existing.providers.map((p) => [p.name, p]));
+  const templateNames = new Set(template.providers.map((p) => p.name));
+  const mergedProviders = [];
+
+  for (const tplProv of template.providers) {
+    const liveProv = existingMap.get(tplProv.name);
+    if (!liveProv) {
+      mergedProviders.push(...tplProv.lines);
+      continue;
+    }
+
+    const liveParts = splitOmpProviderModels(liveProv.lines);
+    if (liveParts.unparsed) {
+      log.warn(`Khong the parse tron ven muc models cua provider '${tplProv.name}' trong models.yml -> giu nguyen cau hinh live.`);
+      mergedProviders.push(...liveProv.lines);
+      continue;
+    }
+
+    let tplLines = [...tplProv.lines];
+    if (preserveBaseUrl) {
+      const liveBase = extractProviderScalar(liveProv.lines, 'baseUrl');
+      if (!isEmptyOrPlaceholderYamlScalar(liveBase)) tplLines = replaceProviderScalar(tplLines, 'baseUrl', liveBase);
+    }
+    if (preserveApiKey) {
+      const liveKey = extractProviderScalar(liveProv.lines, 'apiKey');
+      if (!isEmptyOrPlaceholderYamlScalar(liveKey)) tplLines = replaceProviderScalar(tplLines, 'apiKey', liveKey);
+    }
+
+    const tplParts = splitOmpProviderModels(tplLines);
+    if (tplParts.unparsed) {
+      log.warn(`Khong the parse tron ven template models cua provider '${tplProv.name}' -> giu nguyen cau hinh live.`);
+      mergedProviders.push(...liveProv.lines);
+      continue;
+    }
+    const tplIds = new Set(tplParts.models.map((m) => m.id));
+    const indentDelta = (tplParts.itemIndent != null && liveParts.itemIndent != null)
+      ? (tplParts.itemIndent - liveParts.itemIndent)
+      : 0;
+    const extraLiveModels = liveParts.models
+      .filter((m) => !tplIds.has(m.id))
+      .map((m) => ({ ...m, lines: shiftModelLines(m.lines, indentDelta) }));
+    const combinedModels = [...tplParts.models, ...extraLiveModels].flatMap((m) => m.lines);
+
+    const beforeModels = [...tplParts.beforeModels];
+    if (combinedModels.length > 0) {
+      if (!tplParts.hasModels) {
+        beforeModels.push('    models:');
+      } else if (tplParts.hasEmptyFlowModels) {
+        beforeModels[beforeModels.length - 1] = '    models:';
+      }
+    }
+
+    const extraBlocks = extractExtraProviderBlocks(liveProv.lines, tplLines);
+    mergedProviders.push(...beforeModels, ...combinedModels, ...tplParts.afterModels, ...extraBlocks);
+  }
+
+  for (const liveProv of existing.providers) {
+    if (!templateNames.has(liveProv.name)) {
+      mergedProviders.push(...liveProv.lines);
+    }
+  }
+
+  const outLines = [...existing.before, ...mergedProviders, ...existing.after];
+  return `${outLines.join('\n').replace(/\n+$/, '')}\n`;
+}
+
+function splitTopLevelYamlBlocks(yamlText) {
+  const lines = String(yamlText || '').replace(/\r\n/g, '\n').split('\n');
+  const preamble = [];
+  const blocks = [];
+  let cur = null;
+  for (const line of lines) {
+    if (/^[^\s#]/.test(line)) {
+      const m = line.match(/^(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):/);
+      if (!m) return { preamble: [], blocks: [], invalid: true };
+      const key = m[1] || m[2] || m[3];
+      if (cur) blocks.push(cur);
+      cur = { key, lines: [line] };
+    } else if (cur) {
+      cur.lines.push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+  if (cur) blocks.push(cur);
+  return { preamble, blocks, invalid: false };
+}
+
+function extractFlatChildScalars(lines, parentKey, minParentIndent, maxParentIndent) {
+  const headerRe = new RegExp(`^( {${minParentIndent},${maxParentIndent}})(?:"${parentKey}"|'${parentKey}'|${parentKey}):(.*)$`);
+  let idx = -1;
+  let parentIndent = 0;
+  let headerRest = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(headerRe);
+    if (m) {
+      idx = i;
+      parentIndent = m[1].length;
+      headerRest = stripYamlInlineComment(m[2]);
+      break;
+    }
+  }
+  if (idx === -1) return null;
+
+  const stopRe = new RegExp(`^ {0,${parentIndent}}[^\\s#]`);
+  let endIdx = lines.length;
+  for (let i = idx + 1; i < lines.length; i += 1) {
+    if (stopRe.test(lines[i])) {
+      endIdx = i;
+      break;
+    }
+  }
+
+  if (headerRest !== '' && headerRest !== '{}') {
+    return { idx, endIdx, parentIndent, hasEmptyFlow: false, entries: new Map(), unparsed: true };
+  }
+  const hasEmptyFlow = headerRest === '{}';
+
+  const entries = new Map();
+  let childIndent = null;
+  let unparsed = false;
+
+  for (let i = idx + 1; i < endIdx; i += 1) {
+    const line = lines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    const lead = (line.match(/^ */) || [''])[0].length;
+    if (childIndent === null) childIndent = lead;
+    if (lead !== childIndent) {
+      unparsed = true;
+      break;
+    }
+    const m = line.match(/^ *(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):(.*)$/);
+    if (!m) {
+      unparsed = true;
+      break;
+    }
+    const key = m[1] || m[2] || m[3];
+    const rawVal = m[4].trim();
+    const cleaned = stripYamlInlineComment(rawVal);
+    if (cleaned.startsWith('{') || cleaned.startsWith('[') || /^[|>][-+\d]*$/.test(cleaned)) {
+      unparsed = true;
+      break;
+    }
+    entries.set(key, rawVal);
+  }
+  return { idx, endIdx, parentIndent, hasEmptyFlow, entries, unparsed };
+}
+
+function mergeFlatChildScalars(tplLines, liveLines, parentKey, minParentIndent, maxParentIndent, tplChildIndent) {
+  const live = extractFlatChildScalars(liveLines, parentKey, minParentIndent, maxParentIndent);
+  const tpl = extractFlatChildScalars(tplLines, parentKey, minParentIndent, maxParentIndent);
+  if (!live || !tpl || tpl.unparsed) return tplLines;
+
+  if (live.unparsed) {
+    log.warn(`Khong the parse tron ven muc '${parentKey}' trong config.yml -> giu nguyen cau hinh live.`);
+    const shifted = shiftModelLines(liveLines.slice(live.idx, live.endIdx), tpl.parentIndent - live.parentIndent);
+    return [
+      ...tplLines.slice(0, tpl.idx),
+      ...shifted,
+      ...tplLines.slice(tpl.endIdx)
+    ];
+  }
+  if (live.entries.size === 0) return tplLines;
+
+  const tplKeys = new Set(tpl.entries.keys());
+  const childRe = new RegExp(`^( {${tplChildIndent}}(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):)\\s*.*$`);
+  const updated = tplLines.map((line, idx) => {
+    if (idx <= tpl.idx || idx >= tpl.endIdx) return line;
+    const m = line.match(childRe);
+    if (!m) return line;
+    const key = m[2] || m[3] || m[4];
+    const liveVal = live.entries.get(key);
+    return (liveVal !== undefined && !isEmptyOrPlaceholderYamlScalar(liveVal)) ? `${m[1]} ${liveVal}` : line;
+  });
+
+  const extraLines = [];
+  for (const [key, val] of live.entries.entries()) {
+    if (!tplKeys.has(key) && !isEmptyOrPlaceholderYamlScalar(val)) {
+      const formattedKey = /^[A-Za-z0-9_.-]+$/.test(key) ? key : JSON.stringify(key);
+      extraLines.push(`${' '.repeat(tplChildIndent)}${formattedKey}: ${val}`);
+    }
+  }
+  if (extraLines.length === 0) return updated;
+  if (tpl.hasEmptyFlow) {
+    updated[tpl.idx] = `${' '.repeat(tpl.parentIndent)}${parentKey}:`;
+  }
+  let insertAt = tpl.endIdx;
+  while (insertAt > tpl.idx + 1 && updated[insertAt - 1].trim() === '') insertAt -= 1;
+  return [...updated.slice(0, insertAt), ...extraLines, ...updated.slice(insertAt)];
+}
+
+/**
+ * Merge live OMP `config.yml` with a freshly rendered template so `--overwrite-all`
+ * preserves user-selected `modelRoles.*`, `task.agentModelOverrides.*`, and custom top-level keys.
+ */
+export function mergeOmpConfigYaml(existingText, templateText) {
+  const existing = splitTopLevelYamlBlocks(existingText);
+  const template = splitTopLevelYamlBlocks(templateText);
+  if (existing.invalid || template.invalid || existing.blocks.length === 0 || template.blocks.length === 0) {
+    return existingText || templateText;
+  }
+
+  const liveMap = new Map(existing.blocks.map((b) => [b.key, b]));
+  const tplKeys = new Set(template.blocks.map((b) => b.key));
+  const mergedBlocks = [];
+
+  for (const tplBlock of template.blocks) {
+    const liveBlock = liveMap.get(tplBlock.key);
+    if (!liveBlock) {
+      mergedBlocks.push(...tplBlock.lines);
+      continue;
+    }
+    let lines = [...tplBlock.lines];
+    if (tplBlock.key === 'modelRoles') {
+      lines = mergeFlatChildScalars(lines, liveBlock.lines, 'modelRoles', 0, 0, 2);
+    } else if (tplBlock.key === 'task') {
+      lines = mergeFlatChildScalars(lines, liveBlock.lines, 'agentModelOverrides', 1, 6, 4);
+    }
+    mergedBlocks.push(...lines);
+  }
+
+  for (const liveBlock of existing.blocks) {
+    if (!tplKeys.has(liveBlock.key)) {
+      mergedBlocks.push(...liveBlock.lines);
+    }
+  }
+
+  const preamble = existing.preamble.some((l) => l.trim()) ? existing.preamble : template.preamble;
+  return `${[...preamble, ...mergedBlocks].join('\n').replace(/\n+$/, '')}\n`;
 }
