@@ -4,7 +4,8 @@
 //     (1) session start (skipping pure greetings so real turn 2 still recalls),
 //     (2) post-compaction (new compact_boundary / isCompactSummary in transcript), or
 //     (3) context-gap prompt (user reports lost context / asks about prior decisions).
-// - compact (SessionStart matcher "compact"): immediately auto-recalls memories after Claude Code compaction.
+// - pre-compact (PreCompact / /compact): persists bounded session checkpoint before compaction discards context.
+// - compact (SessionStart matcher "compact" / PostCompact): immediately auto-recalls memories + checkpoint after Claude Code compaction.
 // - post (PostToolUse): emits `systemMessage` with a compact summary whenever a Memorix MCP tool runs.
 // - stop (Stop): if the current turn edited files without calling a Memorix save tool, blocks Stop once.
 import crypto from 'node:crypto';
@@ -30,7 +31,8 @@ const EDIT_TOOLS = new Set([
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
-const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|<local-command-[^>]*>|<task-notification>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b)/i;
+const MEMORIX_REF_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_start|session_end)$/i;
+const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-message>|<command-name>|<local-command-[^>]*>|<task-notification>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b)/i;
 
 function getEventArg() {
   const idx = process.argv.indexOf('--event');
@@ -104,6 +106,13 @@ function isCompactionStep(step) {
   return false;
 }
 
+function isAdjacentCompactionPair(prev, curr) {
+  if (!prev || !curr) return false;
+  const prevIsBoundary = prev.type === 'system' && (prev.subtype === 'compact_boundary' || prev.subtype === 'microcompact_boundary');
+  const currIsSummary = curr.isCompactSummary === true || curr.type === 'summary';
+  return prevIsBoundary && currIsSummary;
+}
+
 function getCurrentTurn(steps) {
   let lastUserIdx = -1;
   for (let i = steps.length - 1; i >= 0; i--) {
@@ -123,7 +132,7 @@ function extractToolCalls(step) {
   if (step?.type === 'assistant' && Array.isArray(step.message?.content)) {
     for (const item of step.message.content) {
       if (item && item.type === 'tool_use') {
-        out.push({ name: String(item.name || ''), input: item.input || {} });
+        out.push({ id: String(item.id || ''), name: String(item.name || ''), input: item.input || {} });
       }
     }
   }
@@ -136,8 +145,112 @@ function getSessionHash(payload, transcriptPath) {
   return crypto.createHash('sha1').update(`claude:${sessionKey}`).digest('hex').slice(0, 16);
 }
 
+function getStepCompactSignature(step, idx) {
+  if (!step) return '';
+  if (recallMod?.getCompactionFingerprint) return recallMod.getCompactionFingerprint(step, idx);
+  return `${step.uuid ?? step.id ?? idx}:${step.timestamp ?? ''}:${step.subtype ?? step.type ?? ''}`;
+}
+
+function extractEditedFile(call) {
+  const inp = call?.input;
+  if (!inp || typeof inp !== 'object') return '';
+  return String(inp.file_path || inp.filePath || inp.notebook_path || inp.path || '').trim();
+}
+
+function extractAssistantNotes(step) {
+  if (step?.type !== 'assistant' || !Array.isArray(step.message?.content)) return '';
+  return step.message.content
+    .filter((item) => item && item.type === 'text' && typeof item.text === 'string')
+    .map((item) => item.text.trim())
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+}
+
+function extractSessionStartedAt(steps, transcriptPath) {
+  for (const st of steps) {
+    if (!st) continue;
+    const rawTs = st.timestamp || st.created_at;
+    if (typeof rawTs === 'string' && rawTs.trim()) {
+      const ms = Date.parse(rawTs);
+      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    }
+  }
+  if (transcriptPath && fs.existsSync(transcriptPath)) {
+    try {
+      const st = fs.statSync(transcriptPath);
+      const ms = Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
+      if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString();
+    } catch {}
+  }
+  return '';
+}
+
+function extractSessionSnapshot(steps, afterIdx = -1) {
+  let task = '';
+  const editedFiles = [];
+  const tools = [];
+  const commandHighlights = [];
+  const assistantNotes = [];
+  const savedObsIds = [];
+  let memorixSessionId = '';
+  const memorixCallNames = new Map();
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    if (!st) continue;
+    if (isRealUserTurnStart(st)) {
+      const txt = extractUserText(st);
+      const isCmd = recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(txt) : /^\/compact\b/i.test(txt);
+      const isTriv = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(txt) : false;
+      const isCont = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(txt) : false;
+      if (txt && !isCmd && !isTriv && !isCont) task = txt;
+    }
+    const calls = extractToolCalls(st);
+    for (const call of calls) {
+      if (call.id && MEMORIX_REF_RE.test(call.name)) {
+        memorixCallNames.set(call.id, call.name);
+      }
+    }
+    if (st.type === 'user' && Array.isArray(st.message?.content) && recallMod?.extractMemorixRefsFromText) {
+      for (const item of st.message.content) {
+        if (item && item.type === 'tool_result' && item.tool_use_id && memorixCallNames.has(item.tool_use_id)) {
+          const toolName = memorixCallNames.get(item.tool_use_id);
+          const refs = recallMod.extractMemorixRefsFromText(extractToolResponseText(item.content), toolName);
+          for (const idNum of refs.obsIds) {
+            if (!savedObsIds.includes(idNum)) savedObsIds.push(idNum);
+          }
+          if (refs.memorixSessionId) memorixSessionId = refs.memorixSessionId;
+        }
+      }
+    }
+    if (i <= afterIdx) continue;
+    const note = extractAssistantNotes(st);
+    if (note && note.length >= 20) assistantNotes.push(note);
+    for (const call of calls) {
+      if (call.name) tools.push(call.name);
+      if (EDIT_TOOLS.has(call.name)) {
+        const fp = extractEditedFile(call);
+        if (fp) editedFiles.push(fp);
+      }
+      if (call.name === 'Bash' || call.name === 'PowerShell') {
+        const cmd = String(call.input?.command || '').trim();
+        if (cmd) commandHighlights.push(cmd);
+      }
+    }
+  }
+  return {
+    task,
+    editedFiles: [...new Set(editedFiles)],
+    tools: [...new Set(tools)],
+    commandHighlights: [...new Set(commandHighlights)],
+    assistantNotes: assistantNotes.slice(-3),
+    savedObsIds,
+    memorixSessionId
+  };
+}
+
 function readGateState(hash) {
-  if (!hash) return { seenStart: false, lastCompactIdx: -1, compactHandledAtUserIdx: -2, lastContextGapKey: '' };
+  if (!hash) return { seenStart: false, lastCompactIdx: -1, lastCompactSig: '', compactCount: 0, awaitingCompactBoundary: false, compactHandledAtUserIdx: -2, lastContextGapKey: '' };
   const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
   const legacyMarker = path.join(os.tmpdir(), `memorix-gate-${hash}.seen`);
   try {
@@ -146,6 +259,9 @@ function readGateState(hash) {
       return {
         seenStart: Boolean(parsed?.seenStart),
         lastCompactIdx: Number.isInteger(parsed?.lastCompactIdx) ? parsed.lastCompactIdx : -1,
+        lastCompactSig: typeof parsed?.lastCompactSig === 'string' ? parsed.lastCompactSig : '',
+        compactCount: Number.isInteger(parsed?.compactCount) ? parsed.compactCount : 0,
+        awaitingCompactBoundary: Boolean(parsed?.awaitingCompactBoundary),
         compactHandledAtUserIdx: Number.isInteger(parsed?.compactHandledAtUserIdx) ? parsed.compactHandledAtUserIdx : -2,
         lastContextGapKey: typeof parsed?.lastContextGapKey === 'string' ? parsed.lastContextGapKey : ''
       };
@@ -154,6 +270,9 @@ function readGateState(hash) {
   return {
     seenStart: fs.existsSync(legacyMarker),
     lastCompactIdx: -1,
+    lastCompactSig: '',
+    compactCount: 0,
+    awaitingCompactBoundary: false,
     compactHandledAtUserIdx: -2,
     lastContextGapKey: ''
   };
@@ -165,19 +284,42 @@ function writeGateState(hash, state) {
   try { fs.writeFileSync(statePath, JSON.stringify(state), 'utf8'); } catch {}
 }
 
-async function buildRecallOutput(payload, { reason, prompt, hookEventName }) {
+async function buildRecallOutput(payload, { reason, prompt, fallbackTask = '', hookEventName }) {
   const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+  const sessionId = String(payload.session_id || payload.sessionId || '');
+  const rawPrompt = String(prompt || '').trim();
+  const isWeakPrompt = !rawPrompt
+    || isSyntheticText(rawPrompt)
+    || Boolean(recallMod?.isTrivialPrompt?.(rawPrompt))
+    || Boolean(recallMod?.isContinuationPrompt?.(rawPrompt))
+    || Boolean(recallMod?.isCompactCommandPrompt?.(rawPrompt));
+  const compactGuidance = Boolean(recallMod?.isCompactCommandPrompt?.(rawPrompt))
+    ? (recallMod?.extractCompactGuidance ? recallMod.extractCompactGuidance(rawPrompt) : '')
+    : '';
+  const effectivePrompt = reason === 'post-compact'
+    ? (compactGuidance || (isWeakPrompt ? '' : rawPrompt))
+    : rawPrompt;
   let additionalContext = '';
   let recalled = null;
   if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
     try {
-      recalled = await recallMod.recallProjectMemories({ cwd, prompt, reason });
+      recalled = await recallMod.recallProjectMemories({
+        cwd,
+        prompt: effectivePrompt,
+        fallbackTask: reason === 'post-compact' ? fallbackTask : '',
+        reason,
+        sessionId,
+        agent: 'claude'
+      });
       if (recalled?.ok && recalled.text) {
         additionalContext = recalled.text;
       }
     } catch {}
   }
   if (!additionalContext) {
+    if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
+      return {};
+    }
     additionalContext = recallMod?.buildFallbackReminder
       ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
       : '[Memorix] Hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
@@ -196,35 +338,233 @@ async function buildRecallOutput(payload, { reason, prompt, hookEventName }) {
   };
 }
 
+function hasSnapshotActivity(snap) {
+  return Boolean(
+    snap
+    && (snap.editedFiles.length > 0
+      || snap.tools.length > 0
+      || snap.commandHighlights.length > 0
+      || snap.assistantNotes.length > 0)
+  );
+}
+
+function hasEpochRealTask(epochSteps) {
+  for (const st of epochSteps || []) {
+    if (!st || !isRealUserTurnStart(st)) continue;
+    const txt = extractUserText(st);
+    if (!txt) continue;
+    const isCmd = recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(txt) : /^\/compact\b/i.test(txt);
+    const isTriv = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(txt) : false;
+    const isCont = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(txt) : false;
+    if (!isCmd && !isTriv && !isCont && !isSyntheticText(txt)) return true;
+  }
+  return false;
+}
+
+function extractPreCompactSnapshot(steps, { beforeLatestCompact = false } = {}) {
+  let endBoundary = steps.length;
+  if (beforeLatestCompact) {
+    for (let j = steps.length - 1; j >= 0; j--) {
+      if (isCompactionStep(steps[j])) {
+        endBoundary = j;
+        break;
+      }
+    }
+  }
+  for (let i = endBoundary - 1; i >= 0; i--) {
+    if (isCompactionStep(steps[i])) {
+      const snap = extractSessionSnapshot(steps.slice(0, endBoundary), i);
+      if (hasSnapshotActivity(snap) || hasEpochRealTask(steps.slice(i + 1, endBoundary))) return snap;
+      endBoundary = i;
+    }
+  }
+  return extractSessionSnapshot(steps.slice(0, endBoundary), -1);
+}
+
+async function handlePreCompact(payload, sourceEvent = 'PreCompact') {
+  if (!recallMod?.saveCompactionCheckpoint) return {};
+  const transcriptPath = payload.transcript_path || payload.transcriptPath;
+  const steps = readSteps(transcriptPath);
+  const snap = extractPreCompactSnapshot(steps);
+  const sessionStartedAt = extractSessionStartedAt(steps, transcriptPath);
+  const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+  const sessionId = String(payload.session_id || payload.sessionId || '');
+  const promptText = typeof payload.prompt === 'string' ? payload.prompt : '';
+  const compactGuidance = recallMod?.extractCompactGuidance ? recallMod.extractCompactGuidance(promptText) : '';
+  const customInstr = typeof payload.custom_instructions === 'string' ? payload.custom_instructions.trim() : '';
+  const focusHint = compactGuidance || customInstr;
+  await recallMod.saveCompactionCheckpoint({
+    cwd,
+    sessionId,
+    agent: 'claude',
+    reason: String(payload.trigger || payload.reason || 'pre-compact'),
+    sourceEvent,
+    task: snap.task,
+    compactGuidance: focusHint,
+    editedFiles: snap.editedFiles,
+    tools: snap.tools,
+    assistantNotes: snap.assistantNotes,
+    commandHighlights: snap.commandHighlights,
+    savedObsIds: snap.savedObsIds,
+    memorixSessionId: snap.memorixSessionId,
+    sessionStartedAt,
+    mergeExisting: Boolean(sessionId) || !hasSnapshotActivity(snap),
+    preserveTask: true
+  });
+  return {};
+}
+
+async function handlePostCompact(payload) {
+  // PostCompact enriches saved checkpoint (if host exposes compact_summary) without emitting unsupported
+  // hookSpecificOutput or mutating SessionStart/UserPromptSubmit recall state.
+  if (!recallMod?.saveCompactionCheckpoint) return {};
+  const hostSummary = typeof payload.compact_summary === 'string'
+    ? payload.compact_summary.trim()
+    : (typeof payload.summary === 'string' ? payload.summary.trim() : '');
+  if (!hostSummary) return {};
+  const transcriptPath = payload.transcript_path || payload.transcriptPath;
+  const steps = readSteps(transcriptPath);
+  let lastCompactIdx = -1;
+  let lastCompactStep = null;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (isCompactionStep(steps[i])) {
+      lastCompactIdx = i;
+      lastCompactStep = steps[i];
+      break;
+    }
+  }
+  const hash = getSessionHash(payload, transcriptPath);
+  const state = readGateState(hash);
+  const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
+  const isTruncatedCompact = lastCompactIdx >= 0 && state.lastCompactIdx >= 0 && (state.lastCompactIdx >= steps.length || lastCompactIdx < state.lastCompactIdx);
+  const hasNewTranscriptCompact = Boolean(
+    lastCompactIdx >= 0
+    && (
+      lastCompactIdx > state.lastCompactIdx
+      || isTruncatedCompact
+      || (compactSig && state.lastCompactSig && compactSig !== state.lastCompactSig)
+    )
+  );
+  const snap = extractPreCompactSnapshot(steps, { beforeLatestCompact: hasNewTranscriptCompact });
+  const sessionStartedAt = extractSessionStartedAt(steps, transcriptPath);
+  const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+  const sessionId = String(payload.session_id || payload.sessionId || '');
+  await recallMod.saveCompactionCheckpoint({
+    cwd,
+    sessionId,
+    agent: 'claude',
+    reason: 'post-compact-summary',
+    sourceEvent: 'PostCompact',
+    task: snap.task,
+    editedFiles: snap.editedFiles,
+    tools: snap.tools,
+    assistantNotes: [...snap.assistantNotes, hostSummary],
+    commandHighlights: snap.commandHighlights,
+    savedObsIds: snap.savedObsIds,
+    memorixSessionId: snap.memorixSessionId,
+    sessionStartedAt,
+    mergeExisting: true
+  });
+  return {};
+}
+
+async function saveRecoveryCheckpointFromSteps(payload, steps, transcriptPath, reason, sourceEvent, preferMerge = true, beforeLatestCompact = (reason === 'checkpoint-recovery')) {
+  if (!recallMod?.saveCompactionCheckpoint) return null;
+  const snap = extractPreCompactSnapshot(steps, { beforeLatestCompact: Boolean(beforeLatestCompact) });
+  if (!snap.task && !hasSnapshotActivity(snap) && snap.savedObsIds.length === 0 && !snap.memorixSessionId) {
+    return snap;
+  }
+  const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+  const sessionId = String(payload.session_id || payload.sessionId || '');
+  try {
+    await recallMod.saveCompactionCheckpoint({
+      cwd,
+      sessionId,
+      agent: 'claude',
+      reason,
+      sourceEvent,
+      task: snap.task,
+      editedFiles: snap.editedFiles,
+      tools: snap.tools,
+      assistantNotes: snap.assistantNotes,
+      commandHighlights: snap.commandHighlights,
+      savedObsIds: snap.savedObsIds,
+      memorixSessionId: snap.memorixSessionId,
+      sessionStartedAt: extractSessionStartedAt(steps, transcriptPath),
+      mergeExisting: Boolean(preferMerge) || !hasSnapshotActivity(snap),
+      preserveTask: true
+    });
+  } catch {}
+  return snap;
+}
+
 async function handleCompact(payload) {
   const transcriptPath = payload.transcript_path || payload.transcriptPath;
   const steps = readSteps(transcriptPath);
   let lastUserIdx = -1;
   let transcriptLastUserText = '';
   let lastCompactIdx = -1;
+  let lastCompactStep = null;
+  let compactCount = 0;
   for (let i = 0; i < steps.length; i++) {
-    if (isCompactionStep(steps[i])) lastCompactIdx = i;
+    if (isCompactionStep(steps[i])) {
+      const prevCompact = i > 0 && isCompactionStep(steps[i - 1]) ? steps[i - 1] : null;
+      if (!prevCompact || !isAdjacentCompactionPair(prevCompact, steps[i])) {
+        compactCount++;
+      }
+      lastCompactIdx = i;
+      lastCompactStep = steps[i];
+    }
     if (isRealUserTurnStart(steps[i])) {
       lastUserIdx = i;
       transcriptLastUserText = extractUserText(steps[i]);
     }
   }
-  const lastUserText = (typeof payload.prompt === 'string' && payload.prompt.trim())
-    ? payload.prompt.trim()
-    : transcriptLastUserText;
+  const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
   const hash = getSessionHash(payload, transcriptPath);
   const state = readGateState(hash);
-  writeGateState(hash, {
-    seenStart: true,
-    lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
-    compactHandledAtUserIdx: lastUserIdx,
+  const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
+  const isTruncatedCompact = lastCompactIdx >= 0 && state.lastCompactIdx >= 0 && (state.lastCompactIdx >= steps.length || lastCompactIdx < state.lastCompactIdx);
+  const hasNewTranscriptCompact = Boolean(
+    lastCompactIdx >= 0
+    && (
+      lastCompactIdx > state.lastCompactIdx
+      || isTruncatedCompact
+      || (compactSig && state.lastCompactSig && compactSig !== state.lastCompactSig)
+    )
+  );
+  const postCompactPrompt = payloadPrompt || (hasNewTranscriptCompact && lastCompactIdx >= 0 && lastUserIdx > lastCompactIdx ? transcriptLastUserText : '');
+  const nextState = {
+    seenStart: state.seenStart,
+    lastCompactIdx: lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx,
+    lastCompactSig: compactSig || state.lastCompactSig,
+    compactCount,
+    awaitingCompactBoundary: !hasNewTranscriptCompact,
+    compactHandledAtUserIdx: hasNewTranscriptCompact ? -2 : lastUserIdx,
     lastContextGapKey: ''
-  });
-  return buildRecallOutput(payload, {
+  };
+  writeGateState(hash, nextState);
+  const isMicroCompact = lastCompactStep?.subtype === 'microcompact_boundary';
+  const sessionId = String(payload.session_id || payload.sessionId || '');
+  const preSnap = await saveRecoveryCheckpointFromSteps(
+    payload,
+    steps,
+    transcriptPath,
+    'checkpoint-recovery',
+    'SessionStart(compact)',
+    Boolean(sessionId) || !isMicroCompact,
+    hasNewTranscriptCompact
+  );
+  const out = await buildRecallOutput(payload, {
     reason: 'post-compact',
-    prompt: lastUserText,
-    hookEventName: 'SessionStart'
+    prompt: postCompactPrompt,
+    hookEventName: 'SessionStart',
+    fallbackTask: preSnap?.task || ''
   });
+  if (!state.seenStart && Object.keys(out).length > 0) {
+    writeGateState(hash, { ...nextState, seenStart: true });
+  }
+  return out;
 }
 
 async function handleStart(payload) {
@@ -234,6 +574,8 @@ async function handleStart(payload) {
   let lastUserIdx = -1;
   let transcriptLastUserText = '';
   let lastCompactIdx = -1;
+  let lastCompactStep = null;
+  let compactCount = 0;
   let lastLoadIdx = -1;
 
   for (let i = 0; i < steps.length; i++) {
@@ -243,42 +585,76 @@ async function handleStart(payload) {
       transcriptLastUserText = extractUserText(st);
     }
     if (isCompactionStep(st)) {
+      const prevCompact = i > 0 && isCompactionStep(steps[i - 1]) ? steps[i - 1] : null;
+      if (!prevCompact || !isAdjacentCompactionPair(prevCompact, st)) {
+        compactCount++;
+      }
       lastCompactIdx = i;
+      lastCompactStep = st;
     }
     for (const call of extractToolCalls(st)) {
       if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
     }
   }
 
-  const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
-  if (payloadPrompt && isSyntheticText(payloadPrompt)) return {};
-  const lastUserText = payloadPrompt || transcriptLastUserText;
-  if (lastUserText && isSyntheticText(lastUserText)) return {};
-
   const hash = getSessionHash(payload, transcriptPath);
   const state = readGateState(hash);
+  const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
+  const isCompactCmd = recallMod?.isCompactCommandPrompt
+    ? recallMod.isCompactCommandPrompt(payloadPrompt)
+    : /^\/compact(?:\s|$)/i.test(payloadPrompt);
+  if (isCompactCmd) {
+    if (hash && (state.compactHandledAtUserIdx !== -2 || state.awaitingCompactBoundary)) {
+      writeGateState(hash, { ...state, compactHandledAtUserIdx: -2, awaitingCompactBoundary: false });
+    }
+    await handlePreCompact({ ...payload, trigger: 'manual-compact' }, 'UserPromptSubmit:/compact');
+    return {};
+  }
+
+  const lastUserText = payloadPrompt || transcriptLastUserText;
+  const isGateFollowUp = recallMod?.isGateFollowUpPrompt
+    ? (recallMod.isGateFollowUpPrompt(payloadPrompt) || (!payloadPrompt && recallMod.isGateFollowUpPrompt(lastUserText)))
+    : false;
+  if (isGateFollowUp) return {};
+
+  const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
+  const isTruncatedCompact = lastCompactIdx >= 0 && state.lastCompactIdx >= 0 && (state.lastCompactIdx >= steps.length || lastCompactIdx < state.lastCompactIdx);
+
+  // Avoid duplicate post-compact recall if SessionStart(compact) already recalled for this exact boundary/turn,
+  // while still letting compaction #2 or an explicit new context-gap user prompt trigger recall.
+  const compactChanged = Boolean(
+    lastCompactIdx > state.lastCompactIdx
+    || isTruncatedCompact
+    || (compactSig && state.lastCompactSig && compactSig !== state.lastCompactSig)
+  );
+  const handledAwaitingBoundary = Boolean(
+    state.awaitingCompactBoundary
+    && compactCount === state.compactCount + 1
+    && lastCompactIdx > state.lastCompactIdx
+  );
+  const compactAlreadyHandledBySessionStart = handledAwaitingBoundary || (
+    state.compactHandledAtUserIdx === lastUserIdx
+    && compactChanged
+    && lastCompactIdx >= lastUserIdx
+  );
+  const hasUnhandledCompact = (
+    lastCompactIdx >= 0
+    && compactChanged
+    && lastLoadIdx < lastCompactIdx
+    && !compactAlreadyHandledBySessionStart
+  );
+
+  const syntheticPrompt = (payloadPrompt && isSyntheticText(payloadPrompt)) || (!payloadPrompt && lastUserText && isSyntheticText(lastUserText));
+  if (syntheticPrompt && !hasUnhandledCompact) return {};
+
   const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
-  const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false;
+  const isContextGap = !syntheticPrompt && (recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false);
 
   const gapKey = payloadPrompt
     ? `p:${steps.length}:${crypto.createHash('sha1').update(payloadPrompt).digest('hex').slice(0, 12)}`
     : lastUserIdx >= 0
       ? `u:${lastUserIdx}`
       : '';
-
-  // Avoid duplicate post-compact recall if SessionStart(compact) already recalled for this exact boundary/turn,
-  // while still letting an explicit new context-gap user prompt fall through to context-gap recall.
-  const compactAlreadyHandledBySessionStart = (
-    state.compactHandledAtUserIdx === lastUserIdx
-    && lastCompactIdx > state.lastCompactIdx
-    && lastCompactIdx >= lastUserIdx
-  );
-  const hasUnhandledCompact = (
-    lastCompactIdx >= 0
-    && lastCompactIdx > state.lastCompactIdx
-    && lastLoadIdx < lastCompactIdx
-    && !compactAlreadyHandledBySessionStart
-  );
 
   let reason = '';
   if (hasUnhandledCompact) {
@@ -289,21 +665,30 @@ async function handleStart(payload) {
   } else if (isContextGap && gapKey && gapKey !== state.lastContextGapKey) {
     reason = 'context-gap';
   } else {
-    const nextCompactIdx = compactAlreadyHandledBySessionStart
-      ? Math.max(state.lastCompactIdx, lastCompactIdx)
+    const nextCompactIdx = compactAlreadyHandledBySessionStart && lastCompactIdx >= 0
+      ? lastCompactIdx
       : state.lastCompactIdx;
+    const nextCompactSig = compactSig || state.lastCompactSig;
+    const nextCompactCount = compactAlreadyHandledBySessionStart ? compactCount : state.compactCount;
+    const nextAwaiting = compactAlreadyHandledBySessionStart ? false : state.awaitingCompactBoundary;
     const nextCompactUserIdx = (compactAlreadyHandledBySessionStart || !isContextGap)
       ? -2
       : state.compactHandledAtUserIdx;
     const nextGapKey = !isContextGap ? '' : state.lastContextGapKey;
     if (
       nextCompactIdx !== state.lastCompactIdx
+      || nextCompactSig !== state.lastCompactSig
+      || nextCompactCount !== state.compactCount
+      || nextAwaiting !== state.awaitingCompactBoundary
       || nextCompactUserIdx !== state.compactHandledAtUserIdx
       || nextGapKey !== state.lastContextGapKey
     ) {
       writeGateState(hash, {
         ...state,
         lastCompactIdx: nextCompactIdx,
+        lastCompactSig: nextCompactSig,
+        compactCount: nextCompactCount,
+        awaitingCompactBoundary: nextAwaiting,
         compactHandledAtUserIdx: nextCompactUserIdx,
         lastContextGapKey: nextGapKey
       });
@@ -311,18 +696,46 @@ async function handleStart(payload) {
     return {};
   }
 
-  writeGateState(hash, {
-    seenStart: true,
-    lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
+  const nextState = {
+    seenStart: reason !== 'post-compact' ? true : state.seenStart,
+    lastCompactIdx: lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx,
+    lastCompactSig: compactSig || state.lastCompactSig,
+    compactCount,
+    awaitingCompactBoundary: false,
     compactHandledAtUserIdx: -2,
     lastContextGapKey: isContextGap ? gapKey : ''
-  });
+  };
+  writeGateState(hash, nextState);
 
-  return buildRecallOutput(payload, {
+  let fallbackTask = '';
+  let postPrompt = syntheticPrompt ? transcriptLastUserText : lastUserText;
+  if (reason === 'post-compact') {
+    const isMicroCompact = lastCompactStep?.subtype === 'microcompact_boundary';
+    const sessionId = String(payload.session_id || payload.sessionId || '');
+    const preSnap = await saveRecoveryCheckpointFromSteps(
+      payload,
+      steps,
+      transcriptPath,
+      'checkpoint-recovery',
+      'UserPromptSubmit:post-compact',
+      Boolean(sessionId) || !isMicroCompact
+    );
+    fallbackTask = preSnap?.task || '';
+    const postTranscriptTurn = lastUserIdx > lastCompactIdx && !isSyntheticText(transcriptLastUserText)
+      ? transcriptLastUserText
+      : '';
+    postPrompt = (!syntheticPrompt && payloadPrompt) ? payloadPrompt : postTranscriptTurn;
+  }
+  const out = await buildRecallOutput(payload, {
     reason,
-    prompt: lastUserText,
-    hookEventName: 'UserPromptSubmit'
+    prompt: postPrompt,
+    hookEventName: 'UserPromptSubmit',
+    fallbackTask
   });
+  if (!nextState.seenStart && Object.keys(out).length > 0) {
+    writeGateState(hash, { ...nextState, seenStart: true });
+  }
+  return out;
 }
 
 function extractToolResponseText(resp) {
@@ -339,11 +752,49 @@ function extractToolResponseText(resp) {
   return '';
 }
 
-function handlePost(payload) {
+async function handlePost(payload) {
   const toolName = String(payload.tool_name || payload.toolName || '');
   if (!MEMORIX_ANY_RE.test(toolName)) return {};
   const shortName = toolName.replace(/^mcp__memorix__/, '');
   const rawText = extractToolResponseText(payload.tool_response ?? payload.toolResponse ?? payload.output);
+  if (MEMORIX_REF_RE.test(toolName) && recallMod?.extractMemorixRefsFromText && recallMod?.saveCompactionCheckpoint) {
+    const refs = recallMod.extractMemorixRefsFromText(rawText, toolName);
+    if (refs.obsIds.length > 0 || refs.memorixSessionId) {
+      const transcriptPath = payload.transcript_path || payload.transcriptPath;
+      const steps = readSteps(transcriptPath);
+      let lastCompactIdx = -1;
+      for (let i = steps.length - 1; i >= 0; i--) {
+        if (isCompactionStep(steps[i])) {
+          lastCompactIdx = i;
+          break;
+        }
+      }
+      const snap = extractSessionSnapshot(steps, lastCompactIdx);
+      const hasRealNewTaskTurn = lastCompactIdx >= 0 && hasEpochRealTask(steps.slice(lastCompactIdx + 1));
+      const hasNewEpochContext = hasRealNewTaskTurn;
+      const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+      const sessionId = String(payload.session_id || payload.sessionId || '');
+      try {
+        await recallMod.saveCompactionCheckpoint({
+          cwd,
+          sessionId,
+          agent: 'claude',
+          reason: 'memorix-ref',
+          sourceEvent: 'PostToolUse',
+          task: snap.task,
+          editedFiles: snap.editedFiles,
+          tools: snap.tools,
+          assistantNotes: snap.assistantNotes,
+          commandHighlights: snap.commandHighlights,
+          savedObsIds: [...new Set([...(snap.savedObsIds || []), ...refs.obsIds])],
+          memorixSessionId: refs.memorixSessionId || snap.memorixSessionId,
+          sessionStartedAt: extractSessionStartedAt(steps, transcriptPath),
+          mergeExisting: !hasNewEpochContext,
+          preserveTask: hasNewEpochContext
+        });
+      } catch {}
+    }
+  }
   const lines = rawText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -418,11 +869,15 @@ async function main() {
     const event = getEventArg();
     const out = event === 'start'
       ? await handleStart(payload)
-      : event === 'compact'
-        ? await handleCompact(payload)
-        : event === 'post'
-          ? handlePost(payload)
-          : handleStop(payload);
+      : event === 'pre-compact'
+        ? await handlePreCompact(payload)
+        : event === 'compact'
+          ? await handleCompact(payload)
+          : event === 'post-compact'
+            ? await handlePostCompact(payload)
+            : event === 'post'
+              ? await handlePost(payload)
+              : handleStop(payload);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch {
     process.stdout.write('{}\n');

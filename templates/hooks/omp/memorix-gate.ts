@@ -1,5 +1,6 @@
 // @orca-managed-pi-extension
 // Event-driven Memorix gate extension for OMP (Oh My Pi):
+// - session_before_compact / session_shutdown: persists bounded session checkpoint before context is discarded.
 // - before_agent_start: 0ms no-op on normal turns; auto-recalls SQLite FTS5 memories ONLY on
 //   session start, post-compaction (`session_compact`), or context-gap prompts.
 // - tool_result: displays a compact UI/chat notification whenever a Memorix MCP tool completes.
@@ -9,8 +10,23 @@ interface PiContext {
   cwd?: string;
   ui?: { notify?(message: string, level?: 'info' | 'warning' | 'error'): void };
 }
-function isReadOnlyAgent(ctx?: PiContext): boolean {
-  return String(ctx?.agent?.name || '').trim().toLowerCase() === 'advisor-readonly';
+function isReadOnlyAgent(ctx?: PiContext, event?: unknown): boolean {
+  const ctxName = String(ctx?.agent?.name || '').trim().toLowerCase();
+  if (ctxName === 'advisor-readonly') return true;
+  if (event && typeof event === 'object') {
+    const rawEvAgent = (event as Record<string, unknown>).agent;
+    const evName = typeof rawEvAgent === 'object' && rawEvAgent
+      ? String((rawEvAgent as Record<string, unknown>).id || (rawEvAgent as Record<string, unknown>).name || '')
+      : String(rawEvAgent || '');
+    if (evName.trim().toLowerCase() === 'advisor-readonly') return true;
+  }
+  return false;
+}
+function isDisabledGate(ctx?: PiContext, event?: unknown): boolean {
+  return isReadOnlyAgent(ctx, event)
+    || process.env.MEMORIX_GATE_ENABLED === '0'
+    || process.env.REVIEW_GATE_READONLY === '1'
+    || process.env.REVIEW_GATE_READONLY === 'true';
 }
 interface PiInstance {
   on(event: string, handler: (event: unknown, ctx?: PiContext) => unknown): void;
@@ -19,12 +35,15 @@ interface PiInstance {
 }
 
 let recallModPromise: Promise<any> | null = null;
+let recallModCached: any = null;
 function loadRecallMod() {
   if (!recallModPromise) {
     recallModPromise = (async () => {
       for (const rel of ['../agent/hooks/memorix-recall.mjs', './memorix-recall.mjs', '../common/memorix-recall.mjs']) {
         try {
-          return await import(new URL(rel, import.meta.url).href);
+          const mod = await import(new URL(rel, import.meta.url).href);
+          recallModCached = mod;
+          return mod;
         } catch {}
       }
       return null;
@@ -33,10 +52,11 @@ function loadRecallMod() {
   return recallModPromise;
 }
 
-const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch', 'write_file', 'edit_file']);
+const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'ast_edit', 'patch', 'apply_patch', 'write_file', 'edit_file']);
 const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
+const MEMORIX_REF_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_start|session_end)$/i;
 const SYNTHETIC_PROMPT_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function extractText(raw: unknown): string {
@@ -59,32 +79,109 @@ function summarizeToolResult(raw: unknown): string {
 }
 
 export default function (pi: PiInstance) {
+  const makeSessionId = () => `omp-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`}`;
+  let sessionId = makeSessionId();
+  let sessionStartedAt = new Date().toISOString();
   let seenStart = false;
   let pendingCompact = false;
   let dirty = false;
   let blockedOnce = false;
+  let lastTask = '';
+  let lastCwd = '';
+  let editedFiles: string[] = [];
+  let usedTools: string[] = [];
+  let savedObsIds: number[] = [];
+  let memorixSessionId = '';
+  let lastCheckpointAt = 0;
 
-  pi.on('session_start', () => {
+  void loadRecallMod();
+
+  const flushCheckpoint = async (reason: string, sourceEvent: string, ctx?: PiContext) => {
+    lastCheckpointAt = Date.now();
+    const snapSessionId = sessionId;
+    const snapCwd = ctx?.cwd || lastCwd || process.cwd();
+    const snapTask = lastTask;
+    const snapFiles = [...editedFiles];
+    const snapTools = [...usedTools];
+    const snapObsIds = [...savedObsIds];
+    const snapMemorixSessionId = memorixSessionId;
+    const snapStartedAt = sessionStartedAt;
+    const recallMod = recallModCached || (await loadRecallMod());
+    if (!recallMod?.saveCompactionCheckpoint) return;
+    await recallMod.saveCompactionCheckpoint({
+      cwd: snapCwd,
+      sessionId: snapSessionId,
+      agent: 'omp',
+      reason,
+      sourceEvent,
+      task: snapTask,
+      editedFiles: snapFiles,
+      tools: snapTools,
+      savedObsIds: snapObsIds,
+      memorixSessionId: snapMemorixSessionId,
+      sessionStartedAt: snapStartedAt,
+      mergeExisting: true,
+      preserveTask: true
+    });
+  };
+
+  pi.on('session_start', (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event)) return;
+    sessionId = makeSessionId();
+    sessionStartedAt = new Date().toISOString();
     seenStart = false;
     pendingCompact = false;
     dirty = false;
     blockedOnce = false;
+    lastTask = '';
+    lastCwd = ctx?.cwd || '';
+    editedFiles = [];
+    usedTools = [];
+    savedObsIds = [];
+    memorixSessionId = '';
+    lastCheckpointAt = 0;
   });
 
-  pi.on('session_compact', () => {
+  pi.on('session_before_compact', async (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event)) return;
+    await flushCheckpoint('pre-compact', 'omp.session_before_compact', ctx);
+  });
+
+  pi.on('session_shutdown', async (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event) || !dirty) return;
+    await flushCheckpoint('session-shutdown', 'omp.session_shutdown', ctx);
+  });
+
+  pi.on('session_compact', (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event)) return;
     pendingCompact = true;
+    editedFiles = [];
+    usedTools = [];
   });
 
   pi.on('before_agent_start', async (event: unknown, ctx?: PiContext) => {
-    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') return;
+    if (isDisabledGate(ctx, event)) return;
     const obj = (event && typeof event === 'object' ? event : {}) as Record<string, unknown>;
+    if (ctx?.cwd || typeof obj.cwd === 'string') lastCwd = ctx?.cwd || (obj.cwd as string) || lastCwd;
     const prompt = typeof obj.prompt === 'string' ? obj.prompt : extractText(obj.message ?? obj.input);
     const recallMod = await loadRecallMod();
-    if (prompt && (recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(prompt) : SYNTHETIC_PROMPT_RE.test(prompt.trim()))) {
+    const isGateFollowUp = recallMod?.isGateFollowUpPrompt
+      ? recallMod.isGateFollowUpPrompt(prompt)
+      : /^(?:Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\])/i.test(String(prompt || '').trim());
+    if (isGateFollowUp) return;
+
+    const isSynth = Boolean(prompt && (recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(prompt) : SYNTHETIC_PROMPT_RE.test(prompt.trim())));
+    if (isSynth && !pendingCompact) {
       return;
     }
     const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(prompt) : false;
-    const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(prompt) : false;
+    const isContinuation = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(prompt) : false;
+    const isContextGap = !isSynth && (recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(prompt) : false);
+    const priorTask = lastTask;
+    const trimmedPrompt = String(prompt || '').trim();
+    if (trimmedPrompt && !isSynth && !isTrivial && !isContinuation && !recallMod?.isCompactCommandPrompt?.(trimmedPrompt)) {
+      lastTask = trimmedPrompt;
+    }
 
     let reason = '';
     if (pendingCompact) {
@@ -99,20 +196,39 @@ export default function (pi: PiInstance) {
       return;
     }
 
-    seenStart = true;
-    const cwd = ctx?.cwd || (typeof obj.cwd === 'string' ? obj.cwd : '') || process.cwd();
+    const cwd = ctx?.cwd || (typeof obj.cwd === 'string' ? obj.cwd : '') || lastCwd || process.cwd();
     let content = '';
+    let recalled: any = null;
     if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
+      const isEmptyOrCompactPrompt = !trimmedPrompt || Boolean(recallMod?.isCompactCommandPrompt?.(prompt));
+      const compactGuidance = recallMod?.isCompactCommandPrompt?.(prompt)
+        ? (recallMod?.extractCompactGuidance?.(prompt) || '')
+        : '';
+      const isWeakPostPrompt = isSynth || isEmptyOrCompactPrompt || isTrivial || isContinuation;
+      const effectivePrompt = reason === 'post-compact'
+        ? (isWeakPostPrompt ? compactGuidance : trimmedPrompt)
+        : (isSynth ? priorTask : prompt);
       try {
-        const recalled = await recallMod.recallProjectMemories({ cwd, prompt, reason });
+        recalled = await recallMod.recallProjectMemories({
+          cwd,
+          prompt: effectivePrompt,
+          fallbackTask: reason === 'post-compact' ? priorTask : '',
+          reason,
+          sessionId,
+          agent: 'omp'
+        });
         if (recalled?.ok && recalled.text) content = recalled.text;
       } catch {}
     }
     if (!content) {
+      if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
+        return;
+      }
       content = recallMod?.buildFallbackReminder
         ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
         : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
     }
+    seenStart = true;
     return {
       message: {
         customType: 'memorix-gate',
@@ -122,11 +238,12 @@ export default function (pi: PiInstance) {
     };
   });
 
-  pi.on('tool_call', (event: unknown) => {
-    if (!event || typeof event !== 'object') return;
+  pi.on('tool_call', (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event) || !event || typeof event !== 'object') return;
     const obj = event as Record<string, unknown>;
     const tool = String(obj.toolName || obj.name || '').toLowerCase();
     if (!tool) return;
+    if (!usedTools.includes(tool)) usedTools.push(tool);
     if (MEMORIX_LOAD_RE.test(tool)) {
       seenStart = true;
       pendingCompact = false;
@@ -140,11 +257,47 @@ export default function (pi: PiInstance) {
     if (EDIT_TOOLS.has(tool)) {
       dirty = true;
       blockedOnce = false;
+      const inp = (obj.input && typeof obj.input === 'object' ? obj.input : {}) as Record<string, unknown>;
+      const paths = [];
+      for (const k of ['file_path', 'filePath', 'path', 'file']) {
+        if (typeof inp[k] === 'string' && String(inp[k]).trim()) paths.push(String(inp[k]).trim());
+      }
+      for (const listKey of ['edits', 'files']) {
+        if (Array.isArray(inp[listKey])) {
+          for (const item of inp[listKey] as unknown[]) {
+            if (typeof item === 'string' && item.trim()) paths.push(item.trim());
+            else if (item && typeof item === 'object') {
+              const rec = item as Record<string, unknown>;
+              for (const k of ['file_path', 'filePath', 'path', 'file']) {
+                if (typeof rec[k] === 'string' && String(rec[k]).trim()) paths.push(String(rec[k]).trim());
+              }
+            }
+          }
+        }
+      }
+      for (const patchKey of ['patchText', 'patch']) {
+        if (typeof inp[patchKey] === 'string') {
+          for (const m of String(inp[patchKey]).matchAll(/^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move to):\s+(.+)$/gm)) {
+            if (m[1] && m[1].trim()) paths.push(m[1].trim());
+          }
+        }
+      }
+      let addedFile = false;
+      for (const fp of paths) {
+        if (fp && !editedFiles.includes(fp)) {
+          editedFiles.push(fp);
+          addedFile = true;
+        }
+      }
+      if (addedFile || (Date.now() - lastCheckpointAt) >= 45_000) {
+        lastCheckpointAt = Date.now();
+        void flushCheckpoint('in-flight-checkpoint', 'omp.tool_call', ctx).catch(() => {});
+      }
     }
   });
 
-  pi.on('tool_result', (event: unknown, ctx?: PiContext) => {
-    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true' || !event || typeof event !== 'object') return;
+  pi.on('tool_result', async (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event) || !event || typeof event !== 'object') return;
     const obj = event as Record<string, unknown>;
     const tool = String(obj.toolName || obj.name || '');
     if (!MEMORIX_ANY_RE.test(tool.toLowerCase())) return;
@@ -156,10 +309,31 @@ export default function (pi: PiInstance) {
     } else {
       ctx?.ui?.notify?.(msg, 'info');
     }
+    if (MEMORIX_REF_RE.test(tool)) {
+      const rawOut = extractText(obj.content ?? obj.result ?? obj.output);
+      const recallMod = recallModCached || (await loadRecallMod());
+      if (recallMod?.extractMemorixRefsFromText) {
+        const refs = recallMod.extractMemorixRefsFromText(rawOut, tool);
+        let capturedRef = false;
+        for (const idNum of refs.obsIds) {
+          if (!savedObsIds.includes(idNum)) {
+            savedObsIds.push(idNum);
+            capturedRef = true;
+          }
+        }
+        if (refs.memorixSessionId && refs.memorixSessionId !== memorixSessionId) {
+          memorixSessionId = refs.memorixSessionId;
+          capturedRef = true;
+        }
+        if (capturedRef) {
+          await flushCheckpoint('memorix-ref', 'omp.tool_result', ctx).catch(() => {});
+        }
+      }
+    }
   });
 
-  pi.on('agent_end', (_event: unknown, ctx?: PiContext) => {
-    if (isReadOnlyAgent(ctx) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true' || !dirty) return;
+  pi.on('agent_end', (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event) || !dirty) return;
     if (blockedOnce) {
       dirty = false;
       blockedOnce = false;

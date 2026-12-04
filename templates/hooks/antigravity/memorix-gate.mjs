@@ -31,7 +31,9 @@ const EDIT_TOOLS = new Set([
 
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
+const MEMORIX_REF_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_start|session_end)$/i;
 const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
+const CHECKPOINT_DEBOUNCE_MS = 45_000;
 
 function getEventArg() {
   const idx = process.argv.indexOf('--event');
@@ -85,9 +87,190 @@ function isRealUserTurnStart(step) {
 
 function isCompactionStep(step) {
   if (!step) return false;
-  if (step.type === 'CHECKPOINT') return true;
-  if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string' && /# Resuming from a compaction/i.test(step.content)) return true;
+  if (step.type === 'CHECKPOINT' || step.type === 'CONTEXT_SUMMARY' || step.isCompactSummary === true) return true;
+  if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string' && /(?:# Resuming from a compaction|<CONTEXT_SUMMARY>)/i.test(step.content)) return true;
   return false;
+}
+
+function getStepCompactSignature(step, idx) {
+  if (!step) return '';
+  if (recallMod?.getCompactionFingerprint) return recallMod.getCompactionFingerprint(step, idx);
+  const raw = typeof step.content === 'string' ? step.content.slice(0, 120) : '';
+  return `${step.step_index ?? idx}:${step.created_at ?? ''}:${raw}`;
+}
+
+function extractEditedFileFromArgs(rawArgs) {
+  if (!rawArgs || typeof rawArgs !== 'object') return '';
+  for (const key of ['Path', 'TargetFile', 'file_path', 'filePath', 'path']) {
+    const val = rawArgs[key];
+    if (typeof val === 'string') {
+      const cleaned = unquoteArg(val).trim();
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function extractAssistantText(step) {
+  if (!step || step.type !== 'PLANNER_RESPONSE') return '';
+  if (typeof step.content === 'string') return step.content.trim();
+  if (Array.isArray(step.content)) {
+    return step.content
+      .map((p) => (typeof p === 'string' ? p : p?.text || ''))
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+  }
+  return '';
+}
+
+function extractSessionStartedAt(steps, transcriptPath) {
+  for (const st of steps) {
+    if (!st) continue;
+    const rawTs = st.created_at || st.timestamp;
+    if (typeof rawTs === 'string' && rawTs.trim()) {
+      const ms = Date.parse(rawTs);
+      if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    }
+  }
+  if (transcriptPath && fs.existsSync(transcriptPath)) {
+    try {
+      const st = fs.statSync(transcriptPath);
+      const ms = Number.isFinite(st.birthtimeMs) && st.birthtimeMs > 0 ? st.birthtimeMs : st.mtimeMs;
+      if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString();
+    } catch {}
+  }
+  return '';
+}
+
+function findToolResponseRaw(steps, plannerIdx, toolPos) {
+  let seenGeneric = 0;
+  for (let j = plannerIdx + 1; j < steps.length; j++) {
+    const st = steps[j];
+    if (!st) continue;
+    if (st.type === 'PLANNER_RESPONSE' || st.type === 'USER_INPUT') break;
+    if (st.type === 'GENERIC') {
+      if (seenGeneric === toolPos) return typeof st.content === 'string' ? st.content : '';
+      seenGeneric += 1;
+    }
+  }
+  return '';
+}
+
+function extractSessionSnapshot(steps, afterIdx = -1) {
+  let lastRealTask = '';
+  const editedFiles = [];
+  const tools = [];
+  const commandHighlights = [];
+  const assistantNotes = [];
+  const savedObsIds = [];
+  let memorixSessionId = '';
+  let seq = 0;
+  let lastEditSeq = -1;
+  let lastSaveSeq = -1;
+
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    if (!st) continue;
+    if (isRealUserTurnStart(st)) {
+      const txt = extractUserText(st);
+      const isCmd = recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(txt) : /^\/compact\b/i.test(txt);
+      const isTriv = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(txt) : false;
+      const isCont = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(txt) : false;
+      if (txt && !isCmd && !isTriv && !isCont) lastRealTask = txt;
+    }
+    const calls = extractToolCalls(st);
+    if (recallMod?.extractMemorixRefsFromText) {
+      for (let pos = 0; pos < calls.length; pos++) {
+        const call = calls[pos];
+        if (!call.isMemorix || !MEMORIX_REF_RE.test(call.name)) continue;
+        const rawResp = findToolResponseRaw(steps, i, pos);
+        if (rawResp) {
+          const refs = recallMod.extractMemorixRefsFromText(rawResp, call.name);
+          for (const idNum of refs.obsIds) {
+            if (!savedObsIds.includes(idNum)) savedObsIds.push(idNum);
+          }
+          if (refs.memorixSessionId) memorixSessionId = refs.memorixSessionId;
+        }
+      }
+    }
+    if (i <= afterIdx) continue;
+    const note = extractAssistantText(st);
+    if (note && note.length >= 20) assistantNotes.push(note);
+    for (const call of calls) {
+      seq += 1;
+      if (call.name) tools.push(call.name);
+      if (EDIT_TOOLS.has(call.name)) {
+        lastEditSeq = seq;
+        const fp = extractEditedFileFromArgs(call.args);
+        if (fp) editedFiles.push(fp);
+      }
+      if (/^(?:run_command|bash|powershell)$/i.test(call.name)) {
+        const cmd = unquoteArg(String(call.args?.CommandLine || call.args?.command || call.args?.cmd || ''));
+        if (cmd) commandHighlights.push(cmd);
+      }
+      if (MEMORIX_SAVE_RE.test(call.name) || isCliMemorixSave(call)) {
+        lastSaveSeq = seq;
+      }
+    }
+  }
+
+  return {
+    task: lastRealTask,
+    editedFiles: [...new Set(editedFiles)],
+    tools: [...new Set(tools)],
+    commandHighlights: [...new Set(commandHighlights)],
+    assistantNotes: assistantNotes.slice(-3),
+    savedObsIds,
+    memorixSessionId,
+    lastEditSeq,
+    lastSaveSeq,
+    hasUnsavedEdits: lastEditSeq > lastSaveSeq
+  };
+}
+
+function hasSnapshotActivity(snap) {
+  return Boolean(
+    snap
+    && (snap.editedFiles.length > 0
+      || snap.tools.length > 0
+      || snap.commandHighlights.length > 0
+      || snap.assistantNotes.length > 0)
+  );
+}
+
+function hasEpochRealTask(epochSteps) {
+  for (const st of epochSteps || []) {
+    if (!st || !isRealUserTurnStart(st)) continue;
+    const txt = extractUserText(st);
+    if (!txt) continue;
+    const isCmd = recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(txt) : /^\/compact\b/i.test(txt);
+    const isTriv = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(txt) : false;
+    const isCont = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(txt) : false;
+    const isSynth = recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(txt) : SYNTHETIC_USER_PREFIX_RE.test(txt);
+    if (!isCmd && !isTriv && !isCont && !isSynth) return true;
+  }
+  return false;
+}
+
+function extractPreCompactSnapshot(steps, { beforeLatestCompact = false } = {}) {
+  let endBoundary = steps.length;
+  if (beforeLatestCompact) {
+    for (let j = steps.length - 1; j >= 0; j--) {
+      if (isCompactionStep(steps[j])) {
+        endBoundary = j;
+        break;
+      }
+    }
+  }
+  for (let i = endBoundary - 1; i >= 0; i--) {
+    if (isCompactionStep(steps[i])) {
+      const snap = extractSessionSnapshot(steps.slice(0, endBoundary), i);
+      if (hasSnapshotActivity(snap) || hasEpochRealTask(steps.slice(i + 1, endBoundary))) return snap;
+      endBoundary = i;
+    }
+  }
+  return extractSessionSnapshot(steps.slice(0, endBoundary), -1);
 }
 
 function getCurrentTurn(steps) {
@@ -151,6 +334,7 @@ function readGateState(hash) {
     return {
       seenStart: false,
       lastCompactIdx: -1,
+      lastCompactSig: '',
       lastContextGapUserIdx: -2,
       lastContextGapPromptHash: '',
       lastContextGapPendingFlush: false
@@ -164,6 +348,7 @@ function readGateState(hash) {
       return {
         seenStart: Boolean(parsed?.seenStart),
         lastCompactIdx: Number.isInteger(parsed?.lastCompactIdx) ? parsed.lastCompactIdx : -1,
+        lastCompactSig: typeof parsed?.lastCompactSig === 'string' ? parsed.lastCompactSig : '',
         lastContextGapUserIdx: Number.isInteger(parsed?.lastContextGapUserIdx) ? parsed.lastContextGapUserIdx : -2,
         lastContextGapPromptHash: typeof parsed?.lastContextGapPromptHash === 'string' ? parsed.lastContextGapPromptHash : '',
         lastContextGapPendingFlush: Boolean(parsed?.lastContextGapPendingFlush)
@@ -173,6 +358,7 @@ function readGateState(hash) {
   return {
     seenStart: fs.existsSync(legacyMarker),
     lastCompactIdx: -1,
+    lastCompactSig: '',
     lastContextGapUserIdx: -2,
     lastContextGapPromptHash: '',
     lastContextGapPendingFlush: false
@@ -208,7 +394,7 @@ function findToolResponseLines(steps, plannerIdx, toolPos) {
   return [];
 }
 
-function handlePost(payload) {
+async function handlePost(payload) {
   const transcriptPath = payload.transcriptPath || payload.transcript_path;
   const steps = readSteps(transcriptPath);
   if (steps.length === 0) return {};
@@ -233,17 +419,120 @@ function handlePost(payload) {
     try { fs.writeFileSync(cursorFile, String(steps.length), 'utf8'); } catch {}
   }
 
+  // In-flight bounded checkpoint capture so auto-compact mid-turn never discards unsaved edits/progress.
+  if (recallMod?.saveCompactionCheckpoint) {
+    let lastCompactIdx = -1;
+    let lastCompactStep = null;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (isCompactionStep(steps[i])) {
+        lastCompactIdx = i;
+        lastCompactStep = steps[i];
+        break;
+      }
+    }
+    const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
+    const snap = extractSessionSnapshot(steps, lastCompactIdx);
+    if (snap.hasUnsavedEdits && snap.lastEditSeq > 0) {
+      const ckptMetaPath = hash ? path.join(os.tmpdir(), `memorix-gate-ckpt-${hash}.json`) : '';
+      let prevMeta = { lastEditSeq: -1, lastFilesSig: '', lastAt: 0, lastCompactIdx: -1, lastCompactSig: '' };
+      if (ckptMetaPath && fs.existsSync(ckptMetaPath)) {
+        try { prevMeta = JSON.parse(fs.readFileSync(ckptMetaPath, 'utf8')) || prevMeta; } catch {}
+      }
+      const compactionReset = lastCompactIdx !== (prevMeta.lastCompactIdx ?? -1)
+        || (compactSig && prevMeta.lastCompactSig && compactSig !== prevMeta.lastCompactSig)
+        || snap.lastEditSeq < (prevMeta.lastEditSeq ?? -1);
+      if (compactionReset) {
+        prevMeta = { lastEditSeq: -1, lastFilesSig: '', lastAt: 0, lastCompactIdx, lastCompactSig: compactSig };
+      }
+      const filesSig = snap.editedFiles.join('|');
+      const now = Date.now();
+      const shouldFlush = snap.lastEditSeq > prevMeta.lastEditSeq
+        && (filesSig !== prevMeta.lastFilesSig || (now - (prevMeta.lastAt || 0)) >= CHECKPOINT_DEBOUNCE_MS);
+      if (shouldFlush) {
+        const hasNewTaskInEpoch = lastCompactIdx >= 0 && hasEpochRealTask(steps.slice(lastCompactIdx + 1));
+        const resetForNewTask = compactionReset && hasNewTaskInEpoch;
+        const sessionId = String(payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || '');
+        const cwd = resolvePayloadCwd(payload, snap.editedFiles);
+        await recallMod.saveCompactionCheckpoint({
+          cwd,
+          sessionId,
+          agent: 'antigravity',
+          reason: 'in-flight-checkpoint',
+          sourceEvent: 'PostInvocation',
+          task: snap.task,
+          editedFiles: snap.editedFiles,
+          tools: snap.tools,
+          assistantNotes: snap.assistantNotes,
+          commandHighlights: snap.commandHighlights,
+          savedObsIds: snap.savedObsIds,
+          memorixSessionId: snap.memorixSessionId,
+          sessionStartedAt: extractSessionStartedAt(steps, transcriptPath),
+          mergeExisting: !resetForNewTask,
+          preserveTask: compactionReset
+        });
+        if (ckptMetaPath) {
+          try {
+            fs.writeFileSync(ckptMetaPath, JSON.stringify({
+              lastEditSeq: snap.lastEditSeq,
+              lastFilesSig: filesSig,
+              lastAt: now,
+              lastCompactIdx,
+              lastCompactSig: compactSig
+            }), 'utf8');
+          } catch {}
+        }
+      }
+    }
+  }
+
   const entries = [];
+  let turnHasMemorixRef = false;
   for (let i = startIdx; i < steps.length; i++) {
     const calls = extractToolCalls(steps[i]);
     for (let pos = 0; pos < calls.length; pos++) {
       const call = calls[pos];
       if (!call.isMemorix) continue;
+      if (MEMORIX_REF_RE.test(call.name)) turnHasMemorixRef = true;
       const respLines = findToolResponseLines(steps, i, pos);
       const shortName = call.name.replace(/^mcp_memorix_/, '');
       const header = `> **Memorix** \`${shortName}\``;
       const body = respLines.length > 0 ? respLines.map((l) => `> ${l}`).join('\n') : '> *(executed)*';
       entries.push(`${header}\n${body}`);
+    }
+  }
+  if (turnHasMemorixRef && recallMod?.saveCompactionCheckpoint) {
+    let lastCompactIdx = -1;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (isCompactionStep(steps[i])) {
+        lastCompactIdx = i;
+        break;
+      }
+    }
+    const fullSnap = extractSessionSnapshot(steps, lastCompactIdx);
+    const hasRealNewTaskTurn = lastCompactIdx >= 0 && hasEpochRealTask(steps.slice(lastCompactIdx + 1));
+    const hasNewEpochContext = hasRealNewTaskTurn;
+    if (fullSnap.savedObsIds.length > 0 || fullSnap.memorixSessionId) {
+      const sessionId = String(payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || '');
+      const cwd = resolvePayloadCwd(payload, fullSnap.editedFiles);
+      try {
+        await recallMod.saveCompactionCheckpoint({
+          cwd,
+          sessionId,
+          agent: 'antigravity',
+          reason: 'memorix-ref',
+          sourceEvent: 'PostInvocation',
+          task: fullSnap.task,
+          editedFiles: fullSnap.editedFiles,
+          tools: fullSnap.tools,
+          assistantNotes: fullSnap.assistantNotes,
+          commandHighlights: fullSnap.commandHighlights,
+          savedObsIds: fullSnap.savedObsIds,
+          memorixSessionId: fullSnap.memorixSessionId,
+          sessionStartedAt: extractSessionStartedAt(steps, transcriptPath),
+          mergeExisting: !hasNewEpochContext,
+          preserveTask: hasNewEpochContext
+        });
+      } catch {}
     }
   }
 
@@ -265,12 +554,25 @@ function getFallbackStartText(reason) {
   return '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh; nếu chạy trên Antigravity App và báo lỗi chưa nhận diện được git project/workspace root, gọi `memorix_session_start({ projectRoot: "<workspace>" })` trước).';
 }
 
-function resolvePayloadCwd(payload) {
+function resolvePayloadCwd(payload, editedFiles = []) {
   if (typeof payload.cwd === 'string' && payload.cwd.trim()) return payload.cwd.trim();
   if (typeof payload.workspaceRoot === 'string' && payload.workspaceRoot.trim()) return payload.workspaceRoot.trim();
   if (typeof payload.projectRoot === 'string' && payload.projectRoot.trim()) return payload.projectRoot.trim();
   if (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' && payload.workspacePaths[0].trim()) {
     return payload.workspacePaths[0].trim();
+  }
+  for (let i = editedFiles.length - 1; i >= 0; i--) {
+    const fp = editedFiles[i];
+    if (fp && path.isAbsolute(fp)) {
+      let cur = path.dirname(fp);
+      for (let d = 0; d < 10; d++) {
+        if (fs.existsSync(path.join(cur, '.git'))) return cur;
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+      if (fs.existsSync(path.dirname(fp))) return path.dirname(fp);
+    }
   }
   return process.cwd();
 }
@@ -283,6 +585,7 @@ async function handleStart(payload) {
   const realUserTurnIndices = [];
   let transcriptLastUserText = '';
   let lastCompactIdx = -1;
+  let lastCompactStep = null;
   let lastLoadIdx = -1;
 
   for (let i = 0; i < steps.length; i++) {
@@ -294,6 +597,7 @@ async function handleStart(payload) {
     }
     if (isCompactionStep(st)) {
       lastCompactIdx = i;
+      lastCompactStep = st;
     }
     for (const call of extractToolCalls(st)) {
       if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
@@ -304,17 +608,75 @@ async function handleStart(payload) {
   const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
   const cleanPayloadPrompt = cleanText(payloadPrompt);
   const cleanTranscriptPrompt = cleanText(transcriptLastUserText);
-  const hasFreshPayloadPrompt = Boolean(cleanPayloadPrompt && cleanPayloadPrompt !== cleanTranscriptPrompt);
+  const tailStepAfterUser = lastUserIdx >= 0 && lastUserIdx < steps.length - 1 ? steps[steps.length - 1] : null;
+  const lastUserTurnEnded = Boolean(
+    cleanPayloadPrompt
+    && tailStepAfterUser
+    && tailStepAfterUser.type === 'PLANNER_RESPONSE'
+    && extractToolCalls(tailStepAfterUser).length === 0
+  );
+  const hasFreshPayloadPrompt = Boolean(cleanPayloadPrompt && (cleanPayloadPrompt !== cleanTranscriptPrompt || lastUserTurnEnded));
   const lastUserText = payloadPrompt || transcriptLastUserText;
   const cleanCurrentPrompt = hasFreshPayloadPrompt ? cleanPayloadPrompt : (cleanTranscriptPrompt || cleanPayloadPrompt);
 
-  const isSynthetic = recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(lastUserText) : SYNTHETIC_USER_PREFIX_RE.test(lastUserText);
-  if (isSynthetic) return {};
-
+  const sessionId = String(payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || '');
   const hash = getSessionHash(payload, transcriptPath);
   const state = readGateState(hash);
+  const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
+  const isTruncatedCompact = lastCompactIdx >= 0 && state.lastCompactIdx >= 0 && (state.lastCompactIdx >= steps.length || lastCompactIdx < state.lastCompactIdx);
+  const compactChanged = Boolean(
+    lastCompactIdx > state.lastCompactIdx
+    || isTruncatedCompact
+    || (compactSig && state.lastCompactSig && compactSig !== state.lastCompactSig)
+  );
+  const hasUnhandledCompact = Boolean(
+    lastCompactIdx >= 0
+    && lastLoadIdx < lastCompactIdx
+    && compactChanged
+  );
+
+  const isCompactText = (val) => Boolean(
+    val && (recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(val) : /^\/compact(?:\s|$)/i.test(cleanText(val)))
+  );
+  const isFreshCompactCommand = isCompactText(payloadPrompt)
+    || (!payloadPrompt && lastUserIdx > lastCompactIdx && isCompactText(transcriptLastUserText));
+  if (!hasUnhandledCompact && isFreshCompactCommand && recallMod?.saveCompactionCheckpoint) {
+    const snap = extractPreCompactSnapshot(steps);
+    const guidance = recallMod?.extractCompactGuidance ? recallMod.extractCompactGuidance(lastUserText) : '';
+    if (snap.task || guidance || hasSnapshotActivity(snap) || snap.savedObsIds.length > 0 || snap.memorixSessionId) {
+      const cwd = resolvePayloadCwd(payload, snap.editedFiles);
+      await recallMod.saveCompactionCheckpoint({
+        cwd,
+        sessionId,
+        agent: 'antigravity',
+        reason: 'manual-compact',
+        sourceEvent: 'PreInvocation:/compact',
+        task: snap.task,
+        compactGuidance: guidance,
+        editedFiles: snap.editedFiles,
+        tools: snap.tools,
+        assistantNotes: snap.assistantNotes,
+        commandHighlights: snap.commandHighlights,
+        savedObsIds: snap.savedObsIds,
+        memorixSessionId: snap.memorixSessionId,
+        sessionStartedAt: extractSessionStartedAt(steps, transcriptPath),
+        mergeExisting: Boolean(sessionId) || !hasSnapshotActivity(snap),
+        preserveTask: true
+      });
+    }
+    return {};
+  }
+
+  const isGateFollowUp = recallMod?.isGateFollowUpPrompt
+    ? recallMod.isGateFollowUpPrompt(lastUserText)
+    : /^(?:Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\])/i.test(lastUserText);
+  if (isGateFollowUp) return {};
+
+  const isSynthetic = recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(lastUserText) : SYNTHETIC_USER_PREFIX_RE.test(lastUserText);
+  if (isSynthetic && !hasUnhandledCompact) return {};
+
   const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
-  const isContextGap = recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false;
+  const isContextGap = !isSynthetic && (recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false);
 
   const promptHash = cleanCurrentPrompt
     ? crypto.createHash('sha1').update(cleanCurrentPrompt).digest('hex').slice(0, 12)
@@ -330,6 +692,7 @@ async function handleStart(payload) {
     && promptHash
     && promptHash === state.lastContextGapPromptHash
     && realUserTurnsAfterLastGap <= 1
+    && !lastUserTurnEnded
   );
   const sameFlushedGap = Boolean(
     isContextGap
@@ -342,7 +705,7 @@ async function handleStart(payload) {
   const alreadyHandledGap = samePendingGap || sameFlushedGap;
 
   let reason = '';
-  if (lastCompactIdx >= 0 && lastCompactIdx > state.lastCompactIdx && lastLoadIdx < lastCompactIdx) {
+  if (hasUnhandledCompact) {
     reason = 'post-compact';
   } else if (!state.seenStart && lastLoadIdx === -1) {
     if (isTrivial) return {};
@@ -350,16 +713,22 @@ async function handleStart(payload) {
   } else if (isContextGap && promptHash && !alreadyHandledGap && !alreadyLoadedThisTurn) {
     reason = 'context-gap';
   } else {
+    const needsSigBackfill = Boolean(compactSig && !state.lastCompactSig && lastCompactIdx === state.lastCompactIdx);
+    const nextCompactIdx = lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx;
     if (samePendingGap && !hasFreshPayloadPrompt && lastUserIdx >= 0) {
       // Transition pre-flush payload dedup lock to the flushed USER_INPUT transcript index
       writeGateState(hash, {
         ...state,
+        lastCompactIdx: nextCompactIdx,
+        lastCompactSig: compactSig || state.lastCompactSig,
         lastContextGapUserIdx: lastUserIdx,
         lastContextGapPendingFlush: false
       });
-    } else if (!isContextGap && (state.lastContextGapPromptHash || state.lastContextGapPendingFlush)) {
+    } else if (!isContextGap && (state.lastContextGapPromptHash || state.lastContextGapPendingFlush || needsSigBackfill || isTruncatedCompact)) {
       writeGateState(hash, {
         ...state,
+        lastCompactIdx: nextCompactIdx,
+        lastCompactSig: compactSig || state.lastCompactSig,
         lastContextGapUserIdx: -2,
         lastContextGapPromptHash: '',
         lastContextGapPendingFlush: false
@@ -369,20 +738,72 @@ async function handleStart(payload) {
   }
 
   const nextState = {
-    seenStart: true,
-    lastCompactIdx: Math.max(state.lastCompactIdx, lastCompactIdx),
+    seenStart: reason !== 'post-compact' ? true : state.seenStart,
+    lastCompactIdx: lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx,
+    lastCompactSig: compactSig || state.lastCompactSig,
     lastContextGapUserIdx: isContextGap ? lastUserIdx : -2,
     lastContextGapPromptHash: isContextGap ? promptHash : '',
     lastContextGapPendingFlush: Boolean(isContextGap && hasFreshPayloadPrompt)
   };
   writeGateState(hash, nextState);
 
-  const cwd = resolvePayloadCwd(payload);
+  const snapForCwd = extractSessionSnapshot(steps, -1);
+  const cwd = resolvePayloadCwd(payload, snapForCwd.editedFiles);
+  const preSnap = reason === 'post-compact' ? extractPreCompactSnapshot(steps, { beforeLatestCompact: true }) : null;
+  const preSnapTask = preSnap?.task || '';
+  if (reason === 'post-compact' && recallMod?.saveCompactionCheckpoint && preSnap) {
+    if (preSnap.task || hasSnapshotActivity(preSnap) || preSnap.savedObsIds.length > 0 || preSnap.memorixSessionId) {
+      try {
+        await recallMod.saveCompactionCheckpoint({
+          cwd,
+          sessionId,
+          agent: 'antigravity',
+          reason: 'checkpoint-recovery',
+          sourceEvent: 'PreInvocation:CHECKPOINT',
+          task: preSnap.task,
+          editedFiles: preSnap.editedFiles,
+          tools: preSnap.tools,
+          assistantNotes: preSnap.assistantNotes,
+          commandHighlights: preSnap.commandHighlights,
+          savedObsIds: preSnap.savedObsIds,
+          memorixSessionId: preSnap.memorixSessionId,
+          sessionStartedAt: extractSessionStartedAt(steps, transcriptPath),
+          mergeExisting: Boolean(sessionId) || !hasSnapshotActivity(preSnap),
+          preserveTask: true
+        });
+      } catch {}
+    }
+  }
+  const compactGuidance = isCompactText(lastUserText)
+    ? (recallMod?.extractCompactGuidance ? recallMod.extractCompactGuidance(lastUserText) : '')
+    : '';
+  const isContPrompt = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(lastUserText) : false;
+  const hasPostCompactTranscriptTurn = lastUserIdx > lastCompactIdx;
+  const freshPostCompactTranscriptPrompt = (
+    hasPostCompactTranscriptTurn
+    && cleanTranscriptPrompt
+    && !isCompactText(cleanTranscriptPrompt)
+    && !recallMod?.isContinuationPrompt?.(cleanTranscriptPrompt)
+    && !recallMod?.isTrivialPrompt?.(cleanTranscriptPrompt)
+    && !recallMod?.isSyntheticPrompt?.(cleanTranscriptPrompt)
+  ) ? cleanTranscriptPrompt : '';
+  const isWeakPostPrompt = isSynthetic || isCompactText(lastUserText) || isTrivial || isContPrompt;
+  const recallPrompt = reason === 'post-compact'
+    ? (compactGuidance || (!isWeakPostPrompt && (hasFreshPayloadPrompt || hasPostCompactTranscriptTurn) ? cleanCurrentPrompt : freshPostCompactTranscriptPrompt))
+    : lastUserText;
+  const recallFallbackTask = reason === 'post-compact' ? preSnapTask : '';
   let messageText = '';
   let recalled = null;
   if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
     try {
-      recalled = await recallMod.recallProjectMemories({ cwd, prompt: lastUserText, reason });
+      recalled = await recallMod.recallProjectMemories({
+        cwd,
+        prompt: recallPrompt,
+        fallbackTask: recallFallbackTask,
+        reason,
+        sessionId,
+        agent: 'antigravity'
+      });
       if (recalled?.ok && recalled.text) {
         messageText = recalled.text;
       }
@@ -390,14 +811,22 @@ async function handleStart(payload) {
   }
 
   if (!messageText) {
+    if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
+      return {};
+    }
     messageText = getFallbackStartText(reason);
+  }
+  if (!nextState.seenStart) {
+    writeGateState(hash, { ...nextState, seenStart: true });
   }
 
   const useLegacyUserMarkdown = process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === '1' || process.env.MEMORIX_GATE_AGY_USER_MARKDOWN === 'true';
   const count = recalled?.totalCount ?? ((recalled?.matchedCount || 0) + (recalled?.recentCount || 0) + (recalled?.profileCount || 0));
   const legacyBanner = recalled?.ok
     ? `> **Memorix** \`${reason}\` — đã tự động nạp ${count} ký ức (${recalled.elapsedMs}ms)`
-    : `> **Memorix** \`${reason}\` — đã nhắc nạp ngữ cảnh dự án (\`memorix_search\` / \`memorix_project_context\`)`;
+    : reason === 'post-compact'
+      ? '> **Memorix** `post-compact` — đã nhắc tra lại ký ức đúng task (`memorix_search`)'
+      : `> **Memorix** \`${reason}\` — đã nhắc nạp ngữ cảnh dự án (\`memorix_search\` / \`memorix_project_context\`)`;
 
   return {
     injectSteps: [{
@@ -473,7 +902,7 @@ async function main() {
     const out = event === 'start'
       ? await handleStart(payload)
       : event === 'post'
-        ? handlePost(payload)
+        ? await handlePost(payload)
         : handleStop(payload);
     process.stdout.write(`${JSON.stringify(out)}\n`);
   } catch {
