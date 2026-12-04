@@ -4,7 +4,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import http from 'node:http';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 
@@ -4432,4 +4433,67 @@ test('Pass B regression: failed --post-tool partial OK, colliding multiRepo base
     env: envIso
   });
   assert.ok(JSON.parse(claudePostCwd.stdout).systemMessage.includes('Error (exit 1)'), claudePostCwd.stdout);
+});
+
+test('antigravity runner strips ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN when spawning agy', async () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const a = 1;\n');
+  const cfg = path.join(dir, 'agy.json');
+  fs.writeFileSync(cfg, JSON.stringify({ enabled: true, model: 'gemini-4-neon-high', sessionPersistence: 'none' }));
+
+  const envDump = path.join(dir, 'child-env.jsonl');
+  const mockScript = path.join(dir, 'mock-agy-env.mjs');
+  fs.writeFileSync(mockScript, [
+    'import fs from "node:fs";',
+    `fs.appendFileSync(${JSON.stringify(envDump)}, JSON.stringify({ argv: process.argv.slice(2), ls: process.env.ANTIGRAVITY_LS_ADDRESS ?? process.env.antigravity_ls_address ?? null, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN ?? process.env.Antigravity_Csrf_Token ?? null }) + "\\n");`,
+    'if (process.argv.includes("conversations")) process.exit(0);',
+    'console.log(JSON.stringify({ event: "init", conversation_id: "11111111-1111-4111-8111-111111111111", init: { model: "gemini-4-neon-high" } }));',
+    'console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "OK — no issues", conversation_id: "11111111-1111-4111-8111-111111111111" } }));'
+  ].join('\n'));
+  const shim = path.join(dir, process.platform === 'win32' ? 'mock-env.cmd' : 'mock-env.sh');
+  if (process.platform === 'win32') fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`);
+  else { fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`); fs.chmodSync(shim, 0o755); }
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [HOOK, '--run', '--cwd', repoDir, '--files', 'a.js'], {
+        env: isolatedRunEnv(dir, {
+          REVIEW_GATE_CONFIG: cfg,
+          REVIEW_GATE_AGY_BIN: shim,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'stale-csrf-token',
+          antigravity_ls_address: `127.0.0.1:${port}`,
+          Antigravity_Csrf_Token: 'stale-csrf-token'
+        }),
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout, stderr }));
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stdout.trim(), 'OK — no issues');
+    const records = fs.readFileSync(envDump, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(records.length, 2, `Expected review + cleanup calls, got: ${JSON.stringify(records)}`);
+    assert.ok(records[0].argv.some((a) => a.startsWith('--print=')), JSON.stringify(records[0]));
+    assert.deepEqual(records[1].argv, ['conversations', 'clean', '--yes', '11111111-1111-4111-8111-111111111111']);
+    for (const rec of records) {
+      assert.equal(rec.ls, null);
+      assert.equal(rec.csrf, null);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

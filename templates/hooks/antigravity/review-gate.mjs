@@ -2525,6 +2525,18 @@ function summarizeReviewVerdict(parsedText) {
   return 'Review feedback returned';
 }
 
+const AGY_LS_ENV_KEYS = new Set(['ANTIGRAVITY_LS_ADDRESS', 'ANTIGRAVITY_CSRF_TOKEN']);
+
+function buildIsolatedAgyChildEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  // Strip parent session's Language Server bindings (case-insensitive for Windows) so spawned `agy`
+  // picks up the latest active account/credentials instead of a stale LS process.
+  for (const key of Object.keys(env)) {
+    if (AGY_LS_ENV_KEYS.has(key.toUpperCase())) delete env[key];
+  }
+  return env;
+}
+
 function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model = '', agentName = '', heartbeatMs = resolveHeartbeatMs(), quiet = false, liveTracker = null, resumeConvId = '', initialTranscriptOffset = 0, accel }) {
   return new Promise((resolve) => {
     let settled = false;
@@ -2714,12 +2726,11 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 
     const child = spawn(launch.cmd, launch.args, {
       cwd,
-      env: {
-        ...process.env,
+      env: buildIsolatedAgyChildEnv({
         REVIEW_GATE_SKIP: '1',
         REVIEW_GATE_READONLY: '1',
         MEMORIX_GATE_ENABLED: '0'
-      },
+      }),
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
       detached: process.platform !== 'win32',
@@ -3788,6 +3799,7 @@ async function cleanupEphemeralAgyConversations(convIds, { mode = 'none', target
       try {
         const launch = buildAgyLaunch(target, ['conversations', 'clean', '--yes', ...cliTargets]);
         execFileSync(launch.cmd, launch.args, {
+          env: buildIsolatedAgyChildEnv(),
           encoding: 'utf8',
           timeout: 10_000,
           stdio: ['ignore', 'ignore', 'ignore'],
