@@ -21,7 +21,7 @@ const DEFAULT_CONFIG = {
   parallel: { ...accel.DEFAULT_PARALLEL_CONFIG }
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -1532,50 +1532,248 @@ async function runCliReview(opts) {
     isIncremental: incrementalPlan.mode === 'incremental',
     parallelConfig: cfg.parallel
   });
-function buildOpenCodeDisableMcpEnv() {
+function stripJsonCommentsAndTrailingCommas(input) {
+  const src = String(input || '').replace(/^\uFEFF/, '');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    const next = src[i + 1] || '';
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      i += 1;
+      while (i + 1 < src.length && src[i + 1] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 1;
+      while (i + 1 < src.length && !(src[i + 1] === '*' && src[i + 2] === '/')) i += 1;
+      if (i + 2 < src.length) i += 2;
+      continue;
+    }
+    out += ch;
+  }
+  // Remove trailing commas outside string literals cleanly.
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j += 1;
+      if (out[j] === '}' || out[j] === ']') continue;
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function parseOpenCodeConfigFile(cfgPath) {
+  if (!cfgPath || !fs.existsSync(cfgPath)) return null;
+  const raw = fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return JSON.parse(stripJsonCommentsAndTrailingCommas(raw));
+  }
+}
+
+function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
+  if (mcpPolicy && mcpPolicy.keepAllServers) return {};
   let existingContent = {};
   if (process.env.OPENCODE_CONFIG_CONTENT) {
     try {
-      const parsed = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
+      const parsed = JSON.parse(stripJsonCommentsAndTrailingCommas(process.env.OPENCODE_CONFIG_CONTENT));
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existingContent = parsed;
     } catch {}
   }
-  const mcpIds = new Set();
-  const cfgPath = process.env.OPENCODE_CONFIG || path.join(process.env.OPENCODE_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'opencode'), 'opencode.json');
-  try {
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      const mcp = cfg?.mcp;
-      if (mcp && typeof mcp === 'object' && !Array.isArray(mcp)) {
-        for (const k of Object.keys(mcp)) {
-          if (k !== 'servers') mcpIds.add(k);
-        }
-        if (mcp.servers && typeof mcp.servers === 'object' && !Array.isArray(mcp.servers)) {
-          for (const k of Object.keys(mcp.servers)) mcpIds.add(k);
-        }
+  const topLevelDefs = new Map();
+  const serverDefs = new Map();
+  const resolvedCwd = cwd ? realPathOrResolve(cwd) : '';
+  const resolvedGitRoot = gitRoot ? realPathOrResolve(gitRoot) : '';
+  const pathBase = resolvedCwd || process.cwd();
+  const defaultGlobalDir = path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'opencode');
+  const candidatePaths = [
+    path.join(defaultGlobalDir, 'opencode.json'),
+    path.join(defaultGlobalDir, 'opencode.jsonc')
+  ];
+  if (process.env.OPENCODE_CONFIG_DIR) {
+    const extraConfigDir = path.resolve(pathBase, process.env.OPENCODE_CONFIG_DIR);
+    candidatePaths.push(
+      path.join(extraConfigDir, 'opencode.json'),
+      path.join(extraConfigDir, 'opencode.jsonc')
+    );
+  }
+  if (process.env.OPENCODE_CONFIG) {
+    candidatePaths.push(path.resolve(pathBase, process.env.OPENCODE_CONFIG));
+  }
+  const projectDirs = [];
+  const seenDirs = new Set();
+  const dirKey = (d) => (process.platform === 'win32' ? d.toLowerCase() : d);
+  const addProjectDir = (d) => {
+    const resolved = d ? realPathOrResolve(d) : '';
+    if (!resolved) return;
+    const key = dirKey(resolved);
+    if (seenDirs.has(key)) return;
+    seenDirs.add(key);
+    projectDirs.push(resolved);
+  };
+  const cwdGitRoot = resolvedCwd ? (findGitRootCached(resolvedCwd, new Map()) || '') : '';
+  const walkUpTo = (stopRoot) => {
+    if (!stopRoot || !resolvedCwd || !isSubPath(stopRoot, resolvedCwd)) return;
+    const stopKey = dirKey(stopRoot);
+    let cur = resolvedCwd;
+    while (dirKey(cur) !== stopKey) {
+      const parent = realPathOrResolve(path.dirname(cur));
+      if (!parent || dirKey(parent) === dirKey(cur)) break;
+      addProjectDir(parent);
+      cur = parent;
+    }
+  };
+  if (resolvedCwd) {
+    addProjectDir(resolvedCwd);
+    walkUpTo(cwdGitRoot);
+    walkUpTo(resolvedGitRoot);
+  }
+  if (cwdGitRoot) addProjectDir(cwdGitRoot);
+  if (resolvedGitRoot) addProjectDir(resolvedGitRoot);
+  // Traverse from lowest precedence (root/ancestors) to highest precedence (cwd) so inner overrides win cleanly.
+  for (const dir of [...projectDirs].reverse()) {
+    candidatePaths.push(
+      path.join(dir, 'opencode.json'),
+      path.join(dir, 'opencode.jsonc'),
+      path.join(dir, '.opencode', 'opencode.json'),
+      path.join(dir, '.opencode', 'opencode.jsonc')
+    );
+  }
+  const orderedPaths = [];
+  const seenPathKeys = new Set();
+  for (const rawPath of candidatePaths) {
+    const resolved = path.resolve(rawPath);
+    const key = dirKey(resolved);
+    if (seenPathKeys.has(key)) continue;
+    seenPathKeys.add(key);
+    orderedPaths.push(resolved);
+  }
+  const mergeDefMap = (map, key, rawVal) => {
+    const next = (rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) ? rawVal : {};
+    const prev = map.get(key);
+    map.set(key, prev ? { ...prev, ...next } : { ...next });
+  };
+  const collectMcpConfig = (cfg) => {
+    const mcp = cfg?.mcp;
+    if (!mcp || typeof mcp !== 'object' || Array.isArray(mcp)) return;
+    for (const [k, v] of Object.entries(mcp)) {
+      if (k === 'servers' || k === 'timeout') continue;
+      mergeDefMap(topLevelDefs, k, v);
+    }
+    if (mcp.servers && typeof mcp.servers === 'object' && !Array.isArray(mcp.servers)) {
+      for (const [k, v] of Object.entries(mcp.servers)) {
+        mergeDefMap(serverDefs, k, v);
       }
     }
-  } catch {}
-  const disabledMcp = {};
-  for (const id of mcpIds) disabledMcp[id] = { enabled: false };
-  const mergedMcp = {
-    ...(existingContent.mcp && typeof existingContent.mcp === 'object' && !Array.isArray(existingContent.mcp) ? existingContent.mcp : {}),
-    ...disabledMcp
   };
+  for (const cfgPath of orderedPaths) {
+    try {
+      const cfg = parseOpenCodeConfigFile(cfgPath);
+      if (cfg && typeof cfg === 'object') collectMcpConfig(cfg);
+    } catch {}
+  }
+  collectMcpConfig(existingContent);
+
+  const disabledTop = {};
+  const deniedIds = [];
+  for (const [id, def] of topLevelDefs.entries()) {
+    if (mcpPolicy && accel.isMcpServerAllowed(id, mcpPolicy)) continue;
+    deniedIds.push(id);
+    disabledTop[id] = { ...def, enabled: false };
+  }
+  const disabledServers = {};
+  for (const [id, def] of serverDefs.entries()) {
+    if (mcpPolicy && accel.isMcpServerAllowed(id, mcpPolicy)) continue;
+    deniedIds.push(id);
+    const entry = { ...def, disabled: true };
+    delete entry.enabled;
+    disabledServers[id] = entry;
+  }
+  const existingMcp = (existingContent.mcp && typeof existingContent.mcp === 'object' && !Array.isArray(existingContent.mcp))
+    ? existingContent.mcp
+    : {};
+  const mergedMcp = {
+    ...existingMcp,
+    ...disabledTop
+  };
+  if (Object.keys(disabledServers).length > 0 || (existingMcp.servers && typeof existingMcp.servers === 'object' && !Array.isArray(existingMcp.servers))) {
+    mergedMcp.servers = {
+      ...(existingMcp.servers && typeof existingMcp.servers === 'object' && !Array.isArray(existingMcp.servers) ? existingMcp.servers : {}),
+      ...disabledServers
+    };
+  }
+  const nextContent = { ...existingContent, mcp: mergedMcp };
+  const addedPolicies = [];
+  if (mcpPolicy && mcpPolicy.mode === 'off') {
+    addedPolicies.push({ action: 'mcp.use', resource: '*', effect: 'deny' });
+  } else {
+    for (const id of [...new Set(deniedIds)]) {
+      addedPolicies.push({ action: 'mcp.use', resource: id, effect: 'deny' });
+    }
+  }
+  if (addedPolicies.length > 0) {
+    const deniedSet = new Set(deniedIds);
+    const existingPolicies = Array.isArray(existingContent.policies) ? existingContent.policies : [];
+    const preserved = existingPolicies.filter((p) => {
+      if (!p || p.action !== 'mcp.use') return true;
+      if (mcpPolicy && mcpPolicy.mode === 'off') return false;
+      return !deniedSet.has(p.resource);
+    });
+    nextContent.policies = [...preserved, ...addedPolicies];
+  }
   return {
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...existingContent, mcp: mergedMcp })
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(nextContent)
   };
 }
 
-  const keepMcp = process.env.REVIEW_GATE_KEEP_MCP === '1' || process.env.REVIEW_GATE_KEEP_MCP === 'true';
-  const childExtraEnv = keepMcp ? {} : buildOpenCodeDisableMcpEnv();
+  const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+  const effSessionPersistence = accel.resolveEffectiveSessionPersistence(cfg.sessionPersistence);
+  const childExtraEnv = {
+    ...buildOpenCodeDisableMcpEnv(effMcp, effectiveCwd, changes.gitRoot),
+    ...((process.env.OPENCODE_REVIEW_GATE_CONFIG || process.env.REVIEW_GATE_CONFIG)
+      ? { OPENCODE_REVIEW_GATE_CONFIG: path.resolve(getConfigPath()) }
+      : {})
+  };
   const prompt = accel.buildDeterministicReviewPrompt(changes, {
     userRequest,
     taskNotes,
     promptTemplate,
     prechecks,
     incrementalPlan,
-    prepackedContext
+    prepackedContext,
+    mcpMode: effMcp.mode
   });
 
   if (opts.dryRun) {
@@ -1585,6 +1783,8 @@ function buildOpenCodeDisableMcpEnv() {
       skippedModels: modelPlan.skipped,
       cooldownMinutes: cfg.cooldownMinutes,
       parallel: cfg.parallel,
+      mcp: { mode: effMcp.mode, allowServers: effMcp.allowServers, denyServers: effMcp.denyServers },
+      sessionPersistence: effSessionPersistence,
       agent: agentName || 'explore',
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -1612,7 +1812,7 @@ function buildOpenCodeDisableMcpEnv() {
         shardCount: shardPlan.shards.length,
         synthesis: shardPlan.synthesis !== false,
         continueSessionId: prevSessionId || null,
-        mcpDisabledEnv: !keepMcp
+        mcpDisabledEnv: !effMcp.keepAllServers
       },
       prompt
     })}\n`);
@@ -1672,6 +1872,7 @@ function buildOpenCodeDisableMcpEnv() {
           '--thinking'
         ];
         if (sid) ocArgs.push('--session', sid);
+        else if (effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) ocArgs.push('--archived');
         if (activeModel !== 'inherit') ocArgs.push('--model', activeModel);
         return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
           cwd: effectiveCwd,
@@ -1742,7 +1943,8 @@ function buildOpenCodeDisableMcpEnv() {
             promptTemplate,
             prechecks: shardPrechecks,
             incrementalPlan,
-            prepackedContext: shardPrepacked
+            prepackedContext: shardPrepacked,
+            mcpMode: effMcp.mode
           });
           const r = await runSingleOpenCodePass(shardPrompt);
           shardOutputs[shardIdx] = {
@@ -1770,7 +1972,8 @@ function buildOpenCodeDisableMcpEnv() {
             taskNotes,
             prechecks,
             promptTemplate,
-            strategy: shardPlan.strategy || 'shard'
+            strategy: shardPlan.strategy || 'shard',
+            mcpMode: effMcp.mode
           });
           synthRes = await runSingleOpenCodePass(synthPrompt, {
             timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
@@ -1865,7 +2068,7 @@ function buildOpenCodeDisableMcpEnv() {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: failed ? '' : (res.sessionId || ''),
+        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep')) ? (res.sessionId || '') : '',
         files: currentSnapshots
       });
     }

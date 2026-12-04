@@ -1,10 +1,19 @@
 {
-  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
+  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis. mcp.mode='readonly' enables read-only MCP tools; sessionPersistence='none' uses --ephemeral so /resume stays uncluttered.",
   "enabled": true,
   "models": [
     "inherit"
   ],
   "cooldownMinutes": 30,
+  "mcp": {
+    "mode": "readonly",
+    "allowServers": [],
+    "denyServers": [
+      "cloakbrowser",
+      "agy-powertools_external"
+    ]
+  },
+  "sessionPersistence": "none",
   "parallel": {
     "enabled": true,
     "mode": "auto",

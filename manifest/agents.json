@@ -360,6 +360,30 @@
         },
         {
           "whenMcp": "memorix",
+          "template": "hooks/claude/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "PreCompact",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event pre-compact",
+            "timeout": 5
+          }
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/claude/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "PostCompact",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event post-compact",
+            "timeout": 5
+          }
+        },
+        {
+          "whenMcp": "memorix",
           "template": "hooks/common/memorix-recall.mjs",
           "dest": "<dir>/hooks/memorix-recall.mjs",
           "register": null
@@ -702,6 +726,19 @@
           "dest": "<dir>/hooks/memorix-gate.mjs",
           "register": {
             "file": "<dir>/hooks.json",
+            "event": "SessionStart",
+            "matcher": "compact",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event compact",
+            "timeout": 5
+          }
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/codex/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
             "event": "UserPromptSubmit",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event start",
@@ -715,7 +752,7 @@
           "register": {
             "file": "<dir>/hooks.json",
             "event": "PostToolUse",
-            "matcher": ".*memorix_.*",
+            "matcher": ".*memorix_.*|apply_patch|write_file|edit_file|create_file|replace_file_content",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event post",
             "timeout": 5

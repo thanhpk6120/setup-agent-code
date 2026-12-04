@@ -38,7 +38,7 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const SUBAGENT_TIERS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$/;
 const AGY_BINS = new Set(['agy', 'agy.exe', 'agy.cmd', 'agy.ps1']);
@@ -106,6 +106,20 @@ const READONLY_AGY_SETTINGS = Object.freeze({
     ]
   }
 });
+const READONLY_AGY_SETTINGS_MCP = Object.freeze({
+  agentMode: '',
+  toolPermission: 'request-review',
+  permissions: {
+    allow: ['read_file(*)', 'mcp(*)'],
+    deny: [
+      'write_file(*)',
+      'command(*)',
+      'unsandboxed(*)',
+      'execute_url(*)',
+      'read_url(*)'
+    ]
+  }
+});
 const READONLY_ALLOWED_TOOLS = new Set([
   'read_file',
   'view_file',
@@ -120,7 +134,7 @@ const READONLY_ALLOWED_TOOLS = new Set([
   'grep',
   'finish'
 ]);
-const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (read_file/view_file/grep_search/find_by_name/list_dir) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/test, gọi MCP/web hay tạo subagent/workflow.';
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`read_file`/`view_file`/`grep_search`/`find_by_name`/`list_dir`) và gọi MCP tool chỉ đọc (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/test, gọi MCP ghi/trình duyệt/web hay tạo subagent/workflow.';
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 
 function getConfigPath() {
@@ -185,9 +199,11 @@ function loadConfig() {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes, parallel };
+    const mcp = parsed.mcp !== undefined ? parsed.mcp : null;
+    const sessionPersistence = parsed.sessionPersistence !== undefined ? parsed.sessionPersistence : 'none';
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none' };
   }
 }
 
@@ -579,8 +595,8 @@ function hasReadOnlySettingsLock(rawVal) {
   if (!Array.isArray(deny)) return false;
   const rules = deny.map((item) => String(item || '').trim().toLowerCase());
   const denies = (prefix) => rules.some((r) => new RegExp(`^${prefix}(?:\\(\\*\\))?$`).test(r));
-  return denies('write_file') && denies('command') && denies('mcp') &&
-    denies('unsandboxed') && denies('execute_url') && denies('read_url');
+  return denies('write_file') && denies('command') &&
+    denies('unsandboxed') && denies('mcp') && denies('execute_url') && denies('read_url');
 }
 
 function parseReviewGateCliArgs(argv) {
@@ -733,7 +749,7 @@ function parseReviewGateCliArgs(argv) {
   return out;
 }
 
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -1122,8 +1138,8 @@ function getPrivateCacheRoot() {
   return getPatchTempRoot();
 }
 
-function createReadOnlySettingsArg() {
-  const body = `${JSON.stringify(READONLY_AGY_SETTINGS)}\n`;
+function createReadOnlySettingsArg(settingsObj = READONLY_AGY_SETTINGS) {
+  const body = `${JSON.stringify(settingsObj)}\n`;
   const cacheRoot = getPrivateCacheRoot();
   let dir = null;
   try {
@@ -1753,8 +1769,10 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS, accel =
   };
 }
 
-function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', promptTemplate = null } = {}) {
-  const readOnlyRule = 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`read_file` / `view_file`, plus `grep_search` / `find_by_name` / `list_dir` when available) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell commands or tests, NEVER call MCP/web/browser tools, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.';
+function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', promptTemplate = null, mcpMode = 'readonly' } = {}) {
+  const readOnlyRule = mcpMode !== 'off'
+    ? 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`read_file` / `view_file`, plus `grep_search` / `find_by_name` / `list_dir` and read-only MCP query tools such as `gitnexus`, `context7`, `memorix` search/detail, or Atlassian get/search when enabled) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell commands or tests, NEVER call mutating/write MCP tools or web/browser tools, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.'
+    : 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`read_file` / `view_file`, plus `grep_search` / `find_by_name` / `list_dir` when available) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell commands or tests, NEVER call MCP/web/browser tools, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.';
   const depthRule = 'THOROUGH REVIEW: Read as many related files as needed to review thoroughly and accurately — inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests (batch `read_file` calls in parallel for speed; skip lockfiles, `node_modules`, and build artifacts). Verify BOTH technical correctness (bugs, logic flaws, edge cases, security/data-loss risks, concurrency/race conditions, broken contracts/configs, missing tests) AND spec compliance against the Original User Request (if provided).';
   const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
   const criteriaBlock = promptTemplate?.text
@@ -3162,6 +3180,8 @@ async function runCliReview(opts) {
   const prevSessionId = (wantContinue && incrementalPlan.mode === 'incremental' && priorCkpt?.sessionId && SAFE_CONVERSATION_ID_RE.test(String(priorCkpt.sessionId)))
     ? String(priorCkpt.sessionId)
     : '';
+  const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+  const effSessionPersistence = accel.resolveEffectiveSessionPersistence(cfg.sessionPersistence);
   const shardPlan = accel.planReviewShards({
     changedFiles: changes.changedFiles,
     diffLength: (changes.text || '').length,
@@ -3177,7 +3197,8 @@ async function runCliReview(opts) {
     promptTemplate,
     prechecks,
     incrementalPlan,
-    prepackedContext
+    prepackedContext,
+    mcpMode: effMcp.mode
   });
 
   if (opts.dryRun) {
@@ -3187,6 +3208,8 @@ async function runCliReview(opts) {
       skippedModels: modelPlan.skipped,
       cooldownMinutes: cfg.cooldownMinutes,
       parallel: cfg.parallel,
+      mcp: { mode: effMcp.mode, allowServers: effMcp.allowServers, denyServers: effMcp.denyServers },
+      sessionPersistence: effSessionPersistence,
       agent: agentName || null,
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -3232,9 +3255,10 @@ async function runCliReview(opts) {
 
   {
     const target = resolveAgyBinary(agyBin);
+    const activeSettings = effMcp.mode === 'off' ? READONLY_AGY_SETTINGS : READONLY_AGY_SETTINGS_MCP;
     settingsInfo = (target.isCmdShim || target.isPs1)
-      ? createReadOnlySettingsArg()
-      : { arg: JSON.stringify(READONLY_AGY_SETTINGS), tempDir: null, error: null };
+      ? createReadOnlySettingsArg(activeSettings)
+      : { arg: JSON.stringify(activeSettings), tempDir: null, error: null };
     if (settingsInfo.error || !settingsInfo.arg) {
       process.stderr.write(`[Review Gate] Failed to prepare read-only settings for ${agyBin}: ${settingsInfo.error?.message || 'unknown error'}\n`);
       process.exitCode = 1;
@@ -3261,12 +3285,25 @@ async function runCliReview(opts) {
     );
 
     const overallDeadline = runStartedAt + timeoutMs;
+    const createdChildConvIds = new Set();
+    const protectedConvIds = new Set(
+      [
+        process.env.ANTIGRAVITY_CONVERSATION_ID,
+        prevSessionId,
+        opts.sessionId,
+        packetData?.conversationId,
+        deriveConversationIdFromTranscript(effectiveTranscript)
+      ]
+        .map((id) => String(id || '').trim())
+        .filter((id) => SAFE_CONVERSATION_ID_RE.test(id))
+    );
     let activeModel = candidateModels[0];
     let res = null;
     let failed = true;
     let hasAgyStderrError = false;
     let emptyOutput = true;
 
+    try {
     for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
       const remainingMs = overallDeadline - Date.now();
       if (candIdx > 0 && remainingMs <= 5_000) {
@@ -3337,12 +3374,19 @@ async function runCliReview(opts) {
           accel
         });
       };
-      let passRes = await execPass(resumeId);
-      if (resumeId && isAgyResultFailed(passRes)) {
-        if (!quiet) process.stderr.write('[Review Gate] Session --continue failed; falling back to fresh review...\n');
-        passRes = await execPass('');
-      }
-      return passRes;
+        const trackConv = (r, resumedFromId = '') => {
+          const cid = String(r?.conversationId || '').trim();
+          if (cid && SAFE_CONVERSATION_ID_RE.test(cid) && !(resumedFromId && cid === resumedFromId) && !protectedConvIds.has(cid)) {
+            createdChildConvIds.add(cid);
+          }
+          return r;
+        };
+        let passRes = trackConv(await execPass(resumeId), resumeId);
+        if (resumeId && isAgyResultFailed(passRes)) {
+          if (!quiet) process.stderr.write('[Review Gate] Session --continue failed; falling back to fresh review...\n');
+          passRes = trackConv(await execPass(''));
+        }
+        return passRes;
     };
 
     if (shardPlan.enabled) {
@@ -3428,7 +3472,8 @@ async function runCliReview(opts) {
             promptTemplate,
             prechecks: shardPrechecks,
             incrementalPlan,
-            prepackedContext: shardPrepacked
+            prepackedContext: shardPrepacked,
+            mcpMode: effMcp.mode
           });
           const r = await runSingleAgyPass(shardPrompt, {
             passPatchPath: shardChanges.patchPath,
@@ -3460,7 +3505,8 @@ async function runCliReview(opts) {
             taskNotes,
             prechecks,
             promptTemplate,
-            strategy: shardPlan.strategy || 'shard'
+            strategy: shardPlan.strategy || 'shard',
+            mcpMode: effMcp.mode
           });
           synthRes = await runSingleAgyPass(synthPrompt, {
             passPatchPath: null,
@@ -3584,9 +3630,12 @@ async function runCliReview(opts) {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: failed ? '' : (res.conversationId || ''),
+        sessionId: (failed || (!wantContinue && effSessionPersistence !== 'keep')) ? '' : (res.conversationId || ''),
         files: currentSnapshots
       });
+    }
+    if (!failed && wantContinue && useCache && !hasUnreadableSnapshot && !shardPlan.enabled && res.conversationId) {
+      createdChildConvIds.delete(String(res.conversationId).trim());
     }
     const fallbackErrText = [res.parsedError, hasAgyStderrError ? res.stderr : '', res.error?.message].filter(Boolean).join('\n').trim();
     writePendingReviewReport({
@@ -3629,6 +3678,14 @@ async function runCliReview(opts) {
     process.exitCode = res.status !== 0
       ? (res.status ?? 1)
       : ((res.parsedError || hasAgyStderrError || emptyOutput) ? 1 : 0);
+  } finally {
+    await cleanupEphemeralAgyConversations([...createdChildConvIds], {
+      mode: effSessionPersistence,
+      target,
+      protectedConvIds,
+      quiet
+    });
+  }
   }
   } finally {
     if (liveTracker && !liveTracker.isFinished()) {
@@ -3680,10 +3737,75 @@ function formatShellFileArg(filePath) {
   return `"${filePath.replace(/"/g, '\\"')}"`;
 }
 
+async function cleanupEphemeralAgyConversations(convIds, { mode = 'none', target = null, protectedConvIds = new Set(), quiet = true } = {}) {
+  if (mode === 'keep' || !Array.isArray(convIds) || convIds.length === 0) return;
+  const targets = [...new Set(convIds.map((id) => String(id || '').trim()).filter((id) => SAFE_CONVERSATION_ID_RE.test(id) && !protectedConvIds.has(id)))];
+  if (targets.length === 0) return;
+
+  const lsAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  const remainingForCli = [];
+
+  if (lsAddr && csrfToken && typeof fetch === 'function') {
+    const lsBase = (/^https?:\/\//i.test(lsAddr) ? lsAddr : `http://${lsAddr}`).replace(/\/+$/, '');
+    const endpoint = mode === 'archive'
+      ? `${lsBase}/product.v1.ConversationService/UpdateConversation`
+      : `${lsBase}/product.v1.ConversationService/DeleteConversation`;
+    for (const id of targets) {
+      try {
+        const body = mode === 'archive'
+          ? { conversationId: id, annotations: { archived: true } }
+          : { conversationId: id };
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Connect-Protocol-Version': '1',
+            'x-antigravity-csrf-token': csrfToken
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(3000)
+        });
+        if (!resp.ok && mode === 'none') remainingForCli.push(id);
+      } catch {
+        if (mode === 'none') remainingForCli.push(id);
+      }
+    }
+  } else if (mode === 'none') {
+    remainingForCli.push(...targets);
+  }
+
+  if (mode === 'none' && remainingForCli.length > 0 && target) {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const forceClean = process.env.REVIEW_GATE_CLEAN_SESSIONS === '1' || process.env.REVIEW_GATE_CLEAN_SESSIONS === 'true';
+    const brainRoot = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+    const cliTargets = remainingForCli.filter((id) => {
+      if (!UUID_RE.test(id) && !forceClean) return false;
+      if (forceClean || lsAddr) return true;
+      try { return fs.existsSync(path.join(brainRoot, id)); } catch { return false; }
+    });
+    if (cliTargets.length > 0) {
+      try {
+        const launch = buildAgyLaunch(target, ['conversations', 'clean', '--yes', ...cliTargets]);
+        execFileSync(launch.cmd, launch.args, {
+          encoding: 'utf8',
+          timeout: 10_000,
+          stdio: ['ignore', 'ignore', 'ignore'],
+          windowsHide: true,
+          windowsVerbatimArguments: launch.verbatim
+        });
+      } catch (err) {
+        if (!quiet) process.stderr.write(`[Review Gate] Cleanup of ephemeral conversations skipped: ${err?.message || 'error'}\n`);
+      }
+    }
+  }
+}
+
 async function runPreToolGuard() {
   const raw = await readStdin();
   // Neutral PreToolUse pass-through is empty stdout + exit 0; emitting `{}` without `decision` causes agy to deny.
-  if (process.env.REVIEW_GATE_READONLY !== '1' && process.env.REVIEW_GATE_READONLY !== 'true') {
+  const envReadOnly = process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
+  if (!envReadOnly && !/advisor-readonly/i.test(raw)) {
     return;
   }
   let payload = null;
@@ -3692,10 +3814,27 @@ async function runPreToolGuard() {
   } catch {
     payload = null;
   }
+  const agentName = String(
+    payload?.agent_type || payload?.agent_name || payload?.subagent_type || payload?.agent || ''
+  ).trim().toLowerCase();
+  if (!envReadOnly && agentName !== 'advisor-readonly') {
+    return;
+  }
   const rawToolName = payload?.toolCall?.name || payload?.tool_name || payload?.toolName || payload?.name || '';
   const toolName = String(rawToolName).trim().toLowerCase();
   if (toolName && READONLY_ALLOWED_TOOLS.has(toolName)) {
     return;
+  }
+  if (toolName) {
+    try {
+      const cfg = loadConfig();
+      const accel = await getAccel();
+      const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+      const rawArgs = payload?.toolCall?.arguments ?? payload?.toolCall?.args ?? payload?.tool_input ?? payload?.input ?? payload?.args ?? {};
+      if (accel.isReadOnlyMcpTool(rawToolName, rawArgs, effMcp)) {
+        return;
+      }
+    } catch {}
   }
   process.stdout.write(`${JSON.stringify({
     decision: 'deny',
@@ -3825,12 +3964,16 @@ async function main() {
       const invokeHint = isTierPrimary
         ? `Hãy gọi \`invoke_subagent\` với \`TypeName: "research"\` (chỉ đọc), \`Model: "${activePrimary}"\` (dùng \`/advisor\` để đổi model hoặc tắt/bật), \`Role: "Independent Reviewer"\`${parallelTierHint} để review thật kỹ và chuẩn:`
         : `Hãy chạy review độc lập chế độ CHỈ ĐỌC (read-only) bằng đúng model \`${activePrimary}\`${fallbackNote} (tự đính kèm \`git diff\` hoặc nội dung file nếu không có git) qua \`run_command\` với lệnh \`${cliHint}\` (đặt \`NotificationTimeoutSeconds: ${DEFAULT_NOTIFICATION_TIMEOUT_SEC}\`; sau khi task chạy nền hoàn tất hãy đọc kết quả review, tự sửa mọi lỗi thật nếu có — nếu phải sửa code hãy chạy review xác nhận lại thêm 1 lượt — rồi mới trả lời kết luận cho người dùng; dùng \`/advisor\` để đổi model hoặc tắt/bật):`;
+      const effMcpMode = accel.resolveEffectiveMcpConfig(config.mcp).mode;
+      const mcpStopRule = effMcpMode !== 'off'
+        ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (`read_file`/`view_file`, `grep_search`, `find_by_name`, `list_dir`) và đối chiếu đúng/đủ với yêu cầu người dùng;'
+        : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP/web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (`read_file`/`view_file`, `grep_search`, `find_by_name`, `list_dir`) và đối chiếu đúng/đủ với yêu cầu người dùng;';
       process.stdout.write(`${JSON.stringify({
         decision: 'continue',
         reason: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
           invokeHint,
-          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (`read_file`/`view_file`, `grep_search`, `find_by_name`, `list_dir`) và đối chiếu đúng/đủ với yêu cầu người dùng;',
+          mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
           '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'

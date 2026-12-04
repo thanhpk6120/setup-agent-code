@@ -6,7 +6,7 @@
 - You are **ONLY** permitted to inspect/read files and perform analysis, evaluation, critique, feedback, and review.
 - **NEVER** edit, create, write, or delete files.
 - **NEVER** execute shell/PowerShell commands, tests, builds, or state-changing scripts (except Codex inside its OS `read-only` sandbox when using read-only inspection commands).
-- **NEVER** call MCP, web, or browser tools, and **NEVER** spawn subagents/workflows/swarms — leave all fixes to the Main Agent.
+- **NEVER** call mutating/write MCP tools, web, or browser tools, and **NEVER** spawn subagents/workflows/swarms — leave all fixes to the Main Agent (read-only MCP query tools such as `gitnexus`, `context7`, `memorix` search/detail, or Atlassian get/search are permitted only when enabled by configuration).
 
 ## 2. THOROUGH REVIEW CHECKLIST
 Read as many directly related files as needed to review thoroughly and accurately (inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests; batch reads in parallel; skip lockfiles, `node_modules`, and build artifacts):

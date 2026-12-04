@@ -27,12 +27,19 @@ interface ParallelConfig {
   minBytes: number;
   synthesis: boolean;
 }
+interface McpConfig {
+  mode: 'readonly' | 'off';
+  allowServers: string[];
+  denyServers: string[];
+  keepAllServers?: boolean;
+}
 interface ReviewGateConfig {
   enabled: boolean;
   model: string;
   models: string[];
   cooldownMinutes: number;
   parallel: ParallelConfig;
+  mcp?: McpConfig;
 }
 interface CooldownEntry {
   blockedUntil: number;
@@ -42,7 +49,52 @@ interface CooldownEntry {
 }
 
 const DEFAULT_COOLDOWN_MINUTES = 30;
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
+const DEFAULT_MCP_DENY_SERVERS = ['cloakbrowser', 'agy-powertools_external'];
+const canonicalServerKeyOmp = (name: string) => String(name || '').trim().toLowerCase().replace(/[-_]+/g, '-');
+const READONLY_MCP_EXACT_TOOLS_BY_SERVER: Record<string, Set<string>> = {
+  context7: new Set(['resolve-library-id', 'query-docs']),
+  gitnexus: new Set([
+    'list_repos', 'query', 'cypher', 'context', 'detect_changes', 'check',
+    'impact', 'explain', 'pdg_query', 'route_map', 'tool_map',
+    'shape_check', 'api_impact', 'group_list', 'trace'
+  ]),
+  memorix: new Set([
+    'memorix_search', 'memorix_suggest_topic_key', 'memorix_graph_context',
+    'memorix_project_context', 'memorix_codegraph_status', 'memorix_context_pack',
+    'memorix_search_reasoning', 'memorix_timeline', 'memorix_detail',
+    'memorix_session_context'
+  ]),
+  exa: new Set(['web_search_exa', 'get_code_context_exa'])
+};
+const MEMORIX_KNOWLEDGE_READONLY_ACTIONS = new Set([
+  'status', 'claim_list', 'lint', 'workflow_list', 'workflow_select', 'workflow_preview'
+]);
+const MEMORIX_CONTINUITY_READONLY_ACTIONS = new Set(['show', 'list']);
+const MEMORIX_EVIDENCE_READONLY_ACTIONS = new Set(['list', 'get', 'events']);
+const MUTATING_MCP_TOKENS = new Set([
+  'create', 'write', 'edit', 'update', 'upsert', 'patch', 'delete', 'remove', 'drop', 'destroy',
+  'truncate', 'purge', 'clean', 'prune', 'rename', 'move', 'copy', 'assign', 'transition',
+  'add', 'append', 'reply', 'post', 'put', 'send', 'publish', 'submit', 'store', 'save',
+  'resolve', 'feedback', 'retention', 'handoff', 'transfer', 'sync', 'exec', 'execute', 'run',
+  'spawn', 'invoke', 'trigger', 'launch', 'start', 'stop', 'kill', 'cancel', 'restart',
+  'click', 'type', 'fill', 'hover', 'drag', 'press', 'upload', 'download', 'navigate',
+  'reload', 'solve', 'captcha', 'scrape', 'set', 'clear', 'login', 'eval', 'bash', 'shell',
+  'command', 'apply', 'install', 'uninstall', 'enable', 'disable', 'lock', 'unlock', 'manage',
+  'grant', 'revoke', 'merge', 'commit', 'push', 'fork', 'branch', 'screenshot', 'pdf',
+  'media', 'bulk', 'intercept', 'profile', 'cookies', 'storage'
+]);
+const READONLY_MCP_TOKENS = new Set([
+  'get', 'read', 'list', 'search', 'find', 'fetch', 'lookup', 'inspect',
+  'describe', 'show', 'view', 'explain', 'trace', 'status', 'diff', 'history',
+  'timeline', 'context', 'detail', 'schema', 'info', 'count', 'grep', 'glob', 'tree',
+  'children'
+]);
+const KNOWN_MCP_PREFIXES = [
+  'agy-powertools_external', 'agy_powertools_external', 'agy_powertools-external',
+  'agy-powertools-external', 'company-atlassian', 'company_atlassian',
+  'cloakbrowser', 'gitnexus', 'context7', 'memorix', 'exa'
+];
 const VALID_PARALLEL_MODES = new Set(['auto', 'shard', 'perspective']);
 const DEFAULT_PARALLEL_CONFIG: ParallelConfig = {
   enabled: true,
@@ -69,7 +121,7 @@ const READONLY_TOOLS = new Set([
 const READONLY_AGENT_TYPES = new Set([
   'advisor-readonly', 'reviewer', 'security-reviewer', 'plan-reviewer'
 ]);
-const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer (CHỈ ĐỌC) chỉ được phép đọc file (`read`/`find`/`grep`/`glob`/`ast_grep`) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy `bash`/`eval`/`ast_edit` hay tạo subagent.';
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer (CHỈ ĐỌC) chỉ được phép đọc file (`read`/`find`/`grep`/`glob`/`ast_grep`) hoặc gọi MCP tool chỉ đọc (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy `bash`/`eval`/`ast_edit`, gọi MCP ghi/trình duyệt hay tạo subagent.';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -263,13 +315,184 @@ function normalizeParallelConfig(raw: unknown): ParallelConfig {
   return { enabled, mode, maxWorkers, minFiles, minBytes, synthesis };
 }
 
+function normalizeMcpConfig(raw: unknown): McpConfig {
+  const normList = (arr: unknown): string[] => {
+    if (!Array.isArray(arr)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of arr) {
+      if (typeof item !== 'string') continue;
+      const v = item.trim().toLowerCase();
+      if (!v || !/^[a-z0-9._-]+$/.test(v) || seen.has(v)) continue;
+      seen.add(v);
+      out.push(v);
+    }
+    return out;
+  };
+  let mode: 'readonly' | 'off' = 'readonly';
+  let allowServers: string[] = [];
+  let denyServers = [...DEFAULT_MCP_DENY_SERVERS];
+  if (raw === false) {
+    mode = 'off';
+  } else if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase();
+    if (v === 'off' || v === 'false' || v === 'none' || v === 'disabled' || v === '0') mode = 'off';
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (obj.enabled === false) mode = 'off';
+    else if (typeof obj.mode === 'string') {
+      const m = obj.mode.trim().toLowerCase();
+      if (m === 'off' || m === 'none' || m === 'disabled') mode = 'off';
+    }
+    allowServers = normList(obj.allowServers);
+    if (Array.isArray(obj.denyServers)) denyServers = normList(obj.denyServers);
+  }
+  const envMcp = String(process.env.REVIEW_GATE_MCP ?? '').trim().toLowerCase();
+  if (envMcp === '0' || envMcp === 'false' || envMcp === 'off' || envMcp === 'none' || envMcp === 'disabled') {
+    return { mode: 'off', allowServers, denyServers, keepAllServers: false };
+  }
+  const keepMcp = process.env.REVIEW_GATE_KEEP_MCP === '1' || process.env.REVIEW_GATE_KEEP_MCP === 'true';
+  if (keepMcp) return { mode: 'readonly', allowServers: [], denyServers: [], keepAllServers: true };
+  if (envMcp === '1' || envMcp === 'true' || envMcp === 'on' || envMcp === 'readonly' || envMcp === 'read-only') {
+    mode = 'readonly';
+  }
+  return { mode, allowServers, denyServers, keepAllServers: false };
+}
+
+function parseOmpMcpArgs(rawArgs: unknown): Record<string, unknown> {
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) return rawArgs as Record<string, unknown>;
+  if (rawArgs !== undefined && rawArgs !== null && typeof rawArgs !== 'string') {
+    return { _parseError: true };
+  }
+  if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    } catch {}
+    return { _parseError: true };
+  }
+  return {};
+}
+
+function isConditionalReadOnlyMemorixToolOmp(tool: string, rawArgs: unknown): boolean {
+  const args = parseOmpMcpArgs(rawArgs);
+  if (args._parseError) return false;
+  if (tool === 'memorix_knowledge') {
+    const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    return MEMORIX_KNOWLEDGE_READONLY_ACTIONS.has(action);
+  }
+  if (tool === 'memorix_continuity') {
+    const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    return MEMORIX_CONTINUITY_READONLY_ACTIONS.has(action);
+  }
+  if (tool === 'memorix_evidence') {
+    const action = typeof args.action === 'string' ? args.action.trim().toLowerCase() : '';
+    return MEMORIX_EVIDENCE_READONLY_ACTIONS.has(action);
+  }
+  if (tool === 'memorix_poll') {
+    if (args.markInboxRead === true) return false;
+    if (String(args.markInboxRead ?? '').trim().toLowerCase() === 'true') return false;
+    return true;
+  }
+  return false;
+}
+
+function collectOmpPrefixCandidates(mcpCfg: McpConfig): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addVar = (s: string) => {
+    const v = String(s || '').trim().toLowerCase();
+    if (!v || seen.has(v)) return;
+    seen.add(v);
+    out.push(v);
+  };
+  for (const k of KNOWN_MCP_PREFIXES) addVar(k);
+  for (const list of [mcpCfg.denyServers, mcpCfg.allowServers]) {
+    for (const s of list) {
+      const low = String(s || '').trim().toLowerCase();
+      if (!low) continue;
+      addVar(low);
+      addVar(low.replace(/-/g, '_'));
+      addVar(low.replace(/_/g, '-'));
+      addVar(canonicalServerKeyOmp(low));
+    }
+  }
+  out.sort((a, b) => b.length - a.length);
+  return out;
+}
+
+function isReadOnlyMcpToolOmp(rawToolName: string, mcpCfg: McpConfig, rawArgs: unknown = null): boolean {
+  if (mcpCfg.mode === 'off') return false;
+  const rawStr = String(rawToolName || '').trim();
+  const lower = rawStr.toLowerCase();
+  if (!lower) return false;
+  let server = '';
+  let rawTool = '';
+  const prefixes = collectOmpPrefixCandidates(mcpCfg);
+  if (lower.startsWith('mcp__')) {
+    const rawRest = rawStr.slice(5);
+    const sep = rawRest.indexOf('__');
+    if (sep > 0) { server = rawRest.slice(0, sep).toLowerCase(); rawTool = rawRest.slice(sep + 2); }
+  } else if (lower.startsWith('mcp_')) {
+    const rawRest = rawStr.slice(4);
+    const lowerRest = rawRest.toLowerCase();
+    for (const p of prefixes) {
+      if (lowerRest.startsWith(`${p}_`)) {
+        server = p;
+        rawTool = rawRest.slice(p.length + 1);
+        break;
+      }
+    }
+    if (!server) {
+      const sep = rawRest.indexOf('_');
+      if (sep > 0) { server = rawRest.slice(0, sep).toLowerCase(); rawTool = rawRest.slice(sep + 1); }
+    }
+  } else if (lower.startsWith('mcp:')) {
+    const rawRest = rawStr.slice(4);
+    const sep = rawRest.indexOf(':');
+    if (sep > 0) { server = rawRest.slice(0, sep).toLowerCase(); rawTool = rawRest.slice(sep + 1); }
+  } else if (rawStr.includes(':')) {
+    const sep = rawStr.indexOf(':');
+    if (sep > 0) { server = rawStr.slice(0, sep).toLowerCase(); rawTool = rawStr.slice(sep + 1); }
+  } else {
+    for (const p of prefixes) {
+      if (lower.startsWith(`${p}_`)) {
+        server = p;
+        rawTool = rawStr.slice(p.length + 1);
+        break;
+      }
+    }
+  }
+  const canonServer = canonicalServerKeyOmp(server);
+  const tool = rawTool.toLowerCase();
+  if (!canonServer || !tool) return false;
+  if (!mcpCfg.keepAllServers) {
+    if (mcpCfg.denyServers.some((d) => canonicalServerKeyOmp(d) === canonServer)) return false;
+    if (mcpCfg.allowServers.length > 0 && !mcpCfg.allowServers.some((a) => canonicalServerKeyOmp(a) === canonServer)) return false;
+  }
+  if (tool === 'list_resources' || tool === 'read_resource') return true;
+  const serverExact = READONLY_MCP_EXACT_TOOLS_BY_SERVER[canonServer];
+  if (canonServer === 'memorix') {
+    const memorixTool = tool.startsWith('memorix_') ? tool : `memorix_${tool}`;
+    if (serverExact && serverExact.has(memorixTool)) return true;
+    if (isConditionalReadOnlyMemorixToolOmp(memorixTool, rawArgs)) return true;
+  } else if (serverExact && serverExact.has(tool)) {
+    return true;
+  }
+  const tokens = rawTool.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  if (tokens.some((t) => MUTATING_MCP_TOKENS.has(t))) return false;
+  return tokens.some((t) => READONLY_MCP_TOKENS.has(t));
+}
+
 function loadConfig(): ReviewGateConfig {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: normalizeMcpConfig(null) };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
     const parallel = normalizeParallelConfig(parsed.parallel);
+    const mcp = normalizeMcpConfig(parsed.mcp);
     let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
     if (parsed.cooldownMinutes !== undefined && parsed.cooldownMinutes !== null && parsed.cooldownMinutes !== '') {
       const n = Number(parsed.cooldownMinutes);
@@ -298,9 +521,9 @@ function loadConfig(): ReviewGateConfig {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes, parallel };
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: normalizeMcpConfig(null) };
   }
 }
 
@@ -492,10 +715,10 @@ export default function (pi: PiInstance) {
     const envReadOnly = process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
     const activeAgent = String(ctx?.agent?.name || obj.agent || '').trim().toLowerCase();
     if (envReadOnly || activeAgent === 'advisor-readonly') {
-      if (!READONLY_TOOLS.has(tool)) {
-        return { block: true, reason: READONLY_DENY_REASON };
-      }
-      return;
+      if (READONLY_TOOLS.has(tool)) return;
+      const mcpCfg = normalizeMcpConfig(loadConfig().mcp);
+      if (isReadOnlyMcpToolOmp(String(obj.toolName || obj.name || ''), mcpCfg, obj.input ?? obj.args ?? null)) return;
+      return { block: true, reason: READONLY_DENY_REASON };
     }
 
     const cfg = loadConfig();
@@ -664,7 +887,7 @@ export default function (pi: PiInstance) {
         [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
           `Hãy gọi \`task\` (\`agent: "advisor-readonly"\`, fallback \`"reviewer"\` ở chế độ CHỈ ĐỌC, ${modelHint}, tham chiếu tiêu chí tại \`~/.omp/agent/review-prompt.md\`, có thể đổi qua \`/advisor\`)${parallelHint} để review thật kỹ và chuẩn (timeout 30 phút):`,
-          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`read`/`find`/`grep`/`glob`/`ast_grep`), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy `bash`/`eval`/`ast_edit`/test suite. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc và đối chiếu đúng/đủ với yêu cầu người dùng;',
+          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`read`/`find`/`grep`/`glob`/`ast_grep`) hoặc dùng MCP tool chỉ đọc (khi được bật), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy `bash`/`eval`/`ast_edit`/test suite, KHÔNG gọi MCP ghi/trình duyệt. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc và đối chiếu đúng/đủ với yêu cầu người dùng;',
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
           '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'

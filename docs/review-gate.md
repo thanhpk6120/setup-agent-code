@@ -17,12 +17,21 @@ Cấu hình mặc định:
 
 ```json
 {
-  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis for speed and full coverage.",
+  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis. mcp.mode='readonly' enables read-only MCP tools; sessionPersistence='none' cleans/archives temporary review sessions so /resume stays uncluttered.",
   "enabled": true,
   "models": [
     "inherit"
   ],
   "cooldownMinutes": 30,
+  "mcp": {
+    "mode": "readonly",
+    "allowServers": [],
+    "denyServers": [
+      "cloakbrowser",
+      "agy-powertools_external"
+    ]
+  },
+  "sessionPersistence": "none",
   "parallel": {
     "enabled": true,
     "mode": "auto",
@@ -41,6 +50,10 @@ Cấu hình mặc định:
 | `enabled` | `boolean` | `true` | Bật/tắt toàn bộ Stop-hook `review-gate`. |
 | `models` | `string[]` | `["inherit"]` | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Khi model đầu gặp lỗi HTTP `429` (rate-limit/quota), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp (các lỗi khác vẫn fallback trong lượt chạy hiện tại nhưng không khóa cooldown). |
 | `cooldownMinutes` | `number` | `30` | Thời gian khóa model khi gặp lỗi `429` (phút). Đặt `0` để tắt cooldown. |
+| `mcp.mode` | `"readonly" \| "off"` | `"readonly"` | Cho phép gọi MCP tool chỉ đọc (`gitnexus`, `context7`, `memorix` search/detail, Atlassian get/search...) trong chế độ `advisor-readonly`, đồng thời chặn cứng MCP ghi/sửa/xóa. |
+| `mcp.allowServers` | `string[]` | `[]` | Danh sách trắng tên MCP server được phép (rỗng = mọi server trừ `denyServers`). |
+| `mcp.denyServers` | `string[]` | `["cloakbrowser", "agy-powertools_external"]` | Danh sách MCP server tắt mặc định trong review-gate. |
+| `sessionPersistence` | `"none" \| "archive" \| "keep"` | `"none"` | `"none"`: không lưu / tự dọn phiên review tạm (Claude `--no-session-persistence`, Codex `--ephemeral`, OpenCode `--archived`, Antigravity tự dọn `childConvId`) để không làm rác `/resume`; `"archive"`: ẩn khỏi `/resume` nhưng giữ transcript; `"keep"`: giữ nguyên. |
 | `parallel.enabled` | `boolean` | `true` | Bật/tắt chạy nhiều worker/subagent song song. |
 | `parallel.mode` | `"auto" \| "shard" \| "perspective"` | `"auto"` | Chiến lược phân tách công việc song song (xem Mục 2). |
 | `parallel.maxWorkers` | `integer (1..5)` | `3` | Số worker/subagent chạy song song tối đa. |
@@ -80,6 +93,8 @@ Cấu hình mặc định:
 | `/advisor parallel auto [1..5]` | Chọn chế độ `auto` (kèm tùy chọn `maxWorkers`). |
 | `/advisor parallel shard [1..5]` | Chỉ dùng chia theo file/module (`shard`). |
 | `/advisor parallel perspective [1..5]` | Chỉ dùng chia theo góc độ (`perspective`). |
+| `/advisor mcp <readonly|off>` | Bật MCP chỉ đọc (`readonly`, mặc định) hoặc tắt toàn bộ MCP (`off`) cho `advisor-readonly` / `--run`. |
+| `/advisor sessions <none|archive|keep>` | Kiểm soát lưu lịch sử `/resume` cho phiên review (`none` tự xóa/bỏ lưu, `archive` ẩn khỏi danh sách chính trên Antigravity, `keep` giữ lại). |
 
 ---
 
@@ -99,3 +114,6 @@ Biến môi trường override (ưu tiên cao hơn `review-gate.json`):
 - `REVIEW_GATE_SHARD_MIN_FILES=<n>`: Ghi đè ngưỡng số file tối thiểu.
 - `REVIEW_GATE_SHARD_MIN_BYTES=<n>`: Ghi đè ngưỡng kích thước diff tối thiểu.
 - `REVIEW_GATE_PARALLEL_SYNTHESIS=0|1`: Bật/tắt synthesis pass.
+- `REVIEW_GATE_MCP=readonly|off`: Ghi đè chế độ MCP trong `review-gate.json`.
+- `REVIEW_GATE_KEEP_MCP=1`: Giữ bật toàn bộ MCP server (vẫn qua bộ lọc read-only khi `REVIEW_GATE_READONLY=1`).
+- `REVIEW_GATE_SESSION_PERSISTENCE=none|archive|keep`: Ghi đè chính sách lưu/dọn phiên review tạm (`REVIEW_GATE_ARCHIVE_SESSIONS=1` / `REVIEW_GATE_KEEP_SESSIONS=1`).

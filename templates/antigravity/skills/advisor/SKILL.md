@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Configure or inspect the Independent Reviewer (review-gate) model, parallel mode, and enabled state. Use when the user runs /advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [workers]|on|off|unlock|status] to switch reviewer speed/model, toggle parallel multi-worker reviews, manage cooldowns, or toggle review-gate.
+description: Configure or inspect the Independent Reviewer (review-gate) model, parallel mode, MCP policy, session persistence, and enabled state. Use when the user runs /advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [workers]|mcp <readonly|off>|sessions <none|archive|keep>|on|off|unlock|status] to switch reviewer speed/model, toggle parallel multi-worker reviews, configure read-only MCP or /resume cleanup, manage cooldowns, or toggle review-gate.
 ---
 
 # /advisor — Configure Independent Reviewer (`review-gate`)
@@ -15,6 +15,8 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.gemini/ant
 - `enabled`: `true` | `false` (default: `true`)
 - `models`: optional ordered array of fallback models (e.g., `["claude-sonnet-5-5-high", "gemini-4-neon-high", "inherit"]`). Backward-compatible with single `model`. Automatic cooldown locking (`model-cooldown-antigravity.json`) triggers only on HTTP `429` rate-limit/quota errors for exact model IDs run via `--run` (other errors still fall back without locking); subagent tiers (`inherit`, `flash_lite`, `flash`, `pro`) do not auto-lock and should only be placed at the end as a final fallback.
 - `cooldownMinutes`: number of minutes to lock a `429` rate-limited model before retrying (default: `30`; `0` disables cooldown).
+- `mcp`: read-only MCP policy (`{"mode": "readonly", "allowServers": [], "denyServers": ["cloakbrowser", "agy-powertools_external"]}` by default; `"off"` disables all MCP servers). Only read-only MCP query tools are permitted in `advisor-readonly` mode; mutating/write MCP tools remain blocked.
+- `sessionPersistence`: `"none"` (default — auto-deletes ephemeral `--run` review conversations so `/resume` stays clean) | `"archive"` (hides from `/resume` while keeping transcripts) | `"keep"`.
 - `parallel`: multi-worker parallel review settings (default: `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`):
   - `enabled`: `true` | `false` — toggle parallel subagent/worker execution.
   - `mode`: `"auto"` (file/module `shard` when multiple files qualify, `perspective` splitting for single-file large diffs) | `"shard"` (module/file sharding only) | `"perspective"` (specialized parallel angles on the same diff).
@@ -31,29 +33,33 @@ Read the existing JSON file first (if missing or invalid, treat as `{"enabled": 
 
 1. **No argument or `status`** (case-insensitive):
    - Do not modify the file.
-   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-antigravity.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-antigravity.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-antigravity.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `flash_lite`, `flash`, `pro`, `<model-id>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `on`, `off`, `unlock`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `mcp`, `sessionPersistence`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-antigravity.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-antigravity.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-antigravity.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `flash_lite`, `flash`, `pro`, `<model-id>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `mcp <readonly|off>`, `sessions <none|archive|keep>`, `on`, `off`, `unlock`).
 2. **`on` or `enable`** (case-insensitive):
-   - Set `enabled: true` (preserve existing `models`/`model`, `cooldownMinutes`, and `parallel`).
+   - Set `enabled: true` (preserve existing `models`/`model`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`).
    - Write the updated JSON back and confirm.
 3. **`off` or `disable`** (case-insensitive):
-   - Set `enabled: false` (preserve existing `models`/`model`, `cooldownMinutes`, and `parallel`).
+   - Set `enabled: false` (preserve existing `models`/`model`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`).
    - Write the updated JSON back and confirm.
 4. **`parallel <on|off|auto|shard|perspective> [maxWorkers]`** (case-insensitive):
    - Start from existing `parallel` (or default `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`).
    - `parallel on` / `parallel enable`: set `parallel.enabled = true`.
    - `parallel off` / `parallel disable`: set `parallel.enabled = false`.
    - `parallel auto|shard|perspective [1..5]`: set `parallel.enabled = true`, `parallel.mode = <mode>`, and if an integer `1..5` is given, set `parallel.maxWorkers`.
-   - Preserve `enabled`, `models`, and `cooldownMinutes`. Write the updated JSON back and confirm.
-5. **`unlock`** (case-insensitive):
+   - Preserve `enabled`, `models`, `cooldownMinutes`, `mcp`, and `sessionPersistence`. Write the updated JSON back and confirm.
+5. **`mcp <readonly|off>` or `sessions <none|archive|keep>`** (case-insensitive):
+   - `mcp readonly` (or `mcp on`): set `mcp.mode = "readonly"`; `mcp off`: set `mcp.mode = "off"`.
+   - `sessions none|archive|keep`: set `sessionPersistence` to that value.
+   - Preserve all other keys, write back, and confirm.
+6. **`unlock`** (case-insensitive):
    - Do not modify `review-gate.json`.
    - Run `node ~/.gemini/antigravity-cli/hooks/review-gate.mjs --clear-cooldown` (Windows PowerShell: `node "$env:USERPROFILE\.gemini\antigravity-cli\hooks\review-gate.mjs" --clear-cooldown`) and confirm cooldowns are cleared.
-6. **Tier (`inherit`, `flash_lite`, `flash`, `pro`, case-insensitive, normalizing `flash-lite` -> `flash_lite`), exact model ID, or comma-separated list**:
-   - First check single fixed keywords (`status`, `on`, `enable`, `off`, `disable`, `unlock`) and `parallel ...` case-insensitively.
+7. **Tier (`inherit`, `flash_lite`, `flash`, `pro`, case-insensitive, normalizing `flash-lite` -> `flash_lite`), exact model ID, or comma-separated list**:
+   - First check single fixed keywords (`status`, `on`, `enable`, `off`, `disable`, `unlock`) and `parallel ...` / `mcp ...` / `sessions ...` case-insensitively.
    - Otherwise split the argument on `,`, trim each segment, and fail closed if any segment is empty (e.g. `a,,b` or trailing `,`), contains spaces, is a reserved keyword, or is duplicated (case-insensitive).
    - Validate **each** item: either one of the 4 tiers (`inherit`, `flash_lite`, `flash`, `pro`, normalizing `flash-lite` -> `flash_lite`), OR matching `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$` AND listed as an exact first-column model ID in `agy models` output (ignore header/status lines). If `agy models` fails or any item is invalid, fail closed without modifying `review-gate.json`.
    - For a comma-separated list, if a tier appears before the last position, reject (or warn) because tiers do not auto-lock/fallback; set `models` to the validated list.
-   - For a single value: if it is a tier, replace `models` with `[<tier>]` (and note if previous fallbacks were replaced); if it is an exact model ID and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled`, `cooldownMinutes`, and `parallel`.
+   - For a single value: if it is a tier, replace `models` with `[<tier>]` (and note if previous fallbacks were replaced); if it is an exact model ID and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`.
    - Write the updated JSON back to `review-gate.json` and confirm in 1-2 lines.
-7. **Any other argument (whitespace-only, contains spaces, invalid characters, empty list segment, or unknown model ID)**:
+8. **Any other argument (whitespace-only, contains spaces, invalid characters, empty list segment, or unknown model ID)**:
    - Do not modify `review-gate.json`.
-   - Show usage: `/advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [1..5]|on|off|unlock|status]`.
+   - Show usage: `/advisor [inherit|flash_lite|flash|pro|<model-id>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [1..5]|mcp <readonly|off>|sessions <none|archive|keep>|on|off|unlock|status]`.

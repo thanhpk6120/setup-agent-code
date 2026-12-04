@@ -5,8 +5,22 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Plugin } from '@opencode/plugin';
+
+const _PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+let _accelMod = null;
+async function getAccel() {
+  if (_accelMod) return _accelMod;
+  for (const rel of ['../hooks/review-gate-accel.mjs', '../common/review-gate-accel.mjs']) {
+    const cand = path.join(_PLUGIN_DIR, rel);
+    if (fs.existsSync(cand)) {
+      _accelMod = await import(pathToFileURL(cand).href);
+      return _accelMod;
+    }
+  }
+  return null;
+}
 
 const DEFAULT_PARALLEL_CONFIG = Object.freeze({
   enabled: true,
@@ -25,7 +39,7 @@ const DEFAULT_CONFIG = {
   parallel: { ...DEFAULT_PARALLEL_CONFIG }
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch']);
 const REVIEW_TOOLS = new Set(['task', 'agent', 'subagent']);
@@ -36,14 +50,14 @@ const READONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'ls', 'view', 'f
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'powershell']);
 const NODE_BINS = new Set(['node', 'node.exe']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS';
 const PACKET_DIR_PREFIX = 'opencode-review-gate-pkt-';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
 const SET_ENV_API_RE = /\bSetEnvironmentVariable\b|\[(?:System\.)?Environment\]::/i;
 const SET_ENV_CALL_RE = /(?:::)\s*SetEnvironmentVariable\b|\.\s*SetEnvironmentVariable\s*\(|\[(?:System\.)?Environment\]::/i;
-const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer (CHỈ ĐỌC) chỉ được phép đọc file (`read`/`list`/`grep`/`glob`) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy shell, web hay tạo subagent.';
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer (CHỈ ĐỌC) chỉ được phép đọc file (`read`/`list`/`grep`/`glob`) hoặc gọi MCP tool chỉ đọc (khi được bật) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy shell, gọi MCP ghi/web hay tạo subagent.';
 
 function extractAgentName(agent) {
   if (!agent) return '';
@@ -336,6 +350,7 @@ function isEnvReadOnly() {
 
 function getConfigPath() {
   if (process.env.OPENCODE_REVIEW_GATE_CONFIG) return process.env.OPENCODE_REVIEW_GATE_CONFIG;
+  if (process.env.REVIEW_GATE_CONFIG) return process.env.REVIEW_GATE_CONFIG;
   return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'review-gate.json');
 }
 
@@ -447,9 +462,11 @@ function loadConfig() {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes, parallel };
+    const mcp = parsed.mcp !== undefined ? parsed.mcp : null;
+    const sessionPersistence = parsed.sessionPersistence !== undefined ? parsed.sessionPersistence : 'none';
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none' };
   }
 }
 
@@ -717,6 +734,7 @@ function summarizeReviewToast(rawText) {
 export default Plugin.define({
   id: 'review-gate',
   async setup(ctx) {
+    const accel = await getAccel();
     const sessions = new Map();
 
     const getState = (sessionID) => {
@@ -754,11 +772,63 @@ export default Plugin.define({
       }
     };
 
+    const isAllowedReadOnlyMcp = (rawName, rawInput = null) => {
+      if (!accel || !rawName) return false;
+      const cfg = loadConfig();
+      const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+      return accel.isReadOnlyMcpTool(rawName, rawInput, effMcp);
+    };
+
+    const MAX_READONLY_TOOL_INPUTS = 256;
+    const readonlyToolInputs = new Map();
+    const extractToolCallId = (event) => String(event?.id || event?.callID || event?.callId || event?.toolCallId || '').trim();
+    const rememberReadOnlyInput = (callId, input) => {
+      if (!callId) return;
+      if (readonlyToolInputs.has(callId)) readonlyToolInputs.delete(callId);
+      else if (readonlyToolInputs.size >= MAX_READONLY_TOOL_INPUTS) {
+        const oldestKey = readonlyToolInputs.keys().next().value;
+        if (oldestKey !== undefined) readonlyToolInputs.delete(oldestKey);
+      }
+      readonlyToolInputs.set(callId, input ?? null);
+    };
+
     if (ctx.permission && typeof ctx.permission.hook === 'function') {
       await ctx.permission.hook('evaluate', (event) => {
         if (!isEnvReadOnly() && !isAdvisorReadOnlyAgent(event?.agent)) return;
-        const action = String(event?.action || '').trim().toLowerCase();
+        const rawAction = String(event?.action || '').trim();
+        const action = rawAction.toLowerCase();
         if (READONLY_ACTIONS.has(action)) return;
+        const sourceId = event?.source?.type === 'tool' ? String(event?.source?.id || '').trim() : '';
+        const cachedInput = sourceId && readonlyToolInputs.has(sourceId)
+          ? readonlyToolInputs.get(sourceId)
+          : undefined;
+        const targetInput = event?.input ?? cachedInput ?? event?.metadata;
+        if (action === 'mcp.use' && accel) {
+          const cfg = loadConfig();
+          const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+          if (effMcp.mode !== 'off') {
+            const resources = Array.isArray(event?.resources)
+              ? event.resources.map((r) => String(r || '').trim()).filter(Boolean)
+              : (event?.resource ? [String(event.resource).trim()] : []);
+            const isSafeMcpUseResource = (res) => {
+              if (!res || /[*?]/.test(res)) return false;
+              const parsed = typeof accel.parseMcpToolName === 'function'
+                ? accel.parseMcpToolName(res, targetInput, effMcp)
+                : null;
+              if (parsed?.isMcp || /[:/]/.test(res)) {
+                return accel.isReadOnlyMcpTool(res, targetInput, effMcp);
+              }
+              if (/^[A-Za-z0-9._-]+$/.test(res)) {
+                return accel.isMcpServerAllowed(res, effMcp);
+              }
+              return false;
+            };
+            if (resources.length > 0 && resources.every(isSafeMcpUseResource)) {
+              return;
+            }
+          }
+        }
+        if (isAllowedReadOnlyMcp(rawAction, targetInput)) return;
         event.effect = 'deny';
         event.message = READONLY_DENY_REASON;
       });
@@ -766,9 +836,14 @@ export default Plugin.define({
 
     if (ctx.tool && typeof ctx.tool.hook === 'function') {
       await ctx.tool.hook('execute.before', (event) => {
-        const tool = String(event?.tool || '').trim().toLowerCase();
+        const rawTool = String(event?.tool || '').trim();
+        const tool = rawTool.toLowerCase();
         if (isEnvReadOnly() || isAdvisorReadOnlyAgent(event?.agent)) {
           if (READONLY_TOOLS.has(tool)) return;
+          if (isAllowedReadOnlyMcp(rawTool, event?.input)) {
+            rememberReadOnlyInput(extractToolCallId(event), event?.input);
+            return;
+          }
           throw new Error(READONLY_DENY_REASON);
         }
         if (event?.sessionID) {
@@ -792,6 +867,8 @@ export default Plugin.define({
       });
 
       await ctx.tool.hook('execute.after', async (event) => {
+        const finishedCallId = extractToolCallId(event);
+        if (finishedCallId) readonlyToolInputs.delete(finishedCallId);
         if (isEnvReadOnly() || isAdvisorReadOnlyAgent(event?.agent)) return;
         const tool = String(event.tool || '').toLowerCase();
         const cfg = loadConfig();
@@ -991,12 +1068,27 @@ export default Plugin.define({
           }
         }
       }
+      const accel = await getAccel();
+      const cfgMcpOff = accel
+        ? accel.resolveEffectiveMcpConfig(config.mcp).mode === 'off'
+        : (() => {
+            const envMcp = String(process.env.REVIEW_GATE_MCP ?? '').trim().toLowerCase();
+            if (['0', 'false', 'off', 'none', 'disabled'].includes(envMcp)) return true;
+            if (['1', 'true', 'on', 'readonly', 'read-only'].includes(envMcp)) return false;
+            if (process.env.REVIEW_GATE_KEEP_MCP === '1' || process.env.REVIEW_GATE_KEEP_MCP === 'true') return false;
+            if (config.mcp === false || config.mcp?.enabled === false) return true;
+            if (typeof config.mcp === 'string') return ['0', 'false', 'off', 'none', 'disabled'].includes(config.mcp.trim().toLowerCase());
+            return ['off', 'none', 'disabled'].includes(String(config.mcp?.mode ?? '').trim().toLowerCase());
+          })();
+      const mcpStopRule = !cfgMcpOff
+        ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'
+        : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP/web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;';
       await ctx.session.synthetic({
         sessionID: event.sessionID,
         text: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
           `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelTaskHint} — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`,
-          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;',
+          mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
           '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'

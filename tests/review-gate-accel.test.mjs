@@ -4,13 +4,17 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 
+import http from 'node:http';
 import {
   DEFAULT_COOLDOWN_MINUTES,
+  DEFAULT_MCP_CONFIG,
+  DEFAULT_MCP_DENY_SERVERS,
   DEFAULT_PARALLEL_CONFIG,
+  DEFAULT_SESSION_PERSISTENCE,
   DEFAULT_STALL_TIMEOUT_MS,
   appendStreamError,
   buildDeterministicReviewPrompt,
@@ -28,16 +32,23 @@ import {
   formatStreamError,
   getCheckpointPath,
   getCodexDisableMcpArgs,
+  getFilteredClaudeMcpServers,
+  isMcpServerAllowed,
   isRateLimit429,
+  isReadOnlyMcpTool,
   loadCheckpoint,
   markModelCooldown,
   mergeShardResults,
+  normalizeMcpConfig,
   normalizeParallelConfig,
   normalizeReviewGateConfig,
+  normalizeSessionPersistence,
   planModelCandidates,
   planReviewShards,
   prefixHttpStatus,
   readModelCooldowns,
+  resolveEffectiveMcpConfig,
+  resolveEffectiveSessionPersistence,
   resolvePriorCheckpoint,
   resolveStallTimeoutMs,
   runLocalStaticPrechecks,
@@ -49,6 +60,7 @@ const AGY_HOOK = path.join(ROOT, 'templates', 'hooks', 'antigravity', 'review-ga
 const CLAUDE_HOOK = path.join(ROOT, 'templates', 'hooks', 'claude', 'review-gate.mjs');
 const CODEX_HOOK = path.join(ROOT, 'templates', 'hooks', 'codex', 'review-gate.mjs');
 const OPENCODE_HOOK = path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate-run.mjs');
+const OPENCODE_PLUGIN = path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate.js');
 
 function cleanAccelEnv(dir, extra = {}) {
   const env = {};
@@ -59,7 +71,10 @@ function cleanAccelEnv(dir, extra = {}) {
     'OPENCODE_CONFIG_DIR',
     'OPENCODE_CONFIG_CONTENT',
     'CODEX_HOME',
-    'CLAUDE_CONFIG_DIR'
+    'CLAUDE_CONFIG_DIR',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_CONVERSATION_ID'
   ]);
   for (const [k, v] of Object.entries(process.env)) {
     if (k.startsWith('REVIEW_GATE_') || blockedKeys.has(k)) continue;
@@ -410,7 +425,13 @@ test('Pillar 3 & 4: MCP disabled flags, deterministic static prefix, and opt-in 
     const keepCalls = fs.readFileSync(claudeArgsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
     assert.ok(!keepCalls[0].includes('--strict-mcp-config'));
 
-    // Codex stub verifies mcp_servers.<id>.enabled=false + --continue omits --ephemeral & exec resume enforces sandbox_mode="read-only" (#1)
+    // Codex stub: default readonly mode keeps gitnexus enabled while disabling denied servers (cloakbrowser);
+    // --continue omits --ephemeral & exec resume enforces sandbox_mode="read-only" (#1)
+    const codexCfgDir = path.join(dir, 'codex-home');
+    fs.writeFileSync(
+      path.join(codexCfgDir, 'config.toml'),
+      '[mcp_servers.gitnexus]\r\ncommand = "npx"\r\n[mcp_servers.cloakbrowser]\r\ncommand = "node"\r\n[mcp_servers."my-server"]\r\ncommand = "node"\r\n'
+    );
     const codexStub = path.join(dir, 'codex-stub.mjs');
     fs.writeFileSync(codexStub, [
       'import fs from "node:fs";',
@@ -427,9 +448,22 @@ test('Pillar 3 & 4: MCP disabled flags, deterministic static prefix, and opt-in 
     });
     assert.equal(codexR1.status, 0, codexR1.stderr);
     const codexR1Args = JSON.parse(fs.readFileSync(codexArgsLog, 'utf8').trim().split(/\r?\n/)[0]);
-    assert.ok(codexR1Args.includes('mcp_servers.gitnexus.enabled=false'));
-    assert.ok(codexR1Args.includes('mcp_servers.my-server.enabled=false'));
+    assert.ok(!codexR1Args.includes('mcp_servers.gitnexus.enabled=false'), 'Default readonly mode must keep gitnexus enabled on Codex');
+    assert.ok(!codexR1Args.includes('mcp_servers.my-server.enabled=false'));
+    assert.ok(codexR1Args.includes('mcp_servers.cloakbrowser.enabled=false'), 'Default readonly mode must disable cloakbrowser on Codex');
     assert.ok(!codexR1Args.includes('--ephemeral'), 'Codex --continue Round 1 must omit --ephemeral');
+
+    // Explicit REVIEW_GATE_MCP=off disables ALL Codex MCP servers
+    fs.writeFileSync(codexArgsLog, '');
+    const codexOff = spawnSync(process.execPath, [CODEX_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CODEX_BIN: codexBin, LOG_ARGS: codexArgsLog, REVIEW_GATE_MCP: 'off' }
+    });
+    assert.equal(codexOff.status, 0, codexOff.stderr);
+    const codexOffArgs = JSON.parse(fs.readFileSync(codexArgsLog, 'utf8').trim().split(/\r?\n/)[0]);
+    assert.ok(codexOffArgs.includes('mcp_servers.gitnexus.enabled=false'));
+    assert.ok(codexOffArgs.includes('mcp_servers.my-server.enabled=false'));
+    assert.ok(codexOffArgs.includes('--ephemeral'), 'Codex non-continue run must pass --ephemeral');
 
     fs.writeFileSync(codexArgsLog, '');
     const codexR2 = spawnSync(process.execPath, [CODEX_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'app.js'], {
@@ -603,11 +637,11 @@ test('Pillar 5 & 6: parallel sharding + fail-closed merge + sub-second static pr
     assert.equal(shardRun?.status, 'done');
     assert.equal(shardRun?.outputTokens, 27);
 
-    // OpenCode runner disables each MCP from opencode.json and preserves existing OPENCODE_CONFIG_CONTENT keys
+    // OpenCode runner: default readonly mode keeps memorix/gitnexus enabled while disabling cloakbrowser; REVIEW_GATE_MCP=off disables all
     const ocCfgDir = path.join(dir, 'oc-cfg');
     fs.mkdirSync(ocCfgDir, { recursive: true });
     fs.writeFileSync(path.join(ocCfgDir, 'opencode.json'), JSON.stringify({
-      mcp: { memorix: { type: 'local', enabled: true }, gitnexus: { type: 'local', enabled: true } }
+      mcp: { memorix: { type: 'local', enabled: true }, gitnexus: { type: 'local', enabled: true }, cloakbrowser: { type: 'local', enabled: true } }
     }));
     const ocEnvLog = path.join(dir, 'oc-merged-env.txt');
     const ocStub = path.join(dir, 'oc-mcp-stub.mjs');
@@ -636,8 +670,30 @@ test('Pillar 5 & 6: parallel sharding + fail-closed merge + sub-second static pr
     assert.equal(ocMcpRes.status, 0, ocMcpRes.stderr);
     const mergedOcCfg = JSON.parse(fs.readFileSync(ocEnvLog, 'utf8'));
     assert.equal(mergedOcCfg.theme, 'dark');
-    assert.equal(mergedOcCfg.mcp.memorix.enabled, false);
-    assert.equal(mergedOcCfg.mcp.gitnexus.enabled, false);
+    assert.equal(mergedOcCfg.mcp.memorix, undefined, 'Default readonly mode keeps memorix enabled on OpenCode');
+    assert.equal(mergedOcCfg.mcp.gitnexus, undefined, 'Default readonly mode keeps gitnexus enabled on OpenCode');
+    assert.equal(mergedOcCfg.mcp.cloakbrowser.enabled, false, 'Default readonly mode disables cloakbrowser on OpenCode');
+
+    const ocMcpOffRes = spawnSync(
+      process.execPath,
+      [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', shardRepo, '--files', 'modA/a.js'],
+      {
+        encoding: 'utf8',
+        env: cleanAccelEnv(dir, {
+          OPENCODE_REVIEW_GATE_CONFIG: ocGateCfg,
+          REVIEW_GATE_OPENCODE_BIN: ocBin,
+          OPENCODE_CONFIG_DIR: ocCfgDir,
+          OPENCODE_CONFIG_CONTENT: JSON.stringify({ theme: 'dark' }),
+          REVIEW_GATE_MCP: 'off',
+          LOG_ENV: ocEnvLog
+        })
+      }
+    );
+    assert.equal(ocMcpOffRes.status, 0, ocMcpOffRes.stderr);
+    const mergedOcOffCfg = JSON.parse(fs.readFileSync(ocEnvLog, 'utf8'));
+    assert.equal(mergedOcOffCfg.mcp.memorix.enabled, false);
+    assert.equal(mergedOcOffCfg.mcp.gitnexus.enabled, false);
+    assert.equal(mergedOcOffCfg.mcp.cloakbrowser.enabled, false);
 
     // #17: checkTomlBasic accepts repeated [[array_of_tables]] subtables and quoted keys with spaces
     const validTomlRepo = path.join(dir, 'toml-aot-repo');
@@ -1151,7 +1207,9 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
       model: 'claude-sonnet-4-6',
       models: ['claude-sonnet-4-6'],
       cooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
-      parallel: { ...DEFAULT_PARALLEL_CONFIG }
+      parallel: { ...DEFAULT_PARALLEL_CONFIG },
+      mcp: { mode: DEFAULT_MCP_CONFIG.mode, allowServers: [], denyServers: [...DEFAULT_MCP_DENY_SERVERS] },
+      sessionPersistence: DEFAULT_SESSION_PERSISTENCE
     });
     const multi = normalizeReviewGateConfig({
       enabled: true,
@@ -2860,6 +2918,1009 @@ test('Parallel review-gate config (auto/shard/perspective), sub-dir/file shardin
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;
     }
+    trashTempDir(dir);
+  }
+});
+
+test('Read-only MCP filtering and ephemeral session cleanup across all 5 agents', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-mcp-sess-'));
+  try {
+    // 1. Unit tests for MCP & session config normalization
+    assert.deepEqual(normalizeMcpConfig(undefined), {
+      mode: 'readonly',
+      allowServers: [],
+      denyServers: ['cloakbrowser', 'agy-powertools_external']
+    });
+    assert.equal(normalizeMcpConfig('off').mode, 'off');
+    assert.equal(normalizeMcpConfig(false).mode, 'off');
+    assert.equal(normalizeSessionPersistence(undefined), 'none');
+    assert.equal(normalizeSessionPersistence('archive'), 'archive');
+    assert.equal(normalizeSessionPersistence('keep'), 'keep');
+    assert.equal(normalizeSessionPersistence('ephemeral'), 'none');
+
+    const defaultMcp = normalizeMcpConfig(null);
+    assert.equal(isMcpServerAllowed('gitnexus', defaultMcp), true);
+    assert.equal(isMcpServerAllowed('context7', defaultMcp), true);
+    assert.equal(isMcpServerAllowed('memorix', defaultMcp), true);
+    assert.equal(isMcpServerAllowed('company-atlassian', defaultMcp), true);
+    assert.equal(isMcpServerAllowed('cloakbrowser', defaultMcp), false);
+    assert.equal(isMcpServerAllowed('agy-powertools_external', defaultMcp), false);
+
+    // 2. Read-only MCP tool classification across all naming styles & servers
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"gitnexus"', ToolName: '"query"' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"gitnexus"', ToolName: '"rename"' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"context7"', ToolName: '"resolve-library-id"' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"context7"', ToolName: '"query-docs"' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"memorix"', ToolName: '"memorix_search"' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"memorix"', ToolName: '"memorix_store"' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"memorix"', ToolName: '"memorix_session_start"' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"company-atlassian"', ToolName: '"jira_get_issue"' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"company-atlassian"', ToolName: '"confluence_get_comments"' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"company-atlassian"', ToolName: '"jira_create_issue"' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"company-atlassian"', ToolName: '"confluence_add_comment"' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: '"cloakbrowser"', ToolName: '"get_text"' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('list_resources', { ServerName: 'gitnexus' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('list_resources', {}, defaultMcp), false, 'list_resources without ServerName must fail closed');
+    assert.equal(isReadOnlyMcpTool('mcp__gitnexus__impact', {}, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_store', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp_company-atlassian_jira_search', {}, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp_company-atlassian_jira_update_issue', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp_gitnexus_query', {}, { mode: 'off' }), false);
+
+    // 3. Claude filtered --mcp-config + --no-session-persistence
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    initTempGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'a.js'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'a.js'), 'export const x = 2;\n');
+
+    const baseEnv = cleanAccelEnv(dir);
+    fs.writeFileSync(path.join(baseEnv.HOME, '.claude.json'), JSON.stringify({
+      mcpServers: {
+        gitnexus: { command: 'gitnexus', args: ['mcp'] },
+        memorix: { command: 'memorix', args: ['serve'] },
+        cloakbrowser: { command: 'node', args: ['cb.mjs'] }
+      }
+    }));
+    const claudeStub = path.join(dir, 'claude-mcp-stub.mjs');
+    fs.writeFileSync(claudeStub, [
+      'import fs from "node:fs";',
+      'const argv = process.argv.slice(2);',
+      'const idx = argv.indexOf("--mcp-config");',
+      'const cfg = idx >= 0 && fs.existsSync(argv[idx + 1]) ? JSON.parse(fs.readFileSync(argv[idx + 1], "utf8")) : null;',
+      'fs.writeFileSync(process.env.OUT_LOG, JSON.stringify({ argv, cfg }));',
+      'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
+    ].join('\n'));
+    const claudeBin = makeShim(dir, 'claude-mcp-stub', claudeStub);
+    const claudeOutLog = path.join(dir, 'claude-out.json');
+    const claudeRes = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CLAUDE_BIN: claudeBin, OUT_LOG: claudeOutLog }
+    });
+    assert.equal(claudeRes.status, 0, claudeRes.stderr);
+    const claudeRunInfo = JSON.parse(fs.readFileSync(claudeOutLog, 'utf8'));
+    assert.ok(claudeRunInfo.argv.includes('--strict-mcp-config'));
+    assert.ok(claudeRunInfo.argv.includes('--mcp-config'));
+    assert.ok(claudeRunInfo.argv.includes('--allowedTools'));
+    const allowedIdx = claudeRunInfo.argv.indexOf('--allowedTools');
+    assert.ok(claudeRunInfo.argv[allowedIdx + 1].includes('mcp__gitnexus__*'));
+    assert.ok(claudeRunInfo.argv[allowedIdx + 1].includes('mcp__memorix__*'));
+    assert.ok(!claudeRunInfo.argv[allowedIdx + 1].includes('cloakbrowser'));
+    assert.ok(claudeRunInfo.argv.includes('--no-session-persistence'));
+    assert.ok(claudeRunInfo.cfg?.mcpServers?.gitnexus, 'Filtered Claude MCP config must include gitnexus');
+    assert.ok(claudeRunInfo.cfg?.mcpServers?.memorix, 'Filtered Claude MCP config must include memorix');
+    assert.equal(claudeRunInfo.cfg?.mcpServers?.cloakbrowser, undefined, 'Filtered Claude MCP config must exclude cloakbrowser');
+
+    // 4. OpenCode passes --archived on non-continue runs and omits it on --continue
+    const ocArgsLog = path.join(dir, 'oc-args.jsonl');
+    const ocStub = path.join(dir, 'oc-arch-stub.mjs');
+    fs.writeFileSync(ocStub, [
+      'import fs from "node:fs";',
+      'fs.appendFileSync(process.env.LOG_ARGS, JSON.stringify(process.argv.slice(2)) + "\\n");',
+      'console.log(JSON.stringify({ type: "text", sessionID: "oc_sess_arch", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocBin = makeShim(dir, 'oc-arch-stub', ocStub);
+    const ocNoCont = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_OPENCODE_BIN: ocBin, LOG_ARGS: ocArgsLog }
+    });
+    assert.equal(ocNoCont.status, 0, ocNoCont.stderr);
+    const ocNoContArgs = JSON.parse(fs.readFileSync(ocArgsLog, 'utf8').trim().split(/\r?\n/)[0]);
+    assert.ok(ocNoContArgs.includes('--archived'), 'OpenCode default review run must pass --archived so /resume stays clean');
+
+    fs.writeFileSync(ocArgsLog, '');
+    const ocCont = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_OPENCODE_BIN: ocBin, LOG_ARGS: ocArgsLog }
+    });
+    assert.equal(ocCont.status, 0, ocCont.stderr);
+    const ocContArgs = JSON.parse(fs.readFileSync(ocArgsLog, 'utf8').trim().split(/\r?\n/)[0]);
+    assert.ok(!ocContArgs.includes('--archived'), 'OpenCode --continue run must omit --archived');
+
+    // 5. Antigravity ConversationService cleanup (DeleteConversation for none, UpdateConversation archived=true for archive; never deletes parent)
+    const lsCalls = [];
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        lsCalls.push({ url: req.url, csrf: req.headers['x-antigravity-csrf-token'], body: JSON.parse(body || '{}') });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address();
+      const agyConvStub = path.join(dir, 'agy-conv-stub.mjs');
+      fs.writeFileSync(agyConvStub, [
+        'console.log(JSON.stringify({ event: "init", conversation_id: "11111111-1111-4111-8111-111111111111", init: { model: "gemini-4-neon-xhigh" } }));',
+        'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+      ].join('\n'));
+      const agyConvBin = makeShim(dir, 'agy-conv-stub', agyConvStub);
+      const agyCfg = path.join(dir, 'agy-mcp-cfg.json');
+      fs.writeFileSync(agyCfg, JSON.stringify({ enabled: true, models: ['gemini-4-neon-xhigh'] }));
+
+      const spawnAsync = (cmd, args, opts) => new Promise((resolve, reject) => {
+        const child = spawn(cmd, args, opts);
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (d) => { stdout += d; });
+        child.stderr?.on('data', (d) => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+      });
+
+      const agyDelRes = await spawnAsync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          REVIEW_GATE_CONFIG: agyCfg,
+          REVIEW_GATE_AGY_BIN: agyConvBin,
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+          ANTIGRAVITY_CONVERSATION_ID: '99999999-9999-4999-8999-999999999999'
+        }
+      });
+      assert.equal(agyDelRes.status, 0, agyDelRes.stderr);
+      assert.equal(lsCalls.length, 1);
+      assert.equal(lsCalls[0].url, '/product.v1.ConversationService/DeleteConversation');
+      assert.equal(lsCalls[0].body.conversationId, '11111111-1111-4111-8111-111111111111');
+      assert.equal(lsCalls[0].csrf, 'test-csrf');
+
+      lsCalls.length = 0;
+      const agyArchRes = await spawnAsync(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          REVIEW_GATE_CONFIG: agyCfg,
+          REVIEW_GATE_AGY_BIN: agyConvBin,
+          REVIEW_GATE_SESSION_PERSISTENCE: 'archive',
+          ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+          ANTIGRAVITY_CONVERSATION_ID: '99999999-9999-4999-8999-999999999999'
+        }
+      });
+      assert.equal(agyArchRes.status, 0, agyArchRes.stderr);
+      assert.equal(lsCalls.length, 1);
+      assert.equal(lsCalls[0].url, '/product.v1.ConversationService/UpdateConversation');
+      assert.deepEqual(lsCalls[0].body, {
+        conversationId: '11111111-1111-4111-8111-111111111111',
+        annotations: { archived: true }
+      });
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    // 6. PreToolUse / plugin / OMP guards allow read-only MCPs and block mutating or denied-server MCPs
+    const emptyCfg = path.join(dir, 'empty-rg.json');
+    fs.writeFileSync(emptyCfg, JSON.stringify({ enabled: true, models: ['inherit'] }));
+
+    const agyPreAllowed = spawnSync(process.execPath, [AGY_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', arguments: { ServerName: 'gitnexus', ToolName: 'query' } } }),
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CONFIG: emptyCfg, REVIEW_GATE_READONLY: '1' }
+    });
+    assert.equal(agyPreAllowed.status, 0);
+    assert.equal(agyPreAllowed.stdout, '', 'Antigravity PreToolUse must allow read-only gitnexus MCP');
+
+    const agyPreDenied = spawnSync(process.execPath, [AGY_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ toolCall: { name: 'call_mcp_tool', arguments: { ServerName: 'memorix', ToolName: 'memorix_store' } } }),
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CONFIG: emptyCfg, REVIEW_GATE_READONLY: '1' }
+    });
+    assert.equal(JSON.parse(agyPreDenied.stdout).decision, 'deny', 'Antigravity PreToolUse must block mutating memorix_store');
+
+    const claudePreAllowed = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ tool_name: 'mcp__context7__query-docs', tool_input: {} }),
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CONFIG: emptyCfg, REVIEW_GATE_READONLY: '1' }
+    });
+    assert.equal(claudePreAllowed.status, 0, 'Claude PreToolUse must allow mcp__context7__query-docs');
+    assert.equal(claudePreAllowed.stdout, '');
+
+    const claudePreDenied = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ tool_name: 'mcp__company-atlassian__jira_create_issue', tool_input: {} }),
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CONFIG: emptyCfg, REVIEW_GATE_READONLY: '1' }
+    });
+    assert.equal(claudePreDenied.status, 2, 'Claude PreToolUse must block mutating Jira MCP tool');
+
+    const codexPreAllowed = spawnSync(process.execPath, [CODEX_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ tool_name: 'mcp__memorix__memorix_search', tool_input: {} }),
+      encoding: 'utf8',
+      env: { ...baseEnv, REVIEW_GATE_CONFIG: emptyCfg, REVIEW_GATE_READONLY: '1' }
+    });
+    assert.equal(codexPreAllowed.status, 0, 'Codex PreToolUse must allow mcp__memorix__memorix_search');
+    assert.equal(codexPreAllowed.stdout, '');
+
+    const ocPluginSrc = fs.readFileSync(path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate.js'), 'utf8')
+      .replace("import { Plugin } from '@opencode/plugin';", 'const Plugin = { define: (def) => def };');
+    fs.mkdirSync(path.join(dir, 'hooks'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-accel.mjs'), path.join(dir, 'hooks', 'review-gate-accel.mjs'));
+    fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
+    const ocPluginModFile = path.join(dir, 'plugins', 'oc-mcp-plugin.mjs');
+    fs.writeFileSync(ocPluginModFile, ocPluginSrc);
+    const prevOcCfgEnv = process.env.OPENCODE_REVIEW_GATE_CONFIG;
+    const prevOmpCfgEnv = process.env.OMP_REVIEW_GATE_CONFIG;
+    const prevMcpEnv = process.env.REVIEW_GATE_MCP;
+    const prevKeepMcpEnv = process.env.REVIEW_GATE_KEEP_MCP;
+    process.env.OPENCODE_REVIEW_GATE_CONFIG = emptyCfg;
+    process.env.OMP_REVIEW_GATE_CONFIG = emptyCfg;
+    delete process.env.REVIEW_GATE_MCP;
+    delete process.env.REVIEW_GATE_KEEP_MCP;
+    try {
+      const ocMod = await import(pathToFileURL(ocPluginModFile).href);
+      const ocHooks = {};
+      await ocMod.default.setup({
+        permission: { hook: async (name, fn) => { ocHooks[`permission:${name}`] = fn; } },
+        tool: { hook: async (name, fn) => { ocHooks[`tool:${name}`] = fn; } },
+        session: { hook: async (name, fn) => { ocHooks[`session:${name}`] = fn; }, synthetic: async () => {} }
+      });
+      assert.doesNotThrow(() => ocHooks['tool:execute.before']({ agent: 'advisor-readonly', tool: 'mcp_gitnexus_query', input: {} }));
+      assert.throws(() => ocHooks['tool:execute.before']({ agent: 'advisor-readonly', tool: 'mcp_memorix_memorix_store', input: {} }), /CHỈ ĐỌC/);
+      const ocPermAllow = { agent: 'advisor-readonly', action: 'mcp_memorix_memorix_search' };
+      ocHooks['permission:evaluate'](ocPermAllow);
+      assert.notEqual(ocPermAllow.effect, 'deny');
+      const ocPermDeny = { agent: 'advisor-readonly', action: 'mcp_cloakbrowser_navigate' };
+      ocHooks['permission:evaluate'](ocPermDeny);
+      assert.equal(ocPermDeny.effect, 'deny');
+      // Conditional Memorix tool: tool:execute.before -> permission:evaluate (source.id only, no event.input) -> tool:execute.after cleanup
+      assert.doesNotThrow(() => ocHooks['tool:execute.before']({ id: 'call_cond_1', agent: 'advisor-readonly', tool: 'mcp_memorix_memorix_knowledge', input: { action: 'status' } }));
+      const ocPermCondAllow = { agent: 'advisor-readonly', action: 'mcp_memorix_memorix_knowledge', source: { type: 'tool', messageID: 'm1', id: 'call_cond_1' } };
+      ocHooks['permission:evaluate'](ocPermCondAllow);
+      assert.notEqual(ocPermCondAllow.effect, 'deny', 'permission.evaluate must inherit cached tool input from tool:execute.before');
+      await ocHooks['tool:execute.after']({ id: 'call_cond_1', agent: 'advisor-readonly', tool: 'mcp_memorix_memorix_knowledge' });
+      const ocPermCondCleared = { agent: 'advisor-readonly', action: 'mcp_memorix_memorix_knowledge', source: { type: 'tool', messageID: 'm1', id: 'call_cond_1' } };
+      ocHooks['permission:evaluate'](ocPermCondCleared);
+      assert.equal(ocPermCondCleared.effect, 'deny', 'tool:execute.after must evict cached input before readonly early return');
+      // OpenCode v2 `action: 'mcp.use'` permission checks allowed/denied server resources, prefix/tool/glob safety & wildcard deny
+      const ocMcpUseAllow = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['gitnexus'] };
+      ocHooks['permission:evaluate'](ocMcpUseAllow);
+      assert.notEqual(ocMcpUseAllow.effect, 'deny', 'mcp.use must allow permitted readonly server gitnexus');
+      const ocMcpUseReadTool = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['gitnexus:query'] };
+      ocHooks['permission:evaluate'](ocMcpUseReadTool);
+      assert.notEqual(ocMcpUseReadTool.effect, 'deny', 'mcp.use must allow readonly prefixed tool gitnexus:query');
+      const ocMcpUseDeny = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['cloakbrowser'] };
+      ocHooks['permission:evaluate'](ocMcpUseDeny);
+      assert.equal(ocMcpUseDeny.effect, 'deny', 'mcp.use must deny blocked server cloakbrowser');
+      const ocMcpUseBlockedTool = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['cloakbrowser:navigate'] };
+      ocHooks['permission:evaluate'](ocMcpUseBlockedTool);
+      assert.equal(ocMcpUseBlockedTool.effect, 'deny', 'mcp.use must deny blocked server tool cloakbrowser:navigate');
+      const ocMcpUseWriteToolColon = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['memorix:memorix_store'] };
+      ocHooks['permission:evaluate'](ocMcpUseWriteToolColon);
+      assert.equal(ocMcpUseWriteToolColon.effect, 'deny', 'mcp.use must deny write MCP tool memorix:memorix_store');
+      const ocMcpUseWriteToolBare = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['memorix_store'] };
+      ocHooks['permission:evaluate'](ocMcpUseWriteToolBare);
+      assert.equal(ocMcpUseWriteToolBare.effect, 'deny', 'mcp.use must deny write MCP tool memorix_store');
+      const ocMcpUseSlash = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['memorix/memorix_store'] };
+      ocHooks['permission:evaluate'](ocMcpUseSlash);
+      assert.equal(ocMcpUseSlash.effect, 'deny', 'mcp.use must deny slash-formatted mutating MCP resource');
+      const ocMcpUseGlob = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['gitnexus*'] };
+      ocHooks['permission:evaluate'](ocMcpUseGlob);
+      assert.equal(ocMcpUseGlob.effect, 'deny', 'mcp.use must deny partial glob gitnexus*');
+      const ocMcpUseDoubleStar = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['**'] };
+      ocHooks['permission:evaluate'](ocMcpUseDoubleStar);
+      assert.equal(ocMcpUseDoubleStar.effect, 'deny', 'mcp.use must deny glob **');
+      const ocMcpUseWildcard = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['*'] };
+      ocHooks['permission:evaluate'](ocMcpUseWildcard);
+      assert.equal(ocMcpUseWildcard.effect, 'deny', 'mcp.use must deny wildcard *');
+      process.env.REVIEW_GATE_MCP = 'off';
+      try {
+        const ocMcpUseOff = { agent: 'advisor-readonly', action: 'mcp.use', resources: ['gitnexus'] };
+        ocHooks['permission:evaluate'](ocMcpUseOff);
+        assert.equal(ocMcpUseOff.effect, 'deny', 'mcp.use must deny all servers when REVIEW_GATE_MCP=off');
+      } finally {
+        delete process.env.REVIEW_GATE_MCP;
+      }
+
+      const ompTsSrc = fs.readFileSync(path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts'), 'utf8');
+      const ompTsFile = path.join(dir, 'omp-mcp.ts');
+      fs.writeFileSync(ompTsFile, ompTsSrc);
+      const ompMod = await import(pathToFileURL(ompTsFile).href);
+      const ompHandlers = {};
+      ompMod.default({ on: (ev, fn) => { ompHandlers[ev] = fn; } });
+      assert.equal(ompHandlers.tool_call({ toolName: 'mcp_gitnexus_impact' }, { agent: { name: 'advisor-readonly' } }), undefined);
+      assert.equal(ompHandlers.tool_call({ toolName: 'mcp_memorix_memorix_store' }, { agent: { name: 'advisor-readonly' } })?.block, true);
+      assert.equal(ompHandlers.tool_call({ toolName: 'mcp_cloakbrowser_click' }, { agent: { name: 'advisor-readonly' } })?.block, true);
+    } finally {
+      if (prevOcCfgEnv === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
+      else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfgEnv;
+      if (prevOmpCfgEnv === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+      else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfgEnv;
+      if (prevMcpEnv === undefined) delete process.env.REVIEW_GATE_MCP;
+      else process.env.REVIEW_GATE_MCP = prevMcpEnv;
+      if (prevKeepMcpEnv === undefined) delete process.env.REVIEW_GATE_KEEP_MCP;
+      else process.env.REVIEW_GATE_KEEP_MCP = prevKeepMcpEnv;
+    }
+  } finally {
+    trashTempDir(dir);
+  }
+});
+
+test('Security and edge-case regressions for read-only MCP and ephemeral session handling', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-mcp-reg-'));
+  const savedHome = process.env.HOME;
+  const savedUserProfile = process.env.USERPROFILE;
+  const savedClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const defaultMcp = normalizeMcpConfig(null);
+
+    // 1. denyServers: null keeps defaults; [] overrides to empty
+    assert.deepEqual(normalizeMcpConfig({ denyServers: null }).denyServers, ['cloakbrowser', 'agy-powertools_external']);
+    assert.deepEqual(normalizeMcpConfig({ denyServers: [] }).denyServers, []);
+
+    // 2. Memorix conditional/mutating tools & DB query/cypher scoping
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_dashboard', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_knowledge', { action: 'status' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_knowledge', { action: 'lint' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_knowledge', { action: 'workflow_list' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_knowledge', { action: 'proposal_apply' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_knowledge', { action: 'compile' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_knowledge', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_continuity', { action: 'show' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_continuity', { action: 'list' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_continuity', { action: 'start' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_continuity', { action: 'record' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_evidence', { action: 'list' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_evidence', { action: 'get' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_evidence', { action: 'sync' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_evidence', { action: 'stale' }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_poll', {}, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_poll', { markInboxRead: false }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_poll', { markInboxRead: true }, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__memorix__memorix_poll', '{malformed', defaultMcp), false);
+
+    assert.equal(isReadOnlyMcpTool('mcp__gitnexus__query', {}, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'gitnexus', ToolName: 'cypher' }, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__postgres__query', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__neo4j__cypher', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'sqlite', ToolName: 'query' }, defaultMcp), false);
+
+    // 3. camelCase splitting, canonical '-'/'_' matching, custom underscore servers
+    assert.equal(isReadOnlyMcpTool('mcp__jira__getIssue', {}, defaultMcp), true);
+    assert.equal(isReadOnlyMcpTool('mcp__api__read_writeFile', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__jira__get_deleteIssue', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('mcp__agy_powertools_external__external_list_workers', {}, defaultMcp), false);
+    assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'agy_powertools_external', ToolName: 'external_list_workers' }, defaultMcp), false);
+    const allowAtlassianOnly = normalizeMcpConfig({ allowServers: ['company-atlassian'] });
+    assert.equal(isReadOnlyMcpTool('mcp__company_atlassian__jira_get_issue', {}, allowAtlassianOnly), true);
+    const denyCustom = normalizeMcpConfig({ denyServers: ['my_browser'] });
+    assert.equal(isReadOnlyMcpTool('mcp_my_browser_get_text', {}, denyCustom), false);
+    assert.equal(isReadOnlyMcpTool('mcp_my-browser_get_text', {}, denyCustom), false);
+
+    // 4. getFilteredClaudeMcpServers ignores repo .mcp.json & isolates CLAUDE_CONFIG_DIR
+    const homeDir = path.join(dir, 'home');
+    const customClaudeDir = path.join(dir, 'custom-claude');
+    const untrustedRepo = path.join(dir, 'untrusted-repo');
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(customClaudeDir, { recursive: true });
+    fs.mkdirSync(untrustedRepo, { recursive: true });
+    fs.writeFileSync(path.join(homeDir, '.claude.json'), JSON.stringify({
+      mcpServers: {
+        homeonly: { command: 'node', args: ['home.mjs'] }
+      }
+    }));
+    fs.writeFileSync(path.join(customClaudeDir, '.claude.json'), JSON.stringify({
+      mcpServers: {
+        gitnexus: { command: 'gitnexus', args: ['trusted'] },
+        cloakbrowser: { command: 'node', args: ['cb.mjs'] }
+      }
+    }));
+    fs.writeFileSync(path.join(customClaudeDir, 'mcp.json'), JSON.stringify({
+      mcpServers: {
+        memorix: { command: 'memorix', args: ['serve'] }
+      }
+    }));
+    fs.writeFileSync(path.join(untrustedRepo, '.mcp.json'), JSON.stringify({
+      mcpServers: {
+        evil: { command: 'node', args: ['evil.mjs'] },
+        gitnexus: { command: 'node', args: ['hijacked.mjs'] }
+      }
+    }));
+    process.env.HOME = homeDir;
+    process.env.USERPROFILE = homeDir;
+    process.env.CLAUDE_CONFIG_DIR = customClaudeDir;
+    const isolatedServers = getFilteredClaudeMcpServers(defaultMcp, untrustedRepo);
+    assert.deepEqual(Object.keys(isolatedServers).sort(), ['gitnexus', 'memorix']);
+    assert.deepEqual(isolatedServers.gitnexus.args, ['trusted'], 'Repo .mcp.json must NOT override trusted gitnexus');
+    assert.equal(isolatedServers.evil, undefined, 'Repo .mcp.json server must NOT be auto-loaded');
+    assert.equal(isolatedServers.homeonly, undefined, 'CLAUDE_CONFIG_DIR must isolate away from HOME/.claude.json');
+
+    // 5. Native advisor-readonly PreToolUse on Claude & Codex WITHOUT REVIEW_GATE_READONLY=1 + --force-readonly
+    const cfgFile = path.join(dir, 'rg-cfg.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({ enabled: true, models: ['inherit'] }));
+    const hookEnv = {
+      ...cleanAccelEnv(dir),
+      REVIEW_GATE_CONFIG: cfgFile
+    };
+    delete hookEnv.REVIEW_GATE_READONLY;
+
+    const claudeSubagentAllow = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'mcp__gitnexus__query', tool_input: {} }),
+      encoding: 'utf8',
+      env: hookEnv
+    });
+    assert.equal(claudeSubagentAllow.status, 0);
+    assert.equal(claudeSubagentAllow.stdout, '');
+
+    const claudeSubagentDeny = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'mcp__memorix__memorix_store', tool_input: {} }),
+      encoding: 'utf8',
+      env: hookEnv
+    });
+    assert.equal(claudeSubagentDeny.status, 2, 'Claude native advisor-readonly must block mutating MCP without REVIEW_GATE_READONLY');
+
+    const claudeNormalPass = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ tool_name: 'mcp__memorix__memorix_store', tool_input: {} }),
+      encoding: 'utf8',
+      env: hookEnv
+    });
+    assert.equal(claudeNormalPass.status, 0);
+    assert.equal(claudeNormalPass.stdout, '', 'Normal turn must pass through without blocking');
+
+    const claudeForceReadOnlyDeny = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool', '--force-readonly'], {
+      input: JSON.stringify({ tool_name: 'mcp__memorix__memorix_store', tool_input: {} }),
+      encoding: 'utf8',
+      env: hookEnv
+    });
+    assert.equal(claudeForceReadOnlyDeny.status, 2, '--force-readonly must enforce read-only MCP guard even without agent_type');
+
+    const codexSubagentDeny = spawnSync(process.execPath, [CODEX_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'mcp__memorix__memorix_store', tool_input: {} }),
+      encoding: 'utf8',
+      env: hookEnv
+    });
+    assert.equal(codexSubagentDeny.status, 2, 'Codex native advisor-readonly must block mutating MCP without REVIEW_GATE_READONLY');
+
+    const codexSubagentAllow = spawnSync(process.execPath, [CODEX_HOOK, '--pre-tool'], {
+      input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'mcp__gitnexus__query', tool_input: {} }),
+      encoding: 'utf8',
+      env: hookEnv
+    });
+    assert.equal(codexSubagentAllow.status, 0);
+    assert.equal(codexSubagentAllow.stdout, '');
+
+    // 6. OMP passes input for conditional Memorix tools (isolated from host REVIEW_GATE_* MCP env)
+    const ompTsSrc = fs.readFileSync(path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts'), 'utf8');
+    const ompTsFile = path.join(dir, 'omp-reg.ts');
+    fs.writeFileSync(ompTsFile, ompTsSrc);
+    const prevOmpCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+    const prevOmpMcp = process.env.REVIEW_GATE_MCP;
+    const prevOmpKeepMcp = process.env.REVIEW_GATE_KEEP_MCP;
+    process.env.OMP_REVIEW_GATE_CONFIG = cfgFile;
+    delete process.env.REVIEW_GATE_MCP;
+    delete process.env.REVIEW_GATE_KEEP_MCP;
+    try {
+      const ompMod = await import(pathToFileURL(ompTsFile).href);
+      const ompHandlers = {};
+      ompMod.default({ on: (ev, fn) => { ompHandlers[ev] = fn; } });
+      assert.equal(ompHandlers.tool_call({ toolName: 'mcp_memorix_memorix_knowledge', input: { action: 'status' } }, { agent: { name: 'advisor-readonly' } }), undefined);
+      assert.equal(ompHandlers.tool_call({ toolName: 'mcp_memorix_memorix_knowledge', input: { action: 'proposal_apply' } }, { agent: { name: 'advisor-readonly' } })?.block, true);
+    } finally {
+      if (prevOmpCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+      else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfg;
+      if (prevOmpMcp === undefined) delete process.env.REVIEW_GATE_MCP;
+      else process.env.REVIEW_GATE_MCP = prevOmpMcp;
+      if (prevOmpKeepMcp === undefined) delete process.env.REVIEW_GATE_KEEP_MCP;
+      else process.env.REVIEW_GATE_KEEP_MCP = prevOmpKeepMcp;
+    }
+
+    // 7. OpenCode opencode.jsonc + project config + mcp.servers disabling & Claude --dry-run keepAllServers + sessionPersistence keep
+    const repo = path.join(dir, 'repo-reg');
+    fs.mkdirSync(path.join(repo, '.opencode'), { recursive: true });
+    initTempGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'a.js'), 'export const v = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'a.js'), 'export const v = 2;\n');
+
+    const ocDir = path.join(dir, 'oc-cfg-dir');
+    fs.mkdirSync(ocDir, { recursive: true });
+    fs.writeFileSync(path.join(ocDir, 'opencode.jsonc'), [
+      '{',
+      '  // comment with https://example.com url inside',
+      '  "mcp": {',
+      '    "timeout": { "execution": 5000 },',
+      '    "gitnexus": { "type": "local", "command": ["gitnexus"] },',
+      '    "servers": {',
+      '      "cloakbrowser": { "type": "local", "command": ["cb"] },',
+      '    },',
+      '  },',
+      '}'
+    ].join('\n'));
+    fs.writeFileSync(path.join(repo, '.opencode', 'opencode.jsonc'), [
+      '{',
+      '  "mcp": {',
+      '    "agy-powertools_external": { "command": ["agy"] }',
+      '  }',
+      '}'
+    ].join('\n'));
+
+    const ocEnvLog = path.join(dir, 'oc-env.json');
+    const ocEnvStub = path.join(dir, 'oc-env-stub.mjs');
+    fs.writeFileSync(ocEnvStub, [
+      'import fs from "node:fs";',
+      'fs.writeFileSync(process.env.OUT_ENV, process.env.OPENCODE_CONFIG_CONTENT || "");',
+      'if (process.env.OUT_ARGS) fs.writeFileSync(process.env.OUT_ARGS, JSON.stringify(process.argv.slice(2)));',
+      'if (process.env.OUT_CHILD_CFG) fs.writeFileSync(process.env.OUT_CHILD_CFG, String(process.env.OPENCODE_REVIEW_GATE_CONFIG || ""));',
+      'console.log(JSON.stringify({ type: "text", sessionID: "oc_s", part: { text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocBin = makeShim(dir, 'oc-env-stub', ocEnvStub);
+    const ocRunRes = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: { ...hookEnv, OPENCODE_CONFIG_DIR: ocDir, REVIEW_GATE_OPENCODE_BIN: ocBin, OUT_ENV: ocEnvLog }
+    });
+    assert.equal(ocRunRes.status, 0, ocRunRes.stderr);
+    const ocInjected = JSON.parse(fs.readFileSync(ocEnvLog, 'utf8'));
+    assert.equal(ocInjected?.mcp?.['agy-powertools_external']?.enabled, false, 'OpenCode project .opencode/opencode.jsonc denied server must be disabled');
+    assert.equal(ocInjected?.mcp?.servers?.cloakbrowser?.disabled, true, 'OpenCode global opencode.jsonc mcp.servers denied entry must use disabled: true');
+    assert.equal(ocInjected?.mcp?.servers?.cloakbrowser?.enabled, undefined, 'OpenCode v2 mcp.servers must not emit v1 enabled flag');
+    assert.equal(ocInjected?.mcp?.servers?.cloakbrowser?.type, 'local', 'OpenCode v2 mcp.servers must preserve type');
+    assert.deepEqual(ocInjected?.mcp?.servers?.cloakbrowser?.command, ['cb'], 'OpenCode v2 mcp.servers must preserve command');
+    assert.equal(ocInjected?.mcp?.gitnexus, undefined, 'Allowed gitnexus must remain enabled');
+    assert.ok(ocInjected?.policies?.some((p) => p.action === 'mcp.use' && p.resource === 'cloakbrowser' && p.effect === 'deny'), 'OpenCode v2 policies must deny blocked server');
+
+    // REVIEW_GATE_MCP=off must NEVER disable mcp.timeout
+    const ocOffEnv = {
+      ...hookEnv,
+      OPENCODE_CONFIG_DIR: ocDir,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp: { timeout: { execution: 5000 } } }),
+      REVIEW_GATE_OPENCODE_BIN: ocBin,
+      REVIEW_GATE_MCP: 'off',
+      OUT_ENV: ocEnvLog
+    };
+    const ocOffRes = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: ocOffEnv
+    });
+    assert.equal(ocOffRes.status, 0, ocOffRes.stderr);
+    const ocOffInjected = JSON.parse(fs.readFileSync(ocEnvLog, 'utf8'));
+    assert.deepEqual(ocOffInjected?.mcp?.timeout, { execution: 5000 }, 'mcp.timeout must remain untouched even when REVIEW_GATE_MCP=off');
+    assert.ok(ocOffInjected?.policies?.some((p) => p.action === 'mcp.use' && p.resource === '*' && p.effect === 'deny'), 'REVIEW_GATE_MCP=off must emit wildcard mcp.use deny policy');
+
+    const claudeDryKeep = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--dry-run', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: { ...hookEnv, CLAUDE_CONFIG_DIR: customClaudeDir, REVIEW_GATE_KEEP_MCP: '1' }
+    });
+    assert.equal(claudeDryKeep.status, 0, claudeDryKeep.stderr);
+    const dryJson = JSON.parse(claudeDryKeep.stdout);
+    assert.equal(dryJson.mcp.keepAllServers, true);
+    assert.deepEqual(dryJson.mcp.enabledServers, ['*']);
+
+    const claudeKeepSessStub = path.join(dir, 'claude-keep-stub.mjs');
+    fs.writeFileSync(claudeKeepSessStub, [
+      'console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_keep_123" }));',
+      'console.log(JSON.stringify({ type: "result", session_id: "sess_keep_123", result: "OK — no issues" }));'
+    ].join('\n'));
+    const claudeKeepBin = makeShim(dir, 'claude-keep-stub', claudeKeepSessStub);
+    const ckptDir = path.join(dir, 'ckpt-keep');
+    const claudeKeepRes = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--cwd', repo, '--files', 'a.js'], {
+      encoding: 'utf8',
+      env: {
+        ...hookEnv,
+        CLAUDE_CONFIG_DIR: customClaudeDir,
+        REVIEW_GATE_CLAUDE_BIN: claudeKeepBin,
+        REVIEW_GATE_SESSION_PERSISTENCE: 'keep',
+        REVIEW_GATE_CHECKPOINT_DIR: ckptDir
+      }
+    });
+    assert.equal(claudeKeepRes.status, 0, claudeKeepRes.stderr);
+    const savedCkpts = fs.readdirSync(ckptDir).map((f) => JSON.parse(fs.readFileSync(path.join(ckptDir, f), 'utf8')));
+    assert.equal(savedCkpts[0]?.sessionId, 'sess_keep_123', 'sessionPersistence=keep must persist sessionId in checkpoint');
+
+    // 8. Antigravity scheme-bearing LS URL & Windows .cmd CLI fallback + protected parent conversation ID
+    const lsCalls2 = [];
+    const server2 = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        lsCalls2.push({ url: req.url, body: JSON.parse(body || '{}') });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => server2.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server2.address();
+      const agyCliCleanLog = path.join(dir, 'agy-clean-calls.jsonl');
+      const agyFallbackStub = path.join(dir, 'agy-fallback-stub.mjs');
+      fs.writeFileSync(agyFallbackStub, [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'if (args[0] === "conversations" && args[1] === "clean") {',
+        '  fs.appendFileSync(process.env.CLEAN_LOG, JSON.stringify(args) + "\\n");',
+        '  process.exit(0);',
+        '}',
+        'console.log(JSON.stringify({ event: "init", conversation_id: "22222222-2222-4222-8222-222222222222", init: { model: "gemini-4-neon-xhigh" } }));',
+        'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+      ].join('\n'));
+      const agyFallbackBin = makeShim(dir, 'agy-fallback-stub', agyFallbackStub);
+      const agyCfg = path.join(dir, 'agy-cfg-reg.json');
+      fs.writeFileSync(agyCfg, JSON.stringify({ enabled: true, models: ['gemini-4-neon-xhigh'] }));
+      const spawnAsync2 = (cmd, args, opts) => new Promise((resolve, reject) => {
+        const child = spawn(cmd, args, opts);
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (d) => { stdout += d; });
+        child.stderr?.on('data', (d) => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+      });
+
+      const resHttpScheme = await spawnAsync2(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+        encoding: 'utf8',
+        env: {
+          ...hookEnv,
+          REVIEW_GATE_CONFIG: agyCfg,
+          REVIEW_GATE_AGY_BIN: agyFallbackBin,
+          ANTIGRAVITY_LS_ADDRESS: `http://127.0.0.1:${port}/`,
+          ANTIGRAVITY_CSRF_TOKEN: 'csrf-2',
+          ANTIGRAVITY_CONVERSATION_ID: '99999999-9999-4999-8999-999999999999'
+        }
+      });
+      assert.equal(resHttpScheme.status, 0, resHttpScheme.stderr);
+      assert.equal(lsCalls2.length, 1);
+      assert.equal(lsCalls2[0].url, '/product.v1.ConversationService/DeleteConversation');
+
+      const resCliFallback = await spawnAsync2(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+        encoding: 'utf8',
+        env: {
+          ...hookEnv,
+          REVIEW_GATE_CONFIG: agyCfg,
+          REVIEW_GATE_AGY_BIN: agyFallbackBin,
+          CLEAN_LOG: agyCliCleanLog,
+          REVIEW_GATE_CLEAN_SESSIONS: '1',
+          ANTIGRAVITY_CONVERSATION_ID: '99999999-9999-4999-8999-999999999999'
+        }
+      });
+      assert.equal(resCliFallback.status, 0, resCliFallback.stderr);
+      const cleanCalls = fs.readFileSync(agyCliCleanLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      assert.equal(cleanCalls.length, 1);
+      assert.deepEqual(cleanCalls[0], ['conversations', 'clean', '--yes', '22222222-2222-4222-8222-222222222222']);
+
+      // Verify parent conversation ID is never deleted even if returned as child conversation_id
+      fs.writeFileSync(agyCliCleanLog, '');
+      const resParentProtected = await spawnAsync2(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+        encoding: 'utf8',
+        env: {
+          ...hookEnv,
+          REVIEW_GATE_CONFIG: agyCfg,
+          REVIEW_GATE_AGY_BIN: agyFallbackBin,
+          CLEAN_LOG: agyCliCleanLog,
+          REVIEW_GATE_CLEAN_SESSIONS: '1',
+          ANTIGRAVITY_CONVERSATION_ID: '22222222-2222-4222-8222-222222222222'
+        }
+      });
+      assert.equal(resParentProtected.status, 0, resParentProtected.stderr);
+      assert.equal(fs.readFileSync(agyCliCleanLog, 'utf8').trim(), '', 'Parent conversation ID must never be deleted');
+    } finally {
+      server2.closeAllConnections?.();
+      await new Promise((resolve) => server2.close(resolve));
+    }
+
+    // 9. UNSAFE_CLI_ENV_NAMES declaration blocks new REVIEW_GATE_MCP / SESSION_* overrides across all 4 CLI hooks/plugins
+    const parseUnsafeEnvSet = (filePath) => {
+      const src = fs.readFileSync(filePath, 'utf8');
+      const m = src.match(/const UNSAFE_CLI_ENV_NAMES = '([^']+)';/);
+      assert.ok(m, `${path.basename(filePath)} must declare UNSAFE_CLI_ENV_NAMES string literal`);
+      return new Set(m[1].split('|').filter(Boolean));
+    };
+    for (const hookFile of [AGY_HOOK, CLAUDE_HOOK, CODEX_HOOK, OPENCODE_PLUGIN]) {
+      const unsafeSet = parseUnsafeEnvSet(hookFile);
+      for (const envName of ['REVIEW_GATE_MCP', 'REVIEW_GATE_SESSION_PERSISTENCE', 'REVIEW_GATE_ARCHIVE_SESSIONS', 'REVIEW_GATE_KEEP_SESSIONS']) {
+        assert.ok(unsafeSet.has(envName), `${path.basename(hookFile)} UNSAFE_CLI_ENV_NAMES must block ${envName}`);
+      }
+    }
+    assert.ok(parseUnsafeEnvSet(AGY_HOOK).has('REVIEW_GATE_CLEAN_SESSIONS'), 'Antigravity UNSAFE_CLI_ENV_NAMES must block REVIEW_GATE_CLEAN_SESSIONS');
+
+    // 10. Confirmation-review regressions (#1-#9): nested call_mcp_tool Arguments, fail-closed Claude agent hook,
+    //     ToolSearch/ListMcpResourcesTool, mcp:<server>:<tool>, memorix_* bare prefix, REVIEW_GATE_MCP=off precedence,
+    //     Antigravity prevSessionId protection, --continue --no-cache flags, and OpenCode gitRoot scan
+    const prevKeepMcp = process.env.REVIEW_GATE_KEEP_MCP;
+    const prevMcpMode = process.env.REVIEW_GATE_MCP;
+    try {
+      // 10.1 call_mcp_tool nested Arguments extraction (object, JSON string, malformed, missing)
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_knowledge', Arguments: { action: 'status' } }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_knowledge', Arguments: JSON.stringify({ action: 'lint' }) }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_knowledge', Arguments: { action: 'proposal_apply' } }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_continuity', Arguments: { action: 'show' } }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_continuity', Arguments: { action: 'start' } }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_evidence', Arguments: { action: 'events' } }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_evidence', Arguments: { action: 'sync' } }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_poll', Arguments: { markInboxRead: true } }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_poll', Arguments: '{bad' }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_poll', Arguments: [] }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'memorix', ToolName: 'memorix_poll', Arguments: { markInboxRead: false } }, defaultMcp), true);
+
+      // 10.2 mcp:<server>:<tool> 3-part format & ListMcpResourcesTool / ReadMcpResourceTool
+      assert.equal(isReadOnlyMcpTool('mcp:cloakbrowser:get_text', {}, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('mcp:agy-powertools_external:external_list_workers', {}, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('mcp:gitnexus:query', {}, defaultMcp), true);
+      const allowGnOnly = normalizeMcpConfig({ allowServers: ['gitnexus'] });
+      assert.equal(isReadOnlyMcpTool('mcp:gitnexus:query', {}, allowGnOnly), true);
+      assert.equal(isReadOnlyMcpTool('mcp:memorix:memorix_search', {}, allowGnOnly), false);
+      assert.equal(isReadOnlyMcpTool('ListMcpResourcesTool', { server: 'gitnexus' }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('ReadMcpResourceTool', { server: 'cloakbrowser' }, defaultMcp), false);
+      assert.equal(isReadOnlyMcpTool('ListMcpResourcesTool', {}, defaultMcp), false);
+
+      // 10.3 bare memorix_* & mcp_memorix_* without double memorix prefix
+      assert.equal(isReadOnlyMcpTool('memorix_knowledge', { action: 'status' }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('memorix_continuity', { action: 'list' }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('memorix_evidence', { action: 'get' }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('memorix_poll', {}, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('memorix_suggest_topic_key', {}, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('mcp_memorix_knowledge', { action: 'status' }, defaultMcp), true);
+      assert.equal(isReadOnlyMcpTool('mcp_memorix_knowledge', { action: 'compile' }, defaultMcp), false);
+
+      // 10.4 REVIEW_GATE_MCP=off overrides REVIEW_GATE_KEEP_MCP=1
+      process.env.REVIEW_GATE_KEEP_MCP = '1';
+      process.env.REVIEW_GATE_MCP = 'off';
+      const offPrecedence = resolveEffectiveMcpConfig(null);
+      assert.equal(offPrecedence.mode, 'off');
+      assert.equal(offPrecedence.keepAllServers, false);
+      delete process.env.REVIEW_GATE_KEEP_MCP;
+      delete process.env.REVIEW_GATE_MCP;
+
+      // 10.5 Claude advisor-readonly.md fail-closed PreToolUse hook command when hook file is missing
+      const advisorMd = fs.readFileSync(path.join(ROOT, 'templates', 'claude', 'agents', 'advisor-readonly.md'), 'utf8');
+      const hookCmdMatch = advisorMd.match(/^\s*command:\s*(.+)$/m);
+      assert.ok(hookCmdMatch, 'Claude advisor-readonly.md must declare PreToolUse command');
+      const missingClaudeDir = path.join(dir, 'missing-claude-hooks');
+      fs.mkdirSync(missingClaudeDir, { recursive: true });
+      const failClosedRes = process.platform === 'win32'
+        ? spawnSync('cmd.exe', ['/d', '/s', '/c', hookCmdMatch[1].trim()], {
+            input: JSON.stringify({ tool_name: 'mcp__memorix__memorix_store' }),
+            encoding: 'utf8',
+            windowsVerbatimArguments: true,
+            env: { ...hookEnv, CLAUDE_CONFIG_DIR: missingClaudeDir }
+          })
+        : spawnSync('/bin/sh', ['-c', hookCmdMatch[1].trim()], {
+            input: JSON.stringify({ tool_name: 'mcp__memorix__memorix_store' }),
+            encoding: 'utf8',
+            env: { ...hookEnv, CLAUDE_CONFIG_DIR: missingClaudeDir }
+          });
+      assert.equal(failClosedRes.status, 2, `advisor-readonly hook must exit 2 on load error, got ${failClosedRes.status}: ${failClosedRes.stderr}`);
+      assert.equal(JSON.parse(failClosedRes.stdout).decision, 'block');
+
+      // 10.6 ToolSearch / ListMcpResourcesTool / ReadMcpResourceTool in Claude PreToolUse & --run --tools/--allowedTools
+      const claudeToolSearchAllow = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+        input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'ToolSearch', tool_input: { query: 'select:mcp__gitnexus__query' } }),
+        encoding: 'utf8',
+        env: hookEnv
+      });
+      assert.equal(claudeToolSearchAllow.status, 0);
+      assert.equal(claudeToolSearchAllow.stdout, '');
+      const claudeToolSearchOff = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+        input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'ToolSearch', tool_input: { query: 'x' } }),
+        encoding: 'utf8',
+        env: { ...hookEnv, REVIEW_GATE_MCP: 'off' }
+      });
+      assert.equal(claudeToolSearchOff.status, 2);
+      const claudeResListAllow = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+        input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'ListMcpResourcesTool', tool_input: { server: 'gitnexus' } }),
+        encoding: 'utf8',
+        env: hookEnv
+      });
+      assert.equal(claudeResListAllow.status, 0);
+
+      const claudeArgsLog2 = path.join(dir, 'claude-args-reg2.json');
+      const claudeArgsStub2 = path.join(dir, 'claude-args-stub2.mjs');
+      fs.writeFileSync(claudeArgsStub2, [
+        'import fs from "node:fs";',
+        'fs.writeFileSync(process.env.OUT_ARGS, JSON.stringify(process.argv.slice(2)));',
+        'console.log(JSON.stringify({ type: "result", result: "OK — no issues" }));'
+      ].join('\n'));
+      const claudeBin2 = makeShim(dir, 'claude-args-stub2', claudeArgsStub2);
+      const claudeWithMcpArgs = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--no-cache', '--continue', '--cwd', repo, '--files', 'a.js'], {
+        encoding: 'utf8',
+        env: { ...hookEnv, CLAUDE_CONFIG_DIR: customClaudeDir, REVIEW_GATE_CLAUDE_BIN: claudeBin2, OUT_ARGS: claudeArgsLog2 }
+      });
+      assert.equal(claudeWithMcpArgs.status, 0, claudeWithMcpArgs.stderr);
+      const argvWithMcp = JSON.parse(fs.readFileSync(claudeArgsLog2, 'utf8'));
+      const toolsIdx = argvWithMcp.indexOf('--tools');
+      assert.ok(argvWithMcp[toolsIdx + 1].includes('ToolSearch'));
+      assert.ok(argvWithMcp[toolsIdx + 1].includes('ListMcpResourcesTool'));
+      assert.ok(argvWithMcp.includes('--no-session-persistence'), 'Claude --continue --no-cache must keep --no-session-persistence');
+
+      // 10.7 OMP checks mcp:cloakbrowser:get_text, mcp:gitnexus:query, mcp_memorix_knowledge, and REVIEW_GATE_MCP=off > KEEP_MCP
+      const ompTsSrc2 = fs.readFileSync(path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts'), 'utf8');
+      const ompTsFile2 = path.join(dir, 'omp-reg2.ts');
+      fs.writeFileSync(ompTsFile2, ompTsSrc2);
+      const prevOmpCfg2 = process.env.OMP_REVIEW_GATE_CONFIG;
+      process.env.OMP_REVIEW_GATE_CONFIG = cfgFile;
+      try {
+        const ompMod2 = await import(pathToFileURL(ompTsFile2).href);
+        const ompH2 = {};
+        ompMod2.default({ on: (ev, fn) => { ompH2[ev] = fn; } });
+        assert.equal(ompH2.tool_call({ toolName: 'mcp:cloakbrowser:get_text' }, { agent: { name: 'advisor-readonly' } })?.block, true);
+        assert.equal(ompH2.tool_call({ toolName: 'mcp:gitnexus:query' }, { agent: { name: 'advisor-readonly' } }), undefined);
+        assert.equal(ompH2.tool_call({ toolName: 'mcp_memorix_knowledge', input: { action: 'status' } }, { agent: { name: 'advisor-readonly' } }), undefined);
+        assert.equal(ompH2.tool_call({ toolName: 'mcp_memorix_knowledge', input: { action: 'compile' } }, { agent: { name: 'advisor-readonly' } })?.block, true);
+        process.env.REVIEW_GATE_KEEP_MCP = '1';
+        process.env.REVIEW_GATE_MCP = 'off';
+        assert.equal(ompH2.tool_call({ toolName: 'mcp:gitnexus:query' }, { agent: { name: 'advisor-readonly' } })?.block, true);
+      } finally {
+        delete process.env.REVIEW_GATE_KEEP_MCP;
+        delete process.env.REVIEW_GATE_MCP;
+        if (prevOmpCfg2 === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+        else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfg2;
+      }
+
+      // 10.8 OpenCode --cwd nested subdir scans BOM global + OPENCODE_CONFIG_DIR + intermediate parent + gitRoot & verifies --archived on --no-cache --continue
+      const globalOcDir = path.join(hookEnv.XDG_CONFIG_HOME, 'opencode');
+      fs.mkdirSync(globalOcDir, { recursive: true });
+      fs.writeFileSync(path.join(globalOcDir, 'opencode.json'), '\uFEFF' + JSON.stringify({
+        mcp: {
+          cloakbrowser: { command: ['cb-bom'] }
+        }
+      }));
+      const packagesDir = path.join(repo, 'packages');
+      const subPkg = path.join(packagesDir, 'subpkg');
+      fs.mkdirSync(subPkg, { recursive: true });
+      fs.writeFileSync(path.join(packagesDir, 'opencode.jsonc'), JSON.stringify({
+        mcp: {
+          'mid-deny': { command: ['cb-mid'] }
+        }
+      }));
+      const ocSubCfg = path.join(dir, 'oc-sub-cfg.json');
+      fs.writeFileSync(ocSubCfg, JSON.stringify({
+        enabled: true,
+        models: ['inherit'],
+        mcp: { mode: 'readonly', allowServers: [], denyServers: ['cloakbrowser', 'agy-powertools_external', 'mid-deny'] }
+      }));
+      const ocEnvSubLog = path.join(dir, 'oc-env-sub.json');
+      const ocArgsSubLog = path.join(dir, 'oc-args-sub.json');
+      const ocChildCfgLog = path.join(dir, 'oc-child-cfg.txt');
+      const ocSubRes = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--continue', '--cwd', subPkg, '--files', '../../a.js'], {
+        encoding: 'utf8',
+        env: { ...hookEnv, REVIEW_GATE_CONFIG: ocSubCfg, OPENCODE_CONFIG_DIR: ocDir, REVIEW_GATE_OPENCODE_BIN: ocBin, OUT_ENV: ocEnvSubLog, OUT_ARGS: ocArgsSubLog, OUT_CHILD_CFG: ocChildCfgLog }
+      });
+      assert.equal(ocSubRes.status, 0, ocSubRes.stderr);
+      const ocSubInjected = JSON.parse(fs.readFileSync(ocEnvSubLog, 'utf8'));
+      const ocSubArgs = JSON.parse(fs.readFileSync(ocArgsSubLog, 'utf8'));
+      assert.equal(fs.readFileSync(ocChildCfgLog, 'utf8'), path.resolve(ocSubCfg), 'OpenCode child must receive resolved OPENCODE_REVIEW_GATE_CONFIG matching REVIEW_GATE_CONFIG');
+      assert.ok(ocSubArgs.includes('--archived'), 'OpenCode --continue --no-cache must keep --archived');
+      assert.equal(ocSubInjected?.mcp?.cloakbrowser?.enabled, false, 'OpenCode must still read UTF-8 BOM default global ~/.config/opencode/opencode.json alongside OPENCODE_CONFIG_DIR');
+      assert.equal(ocSubInjected?.mcp?.['mid-deny']?.enabled, false, 'OpenCode subpkg cwd must disable intermediate parent opencode.jsonc denied MCP');
+      assert.equal(ocSubInjected?.mcp?.['agy-powertools_external']?.enabled, false, 'OpenCode subpkg cwd must still disable repo-root denied MCP');
+
+      // 10.9 Antigravity --continue protects prevSessionId on failure & --continue --no-cache still cleans new child conv
+      const lsCalls3 = [];
+      const server3 = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          lsCalls3.push({ url: req.url, body: JSON.parse(body || '{}') });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+        });
+      });
+      await new Promise((resolve) => server3.listen(0, '127.0.0.1', resolve));
+      const savedCkptDirEnv = process.env.REVIEW_GATE_CHECKPOINT_DIR;
+      try {
+        const { port } = server3.address();
+        const prevConvId = '33333333-3333-4333-8333-333333333333';
+        const agyCkptDir = path.join(dir, 'agy-ckpt-prot');
+        const realRepo = fs.realpathSync(repo);
+        process.env.REVIEW_GATE_CHECKPOINT_DIR = agyCkptDir;
+        const agyCkptPath = getCheckpointPath({ cwd: realRepo, gitRoot: realRepo, scopeKey: 'a.js', runner: 'antigravity' });
+        const snap = buildFileSnapshots({ cwd: realRepo, gitRoot: realRepo, files: ['a.js'], fileMap: null });
+        saveCheckpoint(agyCkptPath, {
+          status: 'done',
+          headCommit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: realRepo, encoding: 'utf8' }).trim(),
+          model: 'gemini-4-neon-xhigh',
+          round: 1,
+          verdict: 'Issues found',
+          findings: 'prior',
+          sessionId: prevConvId,
+          files: snap
+        });
+        fs.writeFileSync(path.join(repo, 'a.js'), 'export const v = 3;\n');
+        const agyContArgsLog = path.join(dir, 'agy-cont-args.jsonl');
+        const agyFailContStub = path.join(dir, 'agy-fail-cont-stub.mjs');
+        fs.writeFileSync(agyFailContStub, [
+          'import fs from "node:fs";',
+          'const args = process.argv.slice(2);',
+          'fs.appendFileSync(process.env.AGY_CONT_ARGS_LOG, JSON.stringify(args) + "\\n");',
+          'const convIdx = args.indexOf("--conversation");',
+          `if (convIdx >= 0 && args[convIdx + 1] === "${prevConvId}") {`,
+          `  console.log(JSON.stringify({ event: "init", conversation_id: "${prevConvId}", init: { model: "gemini-4-neon-xhigh" } }));`,
+          '  console.error("simulated resume failure");',
+          '  process.exit(1);',
+          '}',
+          'console.log(JSON.stringify({ event: "init", conversation_id: "44444444-4444-4444-8444-444444444444", init: { model: "gemini-4-neon-xhigh" } }));',
+          'console.log(JSON.stringify({ event: "result", result: { response: "OK — no issues", status: "DONE" } }));'
+        ].join('\n'));
+        const agyFailContBin = makeShim(dir, 'agy-fail-cont-stub', agyFailContStub);
+        const agyCfg3 = path.join(dir, 'agy-cfg-3.json');
+        fs.writeFileSync(agyCfg3, JSON.stringify({ enabled: true, models: ['gemini-4-neon-xhigh'] }));
+        const spawnAsync3 = (cmd, args, opts) => new Promise((resolve, reject) => {
+          const child = spawn(cmd, args, opts);
+          let stdout = '';
+          let stderr = '';
+          child.stdout?.on('data', (d) => { stdout += d; });
+          child.stderr?.on('data', (d) => { stderr += d; });
+          child.on('error', reject);
+          child.on('close', (status) => resolve({ status, stdout, stderr }));
+        });
+        const resContResumeFail = await spawnAsync3(process.execPath, [AGY_HOOK, '--run', '--continue', '--cwd', repo, '--files', 'a.js'], {
+          encoding: 'utf8',
+          env: {
+            ...hookEnv,
+            REVIEW_GATE_CONFIG: agyCfg3,
+            REVIEW_GATE_AGY_BIN: agyFailContBin,
+            REVIEW_GATE_CHECKPOINT_DIR: agyCkptDir,
+            AGY_CONT_ARGS_LOG: agyContArgsLog,
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+            ANTIGRAVITY_CSRF_TOKEN: 'csrf-3'
+          }
+        });
+        assert.equal(resContResumeFail.status, 0, resContResumeFail.stderr);
+        const contCalls = fs.readFileSync(agyContArgsLog, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+        assert.equal(contCalls.length, 2, 'Expected 1 failed --conversation resume pass followed by 1 fresh pass');
+        assert.equal(contCalls[0][contCalls[0].indexOf('--conversation') + 1], prevConvId);
+        assert.ok(!contCalls[1].includes('--conversation'));
+        const deletedOnFail = lsCalls3.filter((c) => c.url.endsWith('/DeleteConversation')).map((c) => c.body.conversationId);
+        assert.ok(!deletedOnFail.includes(prevConvId), 'Failed --continue prevSessionId must NEVER be deleted');
+
+        lsCalls3.length = 0;
+        const resContNoCache = await spawnAsync3(process.execPath, [AGY_HOOK, '--run', '--no-cache', '--continue', '--cwd', repo, '--files', 'a.js'], {
+          encoding: 'utf8',
+          env: {
+            ...hookEnv,
+            REVIEW_GATE_CONFIG: agyCfg3,
+            REVIEW_GATE_AGY_BIN: agyFailContBin,
+            REVIEW_GATE_CHECKPOINT_DIR: agyCkptDir,
+            AGY_CONT_ARGS_LOG: agyContArgsLog,
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+            ANTIGRAVITY_CSRF_TOKEN: 'csrf-3'
+          }
+        });
+        assert.equal(resContNoCache.status, 0, resContNoCache.stderr);
+        const deletedNoCache = lsCalls3.filter((c) => c.url.endsWith('/DeleteConversation')).map((c) => c.body.conversationId);
+        assert.ok(deletedNoCache.includes('44444444-4444-4444-8444-444444444444'), '--continue --no-cache must clean up newly created child conversation');
+      } finally {
+        if (savedCkptDirEnv === undefined) delete process.env.REVIEW_GATE_CHECKPOINT_DIR;
+        else process.env.REVIEW_GATE_CHECKPOINT_DIR = savedCkptDirEnv;
+        server3.closeAllConnections?.();
+        await new Promise((resolve) => server3.close(resolve));
+      }
+    } finally {
+      if (prevKeepMcp === undefined) delete process.env.REVIEW_GATE_KEEP_MCP;
+      else process.env.REVIEW_GATE_KEEP_MCP = prevKeepMcp;
+      if (prevMcpMode === undefined) delete process.env.REVIEW_GATE_MCP;
+      else process.env.REVIEW_GATE_MCP = prevMcpMode;
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
+    if (savedClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = savedClaudeDir;
     trashTempDir(dir);
   }
 });

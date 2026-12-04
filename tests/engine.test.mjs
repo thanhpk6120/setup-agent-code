@@ -274,7 +274,7 @@ test('isolated install (mcp all, memorix) writes every manifest MCP on every ada
   assert.ok(fs.existsSync(claudeAdvisorPath), 'Claude advisor-readonly.md must be installed');
   const claudeAdvisorMd = fs.readFileSync(claudeAdvisorPath, 'utf8');
   assert.ok(claudeAdvisorMd.includes('name: advisor-readonly'));
-  assert.ok(claudeAdvisorMd.includes('tools: Read, Grep, Glob'));
+  assert.ok(!claudeAdvisorMd.includes('tools: Read, Grep, Glob'), 'Claude advisor-readonly.md must omit tools: whitelist so filtered read-only MCP tools remain accessible');
   assert.ok(claudeAdvisorMd.includes('disallowedTools: Edit, Write, MultiEdit, NotebookEdit, Bash, PowerShell'));
   const advisorAgentPath = path.join(home, '.gemini', 'config', 'agents', 'advisor-readonly', 'agent.md');
   assert.ok(fs.existsSync(advisorAgentPath), 'advisor-readonly agent.md must be installed');
@@ -1639,11 +1639,25 @@ test('engine preserves existing non-empty MCP secrets across agents and strips l
   const agySettingsOverride = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8'));
   assert.equal(agySettingsOverride.agentMode, 'auto', 'Explicit AGY_AGENT_MODE must override live agentMode (#18)');
 
-  const codexPostCmds = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'hooks.json'), 'utf8')).hooks.PostToolUse
+  const codexHooksJson = JSON.parse(fs.readFileSync(path.join(home, '.codex', 'hooks.json'), 'utf8')).hooks;
+  const codexPostCmds = codexHooksJson.PostToolUse
     .flatMap((g) => (g.hooks || []).map((h) => h.command));
   assert.ok(!codexPostCmds.some((c) => /memorix(?:\.cmd)?\s+hook\b/i.test(c)), 'legacy memorix hook CLI must be stripped');
   assert.ok(codexPostCmds.some((c) => c.includes('memorix-gate.mjs')), 'memorix-gate.mjs must remain');
   assert.ok(codexPostCmds.some((c) => c.includes('codex-hook.cmd')), 'orca hook must remain');
+  assert.ok(
+    (codexHooksJson.SessionStart || []).some((g) => (g.hooks || []).some((h) => /memorix-gate\.mjs.*\-\-event compact/.test(h.command || ''))),
+    'Codex SessionStart compact hook must be registered for memorix'
+  );
+  const claudeHooksJson = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8')).hooks;
+  assert.ok(
+    (claudeHooksJson.PreCompact || []).some((g) => (g.hooks || []).some((h) => /memorix-gate\.mjs.*\-\-event pre-compact/.test(h.command || ''))),
+    'Claude PreCompact hook must be registered for memorix'
+  );
+  assert.ok(
+    (claudeHooksJson.PostCompact || []).some((g) => (g.hooks || []).some((h) => /memorix-gate\.mjs.*\-\-event post-compact/.test(h.command || ''))),
+    'Claude PostCompact hook must be registered for memorix'
+  );
 });
 
 test('doctor detects retired 9remote in quoted CRLF codex TOML and opencode mcp.servers (#17)', () => {

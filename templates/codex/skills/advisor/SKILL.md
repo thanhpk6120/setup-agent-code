@@ -1,6 +1,6 @@
 ---
 name: advisor
-description: Configure or inspect the Independent Reviewer (review-gate) model, parallel mode, and enabled state. Use when the user runs /advisor [inherit|<model>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [workers]|on|off|unlock|status] to switch reviewer model, toggle parallel multi-worker reviews, manage cooldowns, or toggle review-gate.
+description: Configure or inspect the Independent Reviewer (review-gate) model, parallel mode, MCP policy, session persistence, and enabled state. Use when the user runs /advisor [inherit|<model>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [workers]|mcp <readonly|off>|sessions <none|keep>|on|off|unlock|status] to switch reviewer model, toggle parallel multi-worker reviews, configure read-only MCP or /resume cleanup, manage cooldowns, or toggle review-gate.
 ---
 
 # /advisor — Configure Independent Reviewer (`review-gate`)
@@ -13,6 +13,8 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.codex/revi
 - `enabled`: `true` | `false` (default: `true`)
 - `models`: optional ordered array of fallback models (e.g., `["gpt-5.4", "gpt-5.3-codex", "inherit"]`). Backward-compatible with single `model`. When a model hits HTTP `429` rate-limit/quota, it is locked in cache (`model-cooldown-codex.json`) for `cooldownMinutes` (default: `30`) and review-gate automatically falls back to the next model (other errors still fall back without locking cooldown).
 - `cooldownMinutes`: number of minutes to lock a `429` rate-limited model before retrying (default: `30`; `0` disables cooldown).
+- `mcp`: read-only MCP policy (`{"mode": "readonly", "allowServers": [], "denyServers": ["cloakbrowser", "agy-powertools_external"]}` by default; `"off"` disables all MCP servers). Only read-only MCP query tools are permitted in `advisor-readonly` mode; mutating/write MCP tools remain blocked.
+- `sessionPersistence`: `"none"` (default — uses `--ephemeral` so `/resume` stays clean) | `"keep"`.
 - `parallel`: multi-worker parallel review settings (default: `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`): `enabled` (`true`|`false`), `mode` (`"auto"`|`shard`|`perspective`), `maxWorkers` (`1..5`), `minFiles`, `minBytes`, `synthesis` (`true` = fail-closed cross-cutting synthesis).
 - Unlock command: `node ~/.codex/hooks/review-gate.mjs --clear-cooldown` (or `/advisor unlock`) clears active cooldowns immediately.
 - Acceleration flags (`--run`): `--full`, `--no-cache`, `--reset-checkpoint`, `--continue`, `--no-shard`, `--no-precheck` (`review-gate-accel.mjs`).
@@ -25,22 +27,24 @@ Read the existing JSON file first (if missing or invalid, treat as `{"enabled": 
 
 1. **No argument or `status`**:
    - Do not modify the file.
-   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-codex.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-codex.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-codex.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid commands (`inherit`, `<model>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `on`, `off`, `unlock`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `mcp`, `sessionPersistence`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-codex.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-codex.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-codex.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid commands (`inherit`, `<model>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `mcp <readonly|off>`, `sessions <none|keep>`, `on`, `off`, `unlock`).
 2. **`on` or `enable`**:
-   - Set `enabled: true` (preserve existing `models`/`model`, `cooldownMinutes`, and `parallel`).
+   - Set `enabled: true` (preserve existing `models`/`model`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`).
    - Write the updated JSON back and confirm.
 3. **`off` or `disable`**:
-   - Set `enabled: false` (preserve existing `models`/`model`, `cooldownMinutes`, and `parallel`).
+   - Set `enabled: false` (preserve existing `models`/`model`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`).
    - Write the updated JSON back and confirm.
 4. **`parallel <on|off|auto|shard|perspective> [maxWorkers]`** (case-insensitive):
-   - Start from existing `parallel` (or defaults). Support `parallel on|enable`, `parallel off|disable`, and `parallel auto|shard|perspective [1..5]`. Preserve `enabled`, `models`, and `cooldownMinutes`. Write back and confirm.
-5. **`unlock`** (case-insensitive):
+   - Start from existing `parallel` (or defaults). Support `parallel on|enable`, `parallel off|disable`, and `parallel auto|shard|perspective [1..5]`. Preserve `enabled`, `models`, `cooldownMinutes`, `mcp`, and `sessionPersistence`. Write back and confirm.
+5. **`mcp <readonly|off>` or `sessions <none|keep>`** (case-insensitive):
+   - Update `mcp.mode` (`readonly` | `off`) or `sessionPersistence` (`none` | `keep`), preserve all other keys, write back, and confirm.
+6. **`unlock`** (case-insensitive):
    - Do not modify `review-gate.json`.
    - Run `node ~/.codex/hooks/review-gate.mjs --clear-cooldown` (Windows PowerShell: `node "$env:USERPROFILE\.codex\hooks\review-gate.mjs" --clear-cooldown`) and confirm cooldowns are cleared.
-6. **Any valid model name or comma-separated list (`inherit` or non-empty model strings without spaces, excluding reserved keywords `status`/`on`/`enable`/`off`/`disable`/`help`/`unlock`/`parallel`)**:
+7. **Any valid model name or comma-separated list (`inherit` or non-empty model strings without spaces, excluding reserved keywords `status`/`on`/`enable`/`off`/`disable`/`help`/`unlock`/`parallel`/`mcp`/`sessions`)**:
    - Split on `,`, trim each segment, and fail closed if any segment is empty (e.g. `a,,b` or trailing `,`), contains spaces, is a reserved keyword, or is duplicated.
-   - If a comma-separated list was provided, set `models` to that validated list; if a single model was provided and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled`, `cooldownMinutes`, and `parallel`.
+   - If a comma-separated list was provided, set `models` to that validated list; if a single model was provided and `models` already has multiple entries, move it to the front and preserve remaining fallbacks. Remove stale top-level `model` if present; preserve `enabled`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`.
    - Write the updated JSON back and confirm.
-7. **Invalid argument (contains spaces, empty segments, or empty)**:
+8. **Invalid argument (contains spaces, empty segments, or empty)**:
    - Do not modify `review-gate.json`.
-   - Show usage: `/advisor [inherit|<model>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [1..5]|on|off|unlock|status]`.
+   - Show usage: `/advisor [inherit|<model>[,<fallback>...]|parallel <on|off|auto|shard|perspective> [1..5]|mcp <readonly|off>|sessions <none|keep>|on|off|unlock|status]`.

@@ -37,7 +37,7 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const VALID_TIERS = new Set(['inherit', 'haiku', 'sonnet', 'opus']);
-const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel']);
+const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -70,7 +70,7 @@ const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_READONLY_AGENT = 'advisor-readonly';
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
-  '--run', '--pre-tool', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
+  '--run', '--pre-tool', '--force-readonly', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
   '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
@@ -89,7 +89,7 @@ const READONLY_ALLOWED_TOOLS = new Set([
   'find_by_name',
   'list_dir'
 ]);
-const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`Read`/`Grep`/`Glob`) để phân tích, đánh giá, nhận xét và review; TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/PowerShell/test, gọi MCP/web hay tạo subagent.';
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`Read`/`Grep`/`Glob`) và gọi MCP tool chỉ đọc (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/PowerShell/test, gọi MCP ghi/web hay tạo subagent.';
 
 const EDIT_TOOLS = new Set([
   'Edit',
@@ -124,7 +124,7 @@ const SHELL_TOOLS = new Set([
 
 const NODE_BINS = new Set(['node', 'node.exe']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CLAUDE_CONFIG_DIR|REVIEW_GATE_CLAUDE_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CLAUDE_CONFIG_DIR|REVIEW_GATE_CLAUDE_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -206,9 +206,11 @@ function loadConfig() {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes, parallel };
+    const mcp = parsed.mcp !== undefined ? parsed.mcp : null;
+    const sessionPersistence = parsed.sessionPersistence !== undefined ? parsed.sessionPersistence : 'none';
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none' };
   }
 }
 
@@ -538,6 +540,7 @@ function parseReviewGateCliArgs(argv) {
   const out = {
     run: false,
     preTool: false,
+    forceReadOnly: false,
     postTool: false,
     dryRun: false,
     hasUnknownFlag: false,
@@ -572,6 +575,8 @@ function parseReviewGateCliArgs(argv) {
       out.run = true;
     } else if (a === '--pre-tool') {
       out.preTool = true;
+    } else if (a === '--force-readonly') {
+      out.forceReadOnly = true;
     } else if (a === '--post-tool') {
       out.postTool = true;
     } else if (a === '--clear-cooldown') {
@@ -1013,14 +1018,17 @@ function pruneStalePackets(rootDir, maxCount = 20) {
     const now = Date.now();
     const staleDirs = [];
     for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !entry.name.startsWith(PACKET_DIR_PREFIX)) continue;
+      if (!entry.isDirectory()) continue;
+      const isPacketDir = entry.name.startsWith(PACKET_DIR_PREFIX);
+      const isMcpTempDir = entry.name.startsWith('claude-mcp-');
+      if (!isPacketDir && !isMcpTempDir) continue;
       const full = path.join(rootDir, entry.name);
       try {
         const st = fs.statSync(full);
         if (now - st.mtimeMs > PACKET_STALE_MS) {
-          const pktFile = path.join(full, 'packet.json');
-          if (fs.existsSync(pktFile)) {
-            try { fs.writeFileSync(pktFile, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+          const sensitiveFile = path.join(full, isMcpTempDir ? 'mcp-config.json' : 'packet.json');
+          if (fs.existsSync(sensitiveFile)) {
+            try { fs.writeFileSync(sensitiveFile, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
           }
           staleDirs.push(full);
           if (staleDirs.length >= maxCount) break;
@@ -1499,8 +1507,10 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS, accel =
   };
 }
 
-function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', promptTemplate = null } = {}) {
-  const readOnlyRule = 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call MCP/web tools, and NEVER spawn subagents — leave all fixes to the main agent.';
+function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', promptTemplate = null, mcpMode = 'readonly' } = {}) {
+  const readOnlyRule = mcpMode !== 'off'
+    ? 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) plus read-only MCP query tools (`gitnexus`, `context7`, `memorix` search/detail, or Atlassian get/search when enabled) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call mutating/write MCP tools or web/browser tools, and NEVER spawn subagents — leave all fixes to the main agent.'
+    : 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call MCP/web tools, and NEVER spawn subagents — leave all fixes to the main agent.';
   const depthRule = 'THOROUGH REVIEW: Read as many related files as needed to review thoroughly and accurately — inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests (batch `Read` calls in parallel for speed; skip lockfiles, `node_modules`, and build artifacts). Verify BOTH technical correctness (bugs, logic flaws, edge cases, security/data-loss risks, concurrency/race conditions, broken contracts/configs, missing tests) AND spec compliance against the Original User Request (if provided).';
   const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
   const criteriaBlock = promptTemplate?.text
@@ -2372,6 +2382,8 @@ async function runCliReview(opts) {
 
   let changes = null;
   let liveTracker = null;
+  let mcpConfigTempDir = null;
+  let mcpConfigPath = '';
   const extraTempPatchPaths = [];
 
   try {
@@ -2488,14 +2500,20 @@ async function runCliReview(opts) {
     isIncremental: incrementalPlan.mode === 'incremental',
     parallelConfig: cfg.parallel
   });
-  const keepMcp = process.env.REVIEW_GATE_KEEP_MCP === '1' || process.env.REVIEW_GATE_KEEP_MCP === 'true';
+  const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+  const effSessionPersistence = accel.resolveEffectiveSessionPersistence(cfg.sessionPersistence);
+  const filteredMcpServers = (!effMcp.keepAllServers && effMcp.mode !== 'off')
+    ? accel.getFilteredClaudeMcpServers(effMcp, effectiveCwd)
+    : {};
+  const filteredMcpNames = Object.keys(filteredMcpServers);
   const prompt = accel.buildDeterministicReviewPrompt(changes, {
     userRequest,
     taskNotes,
     promptTemplate,
     prechecks,
     incrementalPlan,
-    prepackedContext
+    prepackedContext,
+    mcpMode: effMcp.mode
   });
 
   if (opts.dryRun) {
@@ -2505,6 +2523,14 @@ async function runCliReview(opts) {
       skippedModels: modelPlan.skipped,
       cooldownMinutes: cfg.cooldownMinutes,
       parallel: cfg.parallel,
+      mcp: {
+        mode: effMcp.mode,
+        keepAllServers: Boolean(effMcp.keepAllServers),
+        allowServers: effMcp.allowServers,
+        denyServers: effMcp.denyServers,
+        enabledServers: effMcp.keepAllServers ? ['*'] : filteredMcpNames
+      },
+      sessionPersistence: effSessionPersistence,
       agent: agentName || null,
       cwd: path.resolve(effectiveCwd),
       gitRoot: changes.gitRoot,
@@ -2533,7 +2559,7 @@ async function runCliReview(opts) {
         shardCount: shardPlan.shards.length,
         synthesis: shardPlan.synthesis !== false,
         continueSessionId: prevSessionId || null,
-        strictMcpConfig: !keepMcp
+        strictMcpConfig: !effMcp.keepAllServers
       },
       prompt
     })}\n`);
@@ -2569,6 +2595,15 @@ async function runCliReview(opts) {
   );
 
   const overallDeadline = runStartedAt + timeoutMs;
+  if (!effMcp.keepAllServers && effMcp.mode !== 'off' && filteredMcpNames.length > 0) {
+    try {
+      mcpConfigTempDir = fs.mkdtempSync(path.join(getPacketTempRoot({ create: true }), 'claude-mcp-'));
+      mcpConfigPath = path.join(mcpConfigTempDir, 'mcp-config.json');
+      fs.writeFileSync(mcpConfigPath, `${JSON.stringify({ mcpServers: filteredMcpServers })}\n`, { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      mcpConfigPath = '';
+    }
+  }
   let activeModel = candidateModels[0];
   let res = null;
   let emptyOutput = true;
@@ -2601,18 +2636,40 @@ async function runCliReview(opts) {
       const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
       const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
       const execPass = async (sid) => {
+        const enableClaudeMcpTools = effMcp.mode !== 'off' && (effMcp.keepAllServers || filteredMcpNames.length > 0);
         const claudeArgs = [
           '--print',
-          '--tools', 'Read,Grep,Glob',
-          '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task',
+          '--tools', enableClaudeMcpTools ? 'Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool' : 'Read,Grep,Glob',
+          '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task,Skill,TodoWrite,EnterPlanMode,ExitPlanMode,AskUserQuestion,CronCreate,CronDelete,ScheduleWakeup',
           '--permission-mode', 'plan',
           '--output-format', 'stream-json',
           '--include-partial-messages',
           '--verbose'
         ];
-        if (!keepMcp) claudeArgs.push('--strict-mcp-config');
+        if (enableClaudeMcpTools) {
+          const allowedTools = ['Read', 'Grep', 'Glob', 'ToolSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool'];
+          if (effMcp.keepAllServers) {
+            allowedTools.push('mcp__*');
+            for (const id of Object.keys(accel.getFilteredClaudeMcpServers({ mode: 'readonly', keepAllServers: true }, effectiveCwd))) {
+              allowedTools.push(`mcp__${id}__*`);
+              const norm = id.replace(/[^A-Za-z0-9_]/g, '_');
+              if (norm !== id) allowedTools.push(`mcp__${norm}__*`);
+            }
+          } else {
+            for (const id of filteredMcpNames) {
+              allowedTools.push(`mcp__${id}__*`);
+              const norm = id.replace(/[^A-Za-z0-9_]/g, '_');
+              if (norm !== id) allowedTools.push(`mcp__${norm}__*`);
+            }
+          }
+          claudeArgs.push('--allowedTools', [...new Set(allowedTools)].join(','));
+        }
+        if (!effMcp.keepAllServers) {
+          claudeArgs.push('--strict-mcp-config');
+          if (mcpConfigPath) claudeArgs.push('--mcp-config', mcpConfigPath);
+        }
         if (sid) claudeArgs.push('--resume', sid);
-        else if (!(wantContinue && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
+        else if (effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
         if (agentName) claudeArgs.push('--agent', agentName);
         const addDirs = new Set();
         if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
@@ -2721,7 +2778,8 @@ async function runCliReview(opts) {
             promptTemplate,
             prechecks: shardPrechecks,
             incrementalPlan,
-            prepackedContext: shardPrepacked
+            prepackedContext: shardPrepacked,
+            mcpMode: effMcp.mode
           });
           const r = await runSingleClaudePass(shardPrompt, {
             passPatchPath: shardChanges.patchPath,
@@ -2753,7 +2811,8 @@ async function runCliReview(opts) {
             taskNotes,
             prechecks,
             promptTemplate,
-            strategy: shardPlan.strategy || 'shard'
+            strategy: shardPlan.strategy || 'shard',
+            mcpMode: effMcp.mode
           });
           synthRes = await runSingleClaudePass(synthPrompt, {
             passPatchPath: null,
@@ -2860,7 +2919,7 @@ async function runCliReview(opts) {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: (!failed && wantContinue) ? (res.sessionId || '') : '',
+        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep')) ? (res.sessionId || '') : '',
         files: currentSnapshots
       });
     }
@@ -2922,6 +2981,12 @@ async function runCliReview(opts) {
       try {
         if (fs.existsSync(packetToCleanup)) fs.writeFileSync(packetToCleanup, '', { encoding: 'utf8', mode: 0o600 });
         trashDirSafe(path.dirname(packetToCleanup));
+      } catch {}
+    }
+    if (!opts.dryRun && mcpConfigTempDir) {
+      try {
+        if (mcpConfigPath && fs.existsSync(mcpConfigPath)) fs.writeFileSync(mcpConfigPath, '', { encoding: 'utf8', mode: 0o600 });
+        trashDirSafe(mcpConfigTempDir);
       } catch {}
     }
     if (!opts.dryRun) {
@@ -3193,10 +3258,13 @@ async function runPostToolReport() {
   process.stdout.write(`${JSON.stringify({ systemMessage: formatted })}\n`);
 }
 
-async function runPreToolGuard() {
+async function runPreToolGuard(cliOpts = {}) {
   const raw = await readStdin();
   // Neutral PreToolUse pass-through is empty stdout + exit 0 (matches templates/hooks/claude/pre-tool.mjs).
-  if (process.env.REVIEW_GATE_READONLY !== '1' && process.env.REVIEW_GATE_READONLY !== 'true') {
+  const envReadOnly = process.env.REVIEW_GATE_READONLY === '1'
+    || process.env.REVIEW_GATE_READONLY === 'true'
+    || cliOpts.forceReadOnly === true;
+  if (!envReadOnly && !/advisor-readonly/i.test(raw)) {
     return;
   }
   let payload = null;
@@ -3205,10 +3273,31 @@ async function runPreToolGuard() {
   } catch {
     payload = null;
   }
+  const agentName = String(
+    payload?.agent_type || payload?.agent_name || payload?.subagent_type || payload?.agent || ''
+  ).trim().toLowerCase();
+  if (!envReadOnly && agentName !== 'advisor-readonly') {
+    return;
+  }
   const rawToolName = payload?.tool_name || payload?.toolCall?.name || payload?.toolName || payload?.name || '';
   const toolName = String(rawToolName).trim().toLowerCase();
   if (toolName && READONLY_ALLOWED_TOOLS.has(toolName)) {
     return;
+  }
+  if (toolName) {
+    try {
+      const cfg = loadConfig();
+      const accel = await getAccel();
+      const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
+      if (toolName === 'toolsearch' || toolName === 'mcpsearch') {
+        if (effMcp.mode !== 'off') return;
+      } else {
+        const rawArgs = payload?.tool_input ?? payload?.toolCall?.arguments ?? payload?.toolCall?.args ?? payload?.input ?? {};
+        if (accel.isReadOnlyMcpTool(rawToolName, rawArgs, effMcp)) {
+          return;
+        }
+      }
+    } catch {}
   }
   process.stdout.write(`${JSON.stringify({ decision: 'block', reason: READONLY_DENY_REASON })}\n`);
   process.stderr.write(`${READONLY_DENY_REASON}\n`);
@@ -3239,7 +3328,7 @@ async function main() {
     return;
   }
   if (cliOpts.preTool) {
-    await runPreToolGuard();
+    await runPreToolGuard(cliOpts);
     return;
   }
   if (cliOpts.postTool) {
@@ -3336,12 +3425,16 @@ async function main() {
       const invokeHint = !useCliMultiModel
         ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${activePrimary === 'inherit' ? 'truyền đúng model đang active của phiên hiện tại (`inherit`, tránh tự hạ xuống model nhỏ)' : `\`model: "${activePrimary}"\``}, có thể đổi qua \`/advisor\`)${parallelTierHint} — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
         : `Hãy chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${activePrimary}\`${fallbackNote} với lệnh \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
+      const effMcpMode = accel.resolveEffectiveMcpConfig(config.mcp).mode;
+      const mcpStopRule = effMcpMode !== 'off'
+        ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'
+        : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP/web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;';
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
           invokeHint,
-          '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;',
+          mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
           '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
