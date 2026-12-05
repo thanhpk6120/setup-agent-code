@@ -48,8 +48,8 @@ const CONTEXT_GAP_RE = new RegExp([
 
 const NOISE_TITLE_RE = /^(?:Used\s+\w+|Activity\s*\([^)]+\)|Ran:\s+|Changed\s+\S+|Updated\s+\.|Independent\s+Reviewer\s*:)/i;
 const HOOK_RAW_NARRATIVE_RE = /^File:\s+.+\s+Tool:\s+\w+/i;
-const GATE_FOLLOWUP_PREFIX_RE = /^(?:Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\])/i;
-const SYNTHETIC_PROMPT_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-message>|<command-name>|<local-command-[^>]*>|<task-notification>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
+const GATE_FOLLOWUP_PREFIX_RE = /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i;
+const SYNTHETIC_PROMPT_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-message>|<command-name>|<local-command-[^>]*>|<task-notification>|The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:|Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
 const CONTINUATION_PROMPT_RE = /^(?:continue|resume|proceed|next|go\s+on|keep\s+going|tiếp(?:\s+tục)?|tiep(?:\s+tuc)?|làm\s+tiếp|lam\s+tiep)(?:\s+(?:please|now|task|working|đi|di|nhé|nhe|nha))?[.!?]*$/i;
 const ANCHOR_NOISE_WORDS = new Set([
@@ -581,6 +581,22 @@ function resolveEffectiveProject({ cwd, resolvedDataDir }) {
   };
 }
 
+const SCRATCH_OR_TEMP_SEGMENT_RE = /(?:^|\/)(?:\.gemini\/antigravity-cli\/brain\/[^/]+\/scratch|scratch|\.system_generated|tmp)\//i;
+
+function isScratchOrExternalPath(filePath) {
+  const p = String(filePath || '').trim().replace(/\\/g, '/');
+  if (!p) return false;
+  if (/^[a-zA-Z]:\//.test(p) || p.startsWith('/')) return true;
+  return SCRATCH_OR_TEMP_SEGMENT_RE.test(p);
+}
+
+function prioritizeCheckpointFiles(editedFiles, maxCount = 6) {
+  const allFiles = [...(editedFiles || [])];
+  const wsFiles = allFiles.filter((f) => !isScratchOrExternalPath(f));
+  const extFiles = allFiles.filter((f) => isScratchOrExternalPath(f));
+  return [...wsFiles.slice(-maxCount).reverse(), ...extFiles.slice(-maxCount).reverse()].slice(0, maxCount);
+}
+
 function normalizeCheckpointFilePath(rawPath, root) {
   const clean = String(rawPath || '').trim();
   if (!clean) return '';
@@ -707,7 +723,7 @@ function extractCheckpointFileTerms(editedFiles, maxTerms = 6) {
     out.push(clean);
   };
   const genericDirs = new Set(['src', 'lib', 'app', 'pkg', 'packages', 'apps', 'tests', 'test', 'dist', 'build', 'common', 'hooks']);
-  for (const raw of [...(editedFiles || [])].slice(-6).reverse()) {
+  for (const raw of prioritizeCheckpointFiles(editedFiles, 6)) {
     if (out.length >= maxTerms) break;
     const norm = String(raw || '').replace(/\\/g, '/').trim();
     if (!norm) continue;
@@ -962,7 +978,14 @@ export async function saveCompactionCheckpoint({
     const prevFiles = mergeActivity && Array.isArray(existingRec?.editedFiles)
       ? existingRec.editedFiles.map((f) => normalizeCheckpointFilePath(f, root)).filter(Boolean)
       : [];
-    const cleanFiles = [...new Set([...prevFiles, ...newFiles])].slice(-15);
+    const mergedFiles = [...new Set([...prevFiles, ...newFiles])];
+    const workspaceFiles = mergedFiles.filter((f) => !isScratchOrExternalPath(f));
+    const externalFiles = mergedFiles.filter((f) => isScratchOrExternalPath(f));
+    const keepWorkspace = workspaceFiles.slice(-15);
+    const remainingSlots = Math.max(0, 15 - keepWorkspace.length);
+    const cleanFiles = remainingSlots > 0
+      ? [...keepWorkspace, ...externalFiles.slice(-remainingSlots)]
+      : keepWorkspace;
 
     const newTools = (tools || []).map((t) => String(t || '').trim()).filter(Boolean);
     const prevTools = mergeActivity && Array.isArray(existingRec?.tools)
@@ -1335,7 +1358,7 @@ export async function recallProjectMemories({
       ? extractPostCompactAnchorTerms(effectiveAnchorTask, 12)
       : [];
     const recentCpFiles = checkpoint?.editedFiles?.length
-      ? checkpoint.editedFiles.slice(-6).reverse()
+      ? prioritizeCheckpointFiles(checkpoint.editedFiles, 6)
       : [];
     const cpBasenameTerms = isPostCompact && recentCpFiles.length > 0
       ? recentCpFiles.flatMap((f) => extractPostCompactAnchorTerms(path.posix.basename(String(f).replace(/\\/g, '/')), 2))

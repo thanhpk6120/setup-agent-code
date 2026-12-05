@@ -26,7 +26,7 @@ const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 const MEMORIX_REF_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_start|session_end)$/i;
-const SYNTHETIC_PROMPT_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
+const SYNTHETIC_PROMPT_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function extractText(raw) {
   if (typeof raw === 'string') return raw;
@@ -233,7 +233,7 @@ export default Plugin.define({
       const { prompt, key: promptKey } = extractPromptInfo(event);
       const isGateFollowUp = recallMod?.isGateFollowUpPrompt
         ? recallMod.isGateFollowUpPrompt(prompt)
-        : /^(?:Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\])/i.test(String(prompt || '').trim());
+        : /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i.test(String(prompt || '').trim());
       if (isGateFollowUp) return;
 
       const meta = getMeta(event.sessionID);

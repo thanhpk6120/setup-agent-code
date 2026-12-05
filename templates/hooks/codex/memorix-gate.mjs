@@ -34,7 +34,7 @@ const MEMORIX_ANY_RE = /(?:^|[_:])memorix_/;
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 const MEMORIX_REF_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_start|session_end)$/i;
-const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|<local-command-[^>]*>|<task-notification>|<(?:environment_context|user_instructions|permissions instructions|collaboration_mode|INSTRUCTIONS)\b|# AGENTS\.md instructions for\b|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
+const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-name>|<local-command-[^>]*>|<task-notification>|<(?:environment_context|user_instructions|permissions instructions|collaboration_mode|INSTRUCTIONS)\b|# AGENTS\.md instructions for\b|The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:|Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 
 function getEventArg() {
   const idx = process.argv.indexOf('--event');
@@ -92,6 +92,63 @@ function isRealUserTurnStart(step) {
   if (SYNTHETIC_USER_PREFIX_RE.test(text)) return false;
   if (recallMod?.isSyntheticPrompt && recallMod.isSyntheticPrompt(text)) return false;
   return true;
+}
+
+const INJECTED_RECALL_MARKER_RE = /^(?:(?:<SYSTEM_MESSAGE>|<system-reminder>)\s*)*(?:(?:The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:)\s*)?\[Memorix Recall\s*[—-]\s*(?:session-start|post-compact|context-gap)\b/i;
+const WRAPPED_INJECTED_RECALL_MARKER_RE = /^(?:(?:<SYSTEM_MESSAGE>|<system-reminder>)\s*)+(?:(?:The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:)\s*)?\[Memorix Recall\s*[—-]\s*(?:session-start|post-compact|context-gap)\b|^(?:The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:)\s*\[Memorix Recall\s*[—-]\s*(?:session-start|post-compact|context-gap)\b/i;
+
+function matchesInjectedRecallPayload(raw, re) {
+  if (typeof raw === 'string') return re.test(raw.trimStart());
+  if (Array.isArray(raw)) {
+    return raw.some((p) => {
+      if (p && typeof p === 'object' && (p.type === 'tool_result' || p.type === 'tool_use')) return false;
+      const txt = typeof p === 'string' ? p : String(p?.text || p?.content || '');
+      return re.test(txt.trimStart());
+    });
+  }
+  return false;
+}
+
+function isInjectedMemorixRecallStep(step) {
+  if (!step) return false;
+  const pType = String(step.payload?.type || '');
+  const pRole = String(step.payload?.role || step.role || step.message?.role || '');
+  if (
+    step.type === 'assistant'
+    || pRole === 'assistant'
+    || step.type === 'reasoning'
+    || step.type === 'function_call'
+    || step.type === 'custom_tool_call'
+    || step.type === 'function_call_output'
+    || step.type === 'custom_tool_call_output'
+    || pType === 'agent_message'
+    || pType === 'agent_reasoning'
+    || pType === 'reasoning'
+    || pType === 'function_call'
+    || pType === 'custom_tool_call'
+    || pType === 'function_call_output'
+    || pType === 'custom_tool_call_output'
+  ) {
+    return false;
+  }
+  const isMeta = step.isMeta === true || step.payload?.isMeta === true;
+  const isUserStep = !isMeta && (
+    step.source === 'USER_EXPLICIT'
+    || step.type === 'user'
+    || pRole === 'user'
+    || (step.type === 'event_msg' && pType === 'user_message')
+  );
+  const re = isUserStep ? WRAPPED_INJECTED_RECALL_MARKER_RE : INJECTED_RECALL_MARKER_RE;
+  const candidates = [
+    step.content,
+    step.payload?.content,
+    step.payload?.message,
+    step.payload?.text,
+    step.payload?.additionalContext,
+    step.additionalContext,
+    step.message?.content
+  ];
+  return candidates.some((c) => matchesInjectedRecallPayload(c, re));
 }
 
 function isCompactionStep(step) {
@@ -528,18 +585,25 @@ async function handleCompact(payload) {
   let lastCompactIdx = -1;
   let lastCompactStep = null;
   let compactCount = 0;
+  let lastLoadIdx = -1;
   for (let i = 0; i < steps.length; i++) {
-    if (isCompactionStep(steps[i])) {
+    const st = steps[i];
+    if (isCompactionStep(st)) {
       const prevCompact = i > 0 && isCompactionStep(steps[i - 1]) ? steps[i - 1] : null;
-      if (!prevCompact || !isAdjacentCompactionPair(prevCompact, steps[i])) {
+      if (!prevCompact || !isAdjacentCompactionPair(prevCompact, st)) {
         compactCount++;
       }
       lastCompactIdx = i;
-      lastCompactStep = steps[i];
+      lastCompactStep = st;
+    } else if (isInjectedMemorixRecallStep(st)) {
+      lastLoadIdx = i;
     }
-    if (isRealUserTurnStart(steps[i])) {
+    if (isRealUserTurnStart(st)) {
       lastUserIdx = i;
-      transcriptLastUserText = extractUserText(steps[i]);
+      transcriptLastUserText = extractUserText(st);
+    }
+    for (const call of extractToolCalls(st)) {
+      if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
     }
   }
   const sourceReason = String(payload.source || payload.sessionStartReason || payload.session_start_reason || payload.reason || '').trim().toLowerCase();
@@ -547,10 +611,15 @@ async function handleCompact(payload) {
   const state = readGateState(hash);
   const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
   const isTruncatedCompact = lastCompactIdx >= 0 && state.lastCompactIdx >= 0 && (state.lastCompactIdx >= steps.length || lastCompactIdx < state.lastCompactIdx);
-  const hasNewTranscriptCompact = lastCompactIdx >= 0 && (
-    lastCompactIdx > state.lastCompactIdx
-    || isTruncatedCompact
-    || Boolean(compactSig && state.lastCompactSig && compactSig !== state.lastCompactSig)
+  const compactAlreadyHandledInTranscript = lastCompactIdx >= 0 && lastLoadIdx >= lastCompactIdx;
+  const hasNewTranscriptCompact = Boolean(
+    lastCompactIdx >= 0
+    && !compactAlreadyHandledInTranscript
+    && (
+      lastCompactIdx > state.lastCompactIdx
+      || isTruncatedCompact
+      || (compactSig && state.lastCompactSig && compactSig !== state.lastCompactSig)
+    )
   );
   if (sourceReason !== 'compact' && !hasNewTranscriptCompact) {
     return {};
@@ -558,7 +627,7 @@ async function handleCompact(payload) {
   const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
   const postCompactPrompt = payloadPrompt || (hasNewTranscriptCompact && lastCompactIdx >= 0 && lastUserIdx > lastCompactIdx ? transcriptLastUserText : '');
   const nextState = {
-    seenStart: state.seenStart,
+    seenStart: state.seenStart || lastLoadIdx >= 0,
     lastCompactIdx: lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx,
     lastCompactSig: compactSig || state.lastCompactSig,
     compactCount,
@@ -613,6 +682,8 @@ async function handleStart(payload) {
       }
       lastCompactIdx = i;
       lastCompactStep = st;
+    } else if (isInjectedMemorixRecallStep(st)) {
+      lastLoadIdx = i;
     }
     for (const call of extractToolCalls(st)) {
       if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
@@ -622,26 +693,6 @@ async function handleStart(payload) {
   const hash = getSessionHash(payload, transcriptPath);
   const state = readGateState(hash);
   const payloadPrompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
-  const isCompactCmd = recallMod?.isCompactCommandPrompt
-    ? recallMod.isCompactCommandPrompt(payloadPrompt)
-    : /^\/compact(?:\s|$)/i.test(payloadPrompt);
-  if (isCompactCmd) {
-    if (hash && (state.compactHandledAtUserIdx !== -2 || state.awaitingCompactBoundary)) {
-      writeGateState(hash, { ...state, compactHandledAtUserIdx: -2, awaitingCompactBoundary: false });
-    }
-    await handlePreCompact({ ...payload, trigger: 'manual-compact' }, 'UserPromptSubmit:/compact');
-    return {};
-  }
-
-  const isSynthetic = (text) => Boolean(
-    text && (SYNTHETIC_USER_PREFIX_RE.test(text) || (recallMod?.isSyntheticPrompt && recallMod.isSyntheticPrompt(text)))
-  );
-  const lastUserText = payloadPrompt || transcriptLastUserText;
-  const isGateFollowUp = recallMod?.isGateFollowUpPrompt
-    ? (recallMod.isGateFollowUpPrompt(payloadPrompt) || (!payloadPrompt && recallMod.isGateFollowUpPrompt(lastUserText)))
-    : false;
-  if (isGateFollowUp) return {};
-
   const compactSig = lastCompactIdx >= 0 ? getStepCompactSignature(lastCompactStep, lastCompactIdx) : '';
   const isTruncatedCompact = lastCompactIdx >= 0 && state.lastCompactIdx >= 0 && (state.lastCompactIdx >= steps.length || lastCompactIdx < state.lastCompactIdx);
   const compactChanged = Boolean(
@@ -659,6 +710,50 @@ async function handleStart(payload) {
     && compactChanged
     && lastCompactIdx >= lastUserIdx
   );
+
+  const isCompactCmd = recallMod?.isCompactCommandPrompt
+    ? recallMod.isCompactCommandPrompt(payloadPrompt)
+    : /^\/compact(?:\s|$)/i.test(payloadPrompt);
+  if (isCompactCmd) {
+    const handledInTr = lastCompactIdx >= 0 && lastLoadIdx >= lastCompactIdx;
+    const syncedCompact = handledInTr || compactAlreadyHandledBySessionStart;
+    const nextSeen = state.seenStart || lastLoadIdx >= 0;
+    const nextIdx = syncedCompact && lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx;
+    const nextSig = syncedCompact ? (compactSig || state.lastCompactSig) : state.lastCompactSig;
+    const nextCount = syncedCompact ? compactCount : state.compactCount;
+    if (
+      hash
+      && (
+        state.compactHandledAtUserIdx !== -2
+        || state.awaitingCompactBoundary
+        || nextSeen !== state.seenStart
+        || nextIdx !== state.lastCompactIdx
+        || nextSig !== state.lastCompactSig
+        || nextCount !== state.compactCount
+      )
+    ) {
+      writeGateState(hash, {
+        ...state,
+        seenStart: nextSeen,
+        lastCompactIdx: nextIdx,
+        lastCompactSig: nextSig,
+        compactCount: nextCount,
+        compactHandledAtUserIdx: -2,
+        awaitingCompactBoundary: false
+      });
+    }
+    await handlePreCompact({ ...payload, trigger: 'manual-compact' }, 'UserPromptSubmit:/compact');
+    return {};
+  }
+
+  const isSynthetic = (text) => Boolean(
+    text && (SYNTHETIC_USER_PREFIX_RE.test(text) || (recallMod?.isSyntheticPrompt && recallMod.isSyntheticPrompt(text)))
+  );
+  const lastUserText = payloadPrompt || transcriptLastUserText;
+  const isGateFollowUp = recallMod?.isGateFollowUpPrompt
+    ? (recallMod.isGateFollowUpPrompt(payloadPrompt) || (!payloadPrompt && recallMod.isGateFollowUpPrompt(lastUserText)))
+    : false;
+  if (isGateFollowUp) return {};
   const hasUnhandledCompact = Boolean(
     lastCompactIdx >= 0
     && compactChanged
@@ -687,18 +782,24 @@ async function handleStart(payload) {
   } else if (isContextGap && gapKey && gapKey !== state.lastContextGapKey) {
     reason = 'context-gap';
   } else {
-    const nextCompactIdx = compactAlreadyHandledBySessionStart && lastCompactIdx >= 0
+    const compactAlreadyHandledInTranscript = Boolean(
+      lastCompactIdx >= 0 && compactChanged && lastLoadIdx >= lastCompactIdx
+    );
+    const compactAlreadyHandled = compactAlreadyHandledBySessionStart || compactAlreadyHandledInTranscript;
+    const nextSeenStart = state.seenStart || lastLoadIdx >= 0;
+    const nextCompactIdx = compactAlreadyHandled && lastCompactIdx >= 0
       ? lastCompactIdx
       : state.lastCompactIdx;
     const nextCompactSig = compactSig || state.lastCompactSig;
-    const nextCompactCount = compactAlreadyHandledBySessionStart ? compactCount : state.compactCount;
-    const nextAwaiting = compactAlreadyHandledBySessionStart ? false : state.awaitingCompactBoundary;
-    const nextCompactUserIdx = (compactAlreadyHandledBySessionStart || !isContextGap)
+    const nextCompactCount = compactAlreadyHandled ? compactCount : state.compactCount;
+    const nextAwaiting = compactAlreadyHandled ? false : state.awaitingCompactBoundary;
+    const nextCompactUserIdx = (compactAlreadyHandled || !isContextGap)
       ? -2
       : state.compactHandledAtUserIdx;
     const nextGapKey = !isContextGap ? '' : state.lastContextGapKey;
     if (
-      nextCompactIdx !== state.lastCompactIdx
+      nextSeenStart !== state.seenStart
+      || nextCompactIdx !== state.lastCompactIdx
       || nextCompactSig !== state.lastCompactSig
       || nextCompactCount !== state.compactCount
       || nextAwaiting !== state.awaitingCompactBoundary
@@ -707,6 +808,7 @@ async function handleStart(payload) {
     ) {
       writeGateState(hash, {
         ...state,
+        seenStart: nextSeenStart,
         lastCompactIdx: nextCompactIdx,
         lastCompactSig: nextCompactSig,
         compactCount: nextCompactCount,

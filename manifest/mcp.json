@@ -262,6 +262,32 @@
         "npm install -g memorix",
         "Kiem tra: memorix --version"
       ]
+    },
+    {
+      "id": "job-monitor",
+      "label": "Job Monitor (non-killing check-in runner)",
+      "default": true,
+      "kind": "job-monitor",
+      "install": {
+        "win": [],
+        "unix": []
+      },
+      "requires": [
+        "node"
+      ],
+      "env": [],
+      "spec": {
+        "command": "node",
+        "args": [
+          "<jobMonitor>"
+        ]
+      },
+      "verify": {
+        "file": "<jobMonitor>"
+      },
+      "installGuidance": [
+        "Chay lai installer de copy ~/mcp-servers/job-monitor/mcp-server.mjs"
+      ]
     }
   ]
 }

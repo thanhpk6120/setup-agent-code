@@ -55,7 +55,7 @@ Allowed when requested or when parallel workers must isolate overlapping edits o
 
 ## Windows Shell
 
-Prefer PowerShell 7 (`pwsh`); use other shells only when required. Run heavy tasks sequentially in small steps. Set timeouts for long commands; inspect or stop safely if exceeded.
+Prefer PowerShell 7 (`pwsh`); use other shells only when required. Run heavy tasks sequentially in small steps. Never set a hard kill-timeout on long commands — attach a non-killing check-in job (`job-monitor` MCP or notification timer) and stop safely only after inspecting that the process is truly hung or failed.
 
 ## Java
 
@@ -68,10 +68,11 @@ For bugs, investigations, incidents, or complex tasks: **Current Status, Root Ca
 
 ## Estimate, Monitor, and Verify
 
-For standard CLI commands, builds, and unit tests, execute directly with an appropriate timeout. Reserve structured estimate-and-monitor tracking strictly for long-running asynchronous background jobs (> 3 minutes) or unverified long scripts:
+Never set a hard kill-timeout that aborts legitimate builds, tests, or scripts. Instead, **always attach a non-killing check-in job** for any command that is not guaranteed to finish instantaneously, so the agent never hangs indefinitely without waking up to inspect progress:
 
-1. Before starting, state the shortest accurate estimate without buffer, set a timeout if supported, and schedule a check at the deadline.
-2. At each check: stop safely and report if failed/stalled/not progressing; otherwise give a new shortest estimate and schedule the next check.
-3. Verify the real result before claiming success. Never use `sleep` or continuous polling, or leave a task blocking the agent queue.
+1. **Cross-agent default (`job-monitor` MCP):** When `job-monitor` MCP is available, run non-trivial builds, tests, installs, or scripts via `job_run(command, checkIntervalSec)` (Yield-on-Tick: spawns detached, never kills on tick). If it returns `status: "running"`, inspect `tail` and `idleSec`, then either call `job_wait(jobId, checkIntervalSec)` for the next check-in or `job_stop(jobId)` if truly hung/failed.
+2. **Native shell tools:** When using a native shell tool (`run_command`, `Bash`, `PowerShell`), always set a non-killing check-in notification (`NotificationTimeoutSeconds` on Antigravity) or schedule a follow-up check (`schedule`, `Monitor`, `CronCreate`) for any background/long-running task.
+3. **At each check-in:** Verify real progress (log tail, `idleSec`). Stop safely and report only if failed/stalled/not progressing; otherwise schedule the next check-in.
+4. **Never poll with `sleep`:** Never use `sleep`, `Start-Sleep`, or `timeout /t` to wait for a process, and never leave a background job untracked before ending a turn.
 
-Background tasks must be finite and non-interactive. Commands that stay open or run continuously (servers, watchers, log streams) must run in a separate system terminal, never an agent background task.
+Background tasks must be finite and non-interactive. Commands that stay open or run continuously (servers, watchers, log streams) must run in a separate system terminal (or with explicit daemon mode), never an unmonitored foreground command.

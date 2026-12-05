@@ -248,6 +248,8 @@ function isSyntheticClaudeText(text) {
     || t.startsWith('<task-notification>')
     || t.startsWith('Stop hook blocked termination:')
     || t.startsWith('[Review Gate]')
+    || t.startsWith('[Memorix Gate]')
+    || t.startsWith('[CHECK-IN REQUIRED]')
   );
 }
 

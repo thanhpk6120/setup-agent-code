@@ -252,7 +252,9 @@ function isRealUserTurnStart(step) {
   if (
     text.startsWith('<SYSTEM_MESSAGE>') ||
     text.startsWith('Stop hook blocked termination:') ||
-    text.startsWith('[Review Gate]')
+    text.startsWith('[Review Gate]') ||
+    text.startsWith('[Memorix Gate]') ||
+    text.startsWith('[CHECK-IN REQUIRED]')
   ) {
     return false;
   }

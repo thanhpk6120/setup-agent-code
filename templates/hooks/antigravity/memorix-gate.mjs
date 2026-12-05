@@ -32,7 +32,7 @@ const EDIT_TOOLS = new Set([
 const MEMORIX_LOAD_RE = /(?:^|[_:])memorix_(?:project_context|session_start|search|graph_context)$/;
 const MEMORIX_SAVE_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_end|resolve)$/;
 const MEMORIX_REF_RE = /(?:^|[_:])memorix_(?:store|store_reasoning|session_start|session_end)$/i;
-const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
+const SYNTHETIC_USER_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 const CHECKPOINT_DEBOUNCE_MS = 45_000;
 
 function getEventArg() {
@@ -85,8 +85,23 @@ function isRealUserTurnStart(step) {
   return true;
 }
 
+const INJECTED_RECALL_MARKER_RE = /^(?:(?:<SYSTEM_MESSAGE>|<system-reminder>)\s*)*(?:(?:The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:)\s*)?\[Memorix Recall\s*[—-]\s*(?:session-start|post-compact|context-gap)\b/i;
+
+function isInjectedMemorixRecallStep(step) {
+  if (!step || step.type !== 'SYSTEM_MESSAGE') return false;
+  if (typeof step.content === 'string') return INJECTED_RECALL_MARKER_RE.test(step.content.trimStart());
+  if (Array.isArray(step.content)) {
+    return step.content.some((p) => {
+      const txt = typeof p === 'string' ? p : String(p?.text || p?.content || '');
+      return INJECTED_RECALL_MARKER_RE.test(txt.trimStart());
+    });
+  }
+  return false;
+}
+
 function isCompactionStep(step) {
   if (!step) return false;
+  if (isInjectedMemorixRecallStep(step)) return false;
   if (step.type === 'CHECKPOINT' || step.type === 'CONTEXT_SUMMARY' || step.isCompactSummary === true) return true;
   if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string' && /(?:# Resuming from a compaction|<CONTEXT_SUMMARY>)/i.test(step.content)) return true;
   return false;
@@ -598,6 +613,8 @@ async function handleStart(payload) {
     if (isCompactionStep(st)) {
       lastCompactIdx = i;
       lastCompactStep = st;
+    } else if (isInjectedMemorixRecallStep(st)) {
+      lastLoadIdx = i;
     }
     for (const call of extractToolCalls(st)) {
       if (MEMORIX_LOAD_RE.test(call.name)) lastLoadIdx = i;
@@ -669,7 +686,7 @@ async function handleStart(payload) {
 
   const isGateFollowUp = recallMod?.isGateFollowUpPrompt
     ? recallMod.isGateFollowUpPrompt(lastUserText)
-    : /^(?:Stop hook blocked termination:|\[Review Gate\]|\[Memorix Gate\])/i.test(lastUserText);
+    : /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i.test(lastUserText);
   if (isGateFollowUp) return {};
 
   const isSynthetic = recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(lastUserText) : SYNTHETIC_USER_PREFIX_RE.test(lastUserText);
@@ -713,25 +730,41 @@ async function handleStart(payload) {
   } else if (isContextGap && promptHash && !alreadyHandledGap && !alreadyLoadedThisTurn) {
     reason = 'context-gap';
   } else {
+    const compactAlreadyHandledInTranscript = Boolean(
+      lastCompactIdx >= 0 && compactChanged && lastLoadIdx >= lastCompactIdx
+    );
+    const nextSeenStart = state.seenStart || lastLoadIdx >= 0;
     const needsSigBackfill = Boolean(compactSig && !state.lastCompactSig && lastCompactIdx === state.lastCompactIdx);
-    const nextCompactIdx = lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx;
+    const nextCompactIdx = (compactAlreadyHandledInTranscript || isTruncatedCompact) && lastCompactIdx >= 0
+      ? lastCompactIdx
+      : (lastCompactIdx >= 0 && state.lastCompactIdx === -1 && compactAlreadyHandledInTranscript ? lastCompactIdx : state.lastCompactIdx);
+    const nextCompactSig = (compactAlreadyHandledInTranscript || needsSigBackfill || isTruncatedCompact)
+      ? (compactSig || state.lastCompactSig)
+      : state.lastCompactSig;
     if (samePendingGap && !hasFreshPayloadPrompt && lastUserIdx >= 0) {
       // Transition pre-flush payload dedup lock to the flushed USER_INPUT transcript index
       writeGateState(hash, {
         ...state,
-        lastCompactIdx: nextCompactIdx,
+        seenStart: nextSeenStart,
+        lastCompactIdx: lastCompactIdx >= 0 ? lastCompactIdx : state.lastCompactIdx,
         lastCompactSig: compactSig || state.lastCompactSig,
         lastContextGapUserIdx: lastUserIdx,
         lastContextGapPendingFlush: false
       });
-    } else if (!isContextGap && (state.lastContextGapPromptHash || state.lastContextGapPendingFlush || needsSigBackfill || isTruncatedCompact)) {
+    } else if (
+      nextSeenStart !== state.seenStart
+      || nextCompactIdx !== state.lastCompactIdx
+      || nextCompactSig !== state.lastCompactSig
+      || (!isContextGap && (state.lastContextGapPromptHash || state.lastContextGapPendingFlush || needsSigBackfill || isTruncatedCompact))
+    ) {
       writeGateState(hash, {
         ...state,
+        seenStart: nextSeenStart,
         lastCompactIdx: nextCompactIdx,
-        lastCompactSig: compactSig || state.lastCompactSig,
-        lastContextGapUserIdx: -2,
-        lastContextGapPromptHash: '',
-        lastContextGapPendingFlush: false
+        lastCompactSig: nextCompactSig,
+        lastContextGapUserIdx: !isContextGap ? -2 : state.lastContextGapUserIdx,
+        lastContextGapPromptHash: !isContextGap ? '' : state.lastContextGapPromptHash,
+        lastContextGapPendingFlush: !isContextGap ? false : state.lastContextGapPendingFlush
       });
     }
     return {};

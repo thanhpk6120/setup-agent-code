@@ -3620,3 +3620,394 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
   });
   assert.match(deepCgRecall.text, /obs:303/, 'compactGuidance keywords at positions 7..12 must still pass guidanceMatch under hasSessionFiles=true');
 });
+
+test('transcript-injected post-compact recall prevents duplicate firing when temp state is lost, and workspace files precede scratch files', async () => {
+  const minAgo = (m) => new Date(Date.now() - m * 60 * 1000).toISOString();
+  const wsDir = fs.mkdtempSync(path.join(TMP_ROOT, 'post-compact-dedupe-ws-'));
+  fs.mkdirSync(path.join(wsDir, 'bot1-ETHUSD'), { recursive: true });
+  const dataDir = await makeTempMemorixDataDir('local/post-compact-dedupe-ws', wsDir, { includeProjectObs: true });
+
+  // 1. Workspace files must precede scratch/external files in editedFiles & summary
+  const scratchA = path.join(TMP_ROOT, '.gemini', 'antigravity-cli', 'brain', 'sess-xyz', 'scratch', 'fetch_exness_m1.py');
+  const scratchB = path.join(TMP_ROOT, '.gemini', 'antigravity-cli', 'brain', 'sess-xyz', 'scratch', 'benchmark_multisymbol.py');
+  const repoA = path.join(wsDir, 'bot1-ETHUSD', 'common_eth_core.py');
+  const repoB = path.join(wsDir, 'bot1-ETHUSD', 'backtest_tune_bot1_eth.py');
+  const cpRes = await saveCompactionCheckpoint({
+    cwd: wsDir,
+    sessionId: 'prio-sess-1',
+    agent: 'antigravity',
+    reason: 'in-flight-checkpoint',
+    task: 'Tune bot1-ETHUSD lot sizing',
+    editedFiles: [scratchA, scratchB, repoA, repoB],
+    dataDir
+  });
+  assert.equal(cpRes.ok, true);
+  assert.equal(cpRes.editedFiles[0], 'bot1-ETHUSD/common_eth_core.py');
+  assert.equal(cpRes.editedFiles[1], 'bot1-ETHUSD/backtest_tune_bot1_eth.py');
+  const repoIdx = cpRes.summary.indexOf('bot1-ETHUSD/common_eth_core.py');
+  const scratchIdx = cpRes.summary.indexOf('fetch_exness_m1.py');
+  assert.ok(repoIdx >= 0, 'Summary must include workspace repo file');
+  if (scratchIdx >= 0) {
+    assert.ok(repoIdx < scratchIdx, 'Summary must list workspace repo files before scratch/external paths');
+  }
+
+  // 1b. Relative scratch/tmp segments and >=15 external files must NOT evict workspace files,
+  //     and recallProjectMemories (post-compact & context-gap) must still prioritize workspace files.
+  const manyScratch = Array.from({ length: 16 }, (_, i) => path.join(TMP_ROOT, `ext-scratch-${i}.py`));
+  const relScratch = path.join(wsDir, 'scratch', 'probe_tmp.py');
+  const relTmp = path.join(wsDir, 'tmp', 'debug_dump.py');
+  const wsObsDb = await makeTempMemorixDataDir('local/post-compact-prio-ws', wsDir, { includeProjectObs: false });
+  {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(wsObsDb, 'memorix.db'));
+    const insPrio = db.prepare(`
+      INSERT INTO observations (id, entityName, type, title, narrative, facts, filesModified, concepts, attachments, createdAt, projectId, status, source, visibility)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'active', 'mcp', 'team')
+    `);
+    insPrio.run(
+      411,
+      'eth-risk-core',
+      'decision',
+      'QuartzEthCore lot sizing guard',
+      'Keep quartz_eth_core.py risk multiplier bounded under high volatility.',
+      'quartz_eth_core.py lot sizing',
+      JSON.stringify(['bot1-ETHUSD/quartz_eth_core.py']),
+      'risk',
+      minAgo(60),
+      'local/post-compact-prio-ws'
+    );
+    // Insert 26 newer unrelated observations so obs:411 is pushed outside LIMIT 24 (cleanRecentAll) and LIMIT 4 (Recent),
+    // ensuring both post-compact and context-gap MUST match obs:411 via prioritized workspace file FTS terms.
+    for (let i = 0; i < 26; i++) {
+      insPrio.run(
+        412 + i,
+        `unrelated-note-${i}`,
+        'what-changed',
+        `Unrelated telemetry housekeeping batch ${i}`,
+        `Routine dashboard telemetry cleanup item ${i} with no trading overlap.`,
+        `telemetry batch ${i}`,
+        '[]',
+        'telemetry',
+        minAgo(30 - i),
+        'local/post-compact-prio-ws'
+      );
+    }
+    db.close();
+  }
+  const wsPrioFile = path.join(wsDir, 'bot1-ETHUSD', 'quartz_eth_core.py');
+  const cpOverflow = await saveCompactionCheckpoint({
+    cwd: wsDir,
+    sessionId: 'prio-overflow-1',
+    agent: 'antigravity',
+    reason: 'in-flight-checkpoint',
+    task: 'Adjust module limits',
+    editedFiles: [relScratch, relTmp, wsPrioFile, ...manyScratch],
+    dataDir: wsObsDb
+  });
+  assert.equal(cpOverflow.ok, true);
+  assert.equal(cpOverflow.editedFiles[0], 'bot1-ETHUSD/quartz_eth_core.py', 'Workspace file must not be evicted by >=15 scratch/external files');
+  assert.ok(cpOverflow.editedFiles.length === 15);
+  assert.ok(cpOverflow.editedFiles.indexOf('bot1-ETHUSD/quartz_eth_core.py') < cpOverflow.editedFiles.length - 1);
+
+  const pcPrioRecall = await recallProjectMemories({
+    cwd: wsDir,
+    prompt: 'continue',
+    reason: 'post-compact',
+    sessionId: 'prio-overflow-1',
+    agent: 'antigravity',
+    dataDir: wsObsDb
+  });
+  assert.match(pcPrioRecall.text, /obs:411/, 'post-compact recall must prioritize workspace file terms even with 14 trailing scratch files');
+
+  const cgPrioRecall = await recallProjectMemories({
+    cwd: wsDir,
+    prompt: 'lúc trước chúng ta quyết định gì rồi?',
+    reason: 'context-gap',
+    sessionId: 'prio-overflow-1',
+    agent: 'antigravity',
+    dataDir: wsObsDb
+  });
+  assert.match(cgPrioRecall.text, /obs:411/, 'context-gap recall must prioritize workspace file terms over trailing scratch files');
+  assert.ok(cgPrioRecall.matchedCount >= 1, 'context-gap recall must match obs:411 via FTS (non-vacuous), not Recent backfill');
+
+  // 2. Antigravity: when temp state is missing/cleared, an already-injected [Memorix Recall — post-compact]
+  //    SYSTEM_MESSAGE after CHECKPOINT must prevent duplicate post-compact recall, while a 2nd CHECKPOINT still fires.
+  //    Also verify a SYSTEM_MESSAGE [Memorix Recall — ...] whose body mentions <CONTEXT_SUMMARY> is NOT misclassified as compaction.
+  const agySid = `agy-dedupe-${Date.now()}`;
+  const agyTr = makeTranscript([
+    { type: 'USER_INPUT', source: 'USER_EXPLICIT', timestamp: minAgo(20), content: '<USER_REQUEST>Tune bot1-ETHUSD lot sizing</USER_REQUEST>' },
+    { type: 'PLANNER_RESPONSE', timestamp: minAgo(19), tool_calls: [{ name: 'edit_file', args: { TargetFile: repoA } }] },
+    { type: 'CHECKPOINT', step_index: 2, timestamp: minAgo(15) },
+    { type: 'SYSTEM_MESSAGE', timestamp: minAgo(14), content: 'The following system message was injected by a PreInvocation hook:\n[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]\nĐã tự động nạp checkpoint trước lúc compact (mentions <CONTEXT_SUMMARY> and # Resuming from a compaction).' },
+    { type: 'USER_INPUT', source: 'USER_EXPLICIT', timestamp: minAgo(2), content: '<USER_REQUEST>cài rồi</USER_REQUEST>' }
+  ]);
+  const agyNoDup = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', {
+    conversationId: agySid, transcriptPath: agyTr.file, cwd: wsDir, prompt: 'cài rồi'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(agyNoDup, {}, 'Antigravity must NOT re-inject post-compact recall or misclassify recall SYSTEM_MESSAGE as compaction');
+
+  // Append a 2nd CHECKPOINT -> now post-compact recall MUST fire once
+  fs.appendFileSync(agyTr.file, [
+    JSON.stringify({ type: 'PLANNER_RESPONSE', timestamp: minAgo(1), tool_calls: [{ name: 'edit_file', args: { TargetFile: repoB } }] }),
+    JSON.stringify({ type: 'CHECKPOINT', step_index: 6, timestamp: minAgo(0) })
+  ].join('\n') + '\n', 'utf8');
+  const agySecond = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', {
+    conversationId: agySid, transcriptPath: agyTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.match(agySecond.injectSteps?.[0]?.systemMessage?.systemMessage || '', /\[Memorix Recall — post-compact\b/, 'Antigravity must fire post-compact recall for a newer CHECKPOINT #2');
+
+  // 3. Claude & Codex: already-injected system recall after compact boundary prevents duplicate recall on lost temp state,
+  //    AND subsequent compact #2 via SessionStart(compact) before boundary #2 flush preserves epoch 2 without double-firing.
+  const clSid = `cl-dedupe-${Date.now()}`;
+  const clTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(20), message: { role: 'user', content: 'Tune bot1-ETHUSD lot sizing' } },
+    { type: 'assistant', timestamp: minAgo(19), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'cle1', name: 'Edit', input: { file_path: repoA } }] } },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'cl-dd-1', timestamp: minAgo(15) },
+    { type: 'system', subtype: 'hook_context', timestamp: minAgo(14), content: '', additionalContext: '<system-reminder>\nSessionStart:compact hook additional context: [Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]\n</system-reminder>' },
+    { type: 'user', timestamp: minAgo(2), message: { role: 'user', content: 'cài rồi' } }
+  ]);
+  const clNoDup = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clSid, transcript_path: clTr.file, cwd: wsDir, prompt: 'cài rồi'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(clNoDup, {}, 'Claude must NOT re-inject post-compact recall when transcript already has one after compact_boundary');
+
+  // Compact #2 on Claude before boundary #2 is flushed must keep epoch 2 edits and not double-fire when boundary #2 lands
+  fs.appendFileSync(clTr.file, [
+    JSON.stringify({ type: 'user', timestamp: minAgo(1), message: { role: 'user', content: 'Refactor backtest_tune_bot1_eth.py epoch 2' } }),
+    JSON.stringify({ type: 'assistant', timestamp: minAgo(1), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'cle2', name: 'Edit', input: { file_path: repoB } }] } })
+  ].join('\n') + '\n', 'utf8');
+  const clCompact2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'compact', {
+    session_id: clSid, transcript_path: clTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const clCompact2Text = clCompact2.hookSpecificOutput?.additionalContext || '';
+  assert.match(clCompact2Text, /Refactor backtest_tune_bot1_eth\.py epoch 2/, 'Claude compact #2 after lost temp state must preserve epoch 2 task');
+  assert.match(clCompact2Text, /backtest_tune_bot1_eth\.py/, 'Claude compact #2 must preserve epoch 2 edited file');
+  fs.appendFileSync(clTr.file, JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'cl-dd-2', timestamp: minAgo(0) }) + '\n', 'utf8');
+  const clAfterBoundary2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clSid, transcript_path: clTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(clAfterBoundary2, {}, 'Claude must NOT double-fire post-compact when boundary #2 flushes after SessionStart(compact)');
+
+  const cxSid = `cx-dedupe-${Date.now()}`;
+  const cxTr = makeTranscript([
+    { type: 'event_msg', timestamp: minAgo(20), payload: { type: 'user_message', message: 'Tune bot1-ETHUSD lot sizing' } },
+    { type: 'response_item', timestamp: minAgo(19), payload: { type: 'function_call', call_id: 'cxe1', name: 'write_file', arguments: JSON.stringify({ path: repoA }) } },
+    { type: 'compacted', timestamp: minAgo(15), payload: { message: 'compact 1' } },
+    { type: 'event_msg', timestamp: minAgo(14), payload: { type: 'system_message', content: '', text: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } },
+    { type: 'event_msg', timestamp: minAgo(2), payload: { type: 'user_message', message: 'cài rồi' } }
+  ]);
+  const cxNoDup = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
+    session_id: cxSid, transcript_path: cxTr.file, cwd: wsDir, prompt: 'cài rồi'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(cxNoDup, {}, 'Codex must NOT re-inject post-compact recall when transcript already has one after compacted');
+
+  // Compact #2 on Codex before boundary #2 is flushed must keep epoch 2 edits and not double-fire when boundary #2 lands
+  fs.appendFileSync(cxTr.file, [
+    JSON.stringify({ type: 'event_msg', timestamp: minAgo(1), payload: { type: 'user_message', message: 'Refactor backtest_tune_bot1_eth.py epoch 2' } }),
+    JSON.stringify({ type: 'response_item', timestamp: minAgo(1), payload: { type: 'function_call', call_id: 'cxe2', name: 'write_file', arguments: JSON.stringify({ path: repoB }) } })
+  ].join('\n') + '\n', 'utf8');
+  const cxCompact2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'compact', {
+    session_id: cxSid, transcript_path: cxTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const cxCompact2Text = cxCompact2.hookSpecificOutput?.additionalContext || '';
+  assert.match(cxCompact2Text, /Refactor backtest_tune_bot1_eth\.py epoch 2/, 'Codex compact #2 after lost temp state must preserve epoch 2 task');
+  assert.match(cxCompact2Text, /backtest_tune_bot1_eth\.py/, 'Codex compact #2 must preserve epoch 2 edited file');
+  fs.appendFileSync(cxTr.file, JSON.stringify({ type: 'compacted', timestamp: minAgo(0), payload: { message: 'compact 2' } }) + '\n', 'utf8');
+  const cxAfterBoundary2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
+    session_id: cxSid, transcript_path: cxTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(cxAfterBoundary2, {}, 'Codex must NOT double-fire post-compact when boundary #2 flushes after SessionStart(compact)');
+
+  // 4. Assistant messages and tool_result steps quoting [Memorix Recall — ...] must NOT suppress post-compact recall
+  const clQuoteSid = `cl-quote-${Date.now()}`;
+  const clQuoteTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(20), message: { role: 'user', content: 'Debug memorix hook' } },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'cl-q-1', timestamp: minAgo(15) },
+    { type: 'assistant', timestamp: minAgo(14), message: { role: 'assistant', content: [{ type: 'text', text: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws] quoted by assistant' }] } },
+    { type: 'user', timestamp: minAgo(13), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' }] } }
+  ]);
+  const clQuoteRes = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clQuoteSid, transcript_path: clQuoteTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.match(clQuoteRes.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall — post-compact\b/, 'Claude assistant/tool_result quoting marker must NOT suppress post-compact recall');
+
+  const cxQuoteSid = `cx-quote-${Date.now()}`;
+  const cxQuoteTr = makeTranscript([
+    { type: 'event_msg', timestamp: minAgo(20), payload: { type: 'user_message', message: 'Debug memorix hook' } },
+    { type: 'compacted', timestamp: minAgo(15), payload: { message: 'compact 1' } },
+    { type: 'event_msg', timestamp: minAgo(14), payload: { type: 'agent_message', message: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } },
+    { type: 'response_item', timestamp: minAgo(13), payload: { type: 'function_call_output', output: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } }
+  ]);
+  const cxQuoteRes = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
+    session_id: cxQuoteSid, transcript_path: cxQuoteTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.match(cxQuoteRes.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall — post-compact\b/, 'Codex agent_message/function_call_output quoting marker must NOT suppress post-compact recall');
+
+  // 5. Direct SessionStart(compact) on Claude & Codex right after temp state loss (NO intervening normal start)
+  //    must NOT mistake compact #1 for a new compact and must preserve epoch 2 edits.
+  const clDirectSid = `cl-direct-c2-${Date.now()}`;
+  const clDirectTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(30), message: { role: 'user', content: 'Epoch 1 legacy task' } },
+    { type: 'assistant', timestamp: minAgo(29), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'cld1', name: 'Edit', input: { file_path: repoA } }] } },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'cl-dc-1', timestamp: minAgo(20) },
+    { type: 'attachment', timestamp: minAgo(19), attachment: { content: 'UserPromptSubmit hook additional context: [Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } },
+    { type: 'user', timestamp: minAgo(5), message: { role: 'user', content: 'Epoch 2 direct compact task' } },
+    { type: 'assistant', timestamp: minAgo(4), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'cld2', name: 'Edit', input: { file_path: repoB } }] } }
+  ]);
+  const clDirectC2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'compact', {
+    session_id: clDirectSid, transcript_path: clDirectTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const clDirectText = clDirectC2.hookSpecificOutput?.additionalContext || '';
+  assert.match(clDirectText, /Epoch 2 direct compact task/, 'Claude direct compact #2 after lost temp state must preserve epoch 2');
+  assert.match(clDirectText, /backtest_tune_bot1_eth\.py/);
+  assert.doesNotMatch(clDirectText, /Epoch 1 legacy task/, 'Claude direct compact #2 must NOT revert to epoch 1');
+
+  const cxDirectSid = `cx-direct-c2-${Date.now()}`;
+  const cxDirectTr = makeTranscript([
+    { type: 'event_msg', timestamp: minAgo(30), payload: { type: 'user_message', message: 'Epoch 1 legacy task' } },
+    { type: 'response_item', timestamp: minAgo(29), payload: { type: 'function_call', call_id: 'cxd1', name: 'write_file', arguments: JSON.stringify({ path: repoA }) } },
+    { type: 'compacted', timestamp: minAgo(20), payload: { message: 'compact 1' } },
+    { type: 'event_msg', timestamp: minAgo(19), payload: { type: 'system_message', text: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } },
+    { type: 'event_msg', timestamp: minAgo(5), payload: { type: 'user_message', message: 'Epoch 2 direct compact task' } },
+    { type: 'response_item', timestamp: minAgo(4), payload: { type: 'function_call', call_id: 'cxd2', name: 'write_file', arguments: JSON.stringify({ path: repoB }) } }
+  ]);
+  // Also verify source='resume' on Codex does NOT fire false post-compact when compact #1 was already handled in transcript
+  const cxResume = runHook('templates/hooks/codex/memorix-gate.mjs', 'compact', {
+    session_id: cxDirectSid, transcript_path: cxDirectTr.file, cwd: wsDir, source: 'resume'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(cxResume, {}, 'Codex SessionStart(resume) must NOT treat handled compact #1 as new compaction');
+  const cxDirectC2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'compact', {
+    session_id: cxDirectSid, transcript_path: cxDirectTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const cxDirectText = cxDirectC2.hookSpecificOutput?.additionalContext || '';
+  assert.match(cxDirectText, /Epoch 2 direct compact task/, 'Codex direct compact #2 after lost temp state must preserve epoch 2');
+  assert.match(cxDirectText, /backtest_tune_bot1_eth\.py/);
+  assert.doesNotMatch(cxDirectText, /Epoch 1 legacy task/, 'Codex direct compact #2 must NOT revert to epoch 1');
+
+  // 6. User step edge cases on Claude & Codex:
+  //    (a) multi-part user step with <system-reminder> recall + real user prompt MUST advance lastLoadIdx;
+  //    (b) user step with `hook additional context:` prefix (no <system-reminder>) MUST advance lastLoadIdx & not count as real user turn;
+  //    (c) non-meta user step pasting raw `[Memorix Recall — post-compact ...]` MUST NOT suppress post-compact recall;
+  //    (d) Codex response_item reasoning & message.role=assistant MUST NOT suppress post-compact recall.
+  const clMultiSid = `cl-multi-${Date.now()}`;
+  const clMultiTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(20), message: { role: 'user', content: 'Initial task' } },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'cl-m-1', timestamp: minAgo(15) },
+    {
+      type: 'user',
+      timestamp: minAgo(14),
+      message: {
+        role: 'user',
+        content: [
+          { type: 'text', text: '<system-reminder>\n[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]\n</system-reminder>' },
+          { type: 'text', text: 'tiếp tục làm phần eth' }
+        ]
+      }
+    }
+  ]);
+  const clMultiNoDup = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clMultiSid, transcript_path: clMultiTr.file, cwd: wsDir, prompt: 'cài rồi'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(clMultiNoDup, {}, 'Claude multi-part user step with <system-reminder> recall must prevent duplicate post-compact recall');
+
+  const clHookPrefSid = `cl-hp-${Date.now()}`;
+  const clHookPrefTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(20), message: { role: 'user', content: 'Initial task' } },
+    { type: 'assistant', timestamp: minAgo(19), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'hp1', name: 'Edit', input: { file_path: repoA } }] } },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'cl-hp-1', timestamp: minAgo(15) },
+    { type: 'user', timestamp: minAgo(14), message: { role: 'user', content: 'UserPromptSubmit hook additional context: [Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } }
+  ]);
+  const clHookPrefNoDup = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clHookPrefSid, transcript_path: clHookPrefTr.file, cwd: wsDir, prompt: 'cài rồi'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(clHookPrefNoDup, {}, 'Claude user step with hook additional context prefix must prevent duplicate post-compact recall');
+  const clHookPrefStop = runHook('templates/hooks/claude/memorix-gate.mjs', 'stop', {
+    session_id: clHookPrefSid, transcript_path: clHookPrefTr.file, cwd: wsDir
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.equal(clHookPrefStop.decision, 'block', 'Claude user step with hook additional context prefix must NOT split current turn (isRealUserTurnStart === false)');
+
+  const clRawPasteSid = `cl-raw-${Date.now()}`;
+  const clRawPasteTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(20), message: { role: 'user', content: 'Initial task' } },
+    { type: 'system', subtype: 'compact_boundary', uuid: 'cl-r-1', timestamp: minAgo(15) },
+    { type: 'user', timestamp: minAgo(14), message: { role: 'user', content: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws] user pasted raw text' } }
+  ]);
+  const clRawPasteRes = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clRawPasteSid, transcript_path: clRawPasteTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.match(clRawPasteRes.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall — post-compact\b/, 'Claude raw user paste of marker without wrapper must NOT suppress post-compact recall');
+
+  const cxRawAndReasonSid = `cx-rr-${Date.now()}`;
+  const cxRawAndReasonTr = makeTranscript([
+    { type: 'event_msg', timestamp: minAgo(20), payload: { type: 'user_message', message: 'Initial task' } },
+    { type: 'compacted', timestamp: minAgo(15), payload: { message: 'compact 1' } },
+    { type: 'response_item', timestamp: minAgo(14), payload: { type: 'reasoning', content: [{ type: 'reasoning_text', text: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' }] } },
+    { type: 'event_msg', timestamp: minAgo(13), message: { role: 'assistant', content: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws]' } },
+    { type: 'event_msg', timestamp: minAgo(12), payload: { type: 'user_message', message: '[Memorix Recall — post-compact | project: local/post-compact-dedupe-ws] user pasted raw' } }
+  ]);
+  const cxRawAndReasonRes = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
+    session_id: cxRawAndReasonSid, transcript_path: cxRawAndReasonTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.match(cxRawAndReasonRes.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall — post-compact\b/, 'Codex reasoning/assistant/raw user paste must NOT suppress post-compact recall');
+
+  // 7. /compact immediately after SessionStart(compact) when boundary #1 flushed without recall step in transcript
+  //    must still sync lastCompactIdx/compactCount so compact #2 preserves epoch 2 and does not double-fire.
+  const clCmdSyncSid = `cl-cmdsync-${Date.now()}`;
+  const clCmdSyncTr = makeTranscript([
+    { type: 'user', timestamp: minAgo(30), message: { role: 'user', content: 'Epoch 1 task' } },
+    { type: 'assistant', timestamp: minAgo(29), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'cs1', name: 'Edit', input: { file_path: repoA } }] } }
+  ]);
+  // Compact #1 fires before boundary #1 is written (sets awaitingCompactBoundary=true)
+  runHook('templates/hooks/claude/memorix-gate.mjs', 'compact', {
+    session_id: clCmdSyncSid, transcript_path: clCmdSyncTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  // Boundary #1 flushes (no recall step recorded in transcript), user works on Epoch 2, then immediately runs /compact
+  fs.appendFileSync(clCmdSyncTr.file, [
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'cl-cs-1', timestamp: minAgo(20) }),
+    JSON.stringify({ type: 'user', timestamp: minAgo(5), message: { role: 'user', content: 'Epoch 2 right before /compact' } }),
+    JSON.stringify({ type: 'assistant', timestamp: minAgo(4), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'cs2', name: 'Edit', input: { file_path: repoB } }] } })
+  ].join('\n') + '\n', 'utf8');
+  runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clCmdSyncSid, transcript_path: clCmdSyncTr.file, cwd: wsDir, prompt: '/compact focus on epoch 2'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const clCmdSyncC2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'compact', {
+    session_id: clCmdSyncSid, transcript_path: clCmdSyncTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const clCmdSyncText = clCmdSyncC2.hookSpecificOutput?.additionalContext || '';
+  assert.match(clCmdSyncText, /Epoch 2 right before \/compact/, 'Claude compact #2 after /compact sync must preserve epoch 2');
+  assert.match(clCmdSyncText, /backtest_tune_bot1_eth\.py/);
+  fs.appendFileSync(clCmdSyncTr.file, JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'cl-cs-2', timestamp: minAgo(0) }) + '\n', 'utf8');
+  const clCmdSyncAfterB2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
+    session_id: clCmdSyncSid, transcript_path: clCmdSyncTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(clCmdSyncAfterB2, {}, 'Claude must NOT double-fire post-compact after boundary #2 flushes');
+
+  // Same Block 7 regression for Codex
+  const cxCmdSyncSid = `cx-cmdsync-${Date.now()}`;
+  const cxCmdSyncTr = makeTranscript([
+    { type: 'event_msg', timestamp: minAgo(30), payload: { type: 'user_message', message: 'Epoch 1 task' } },
+    { type: 'response_item', timestamp: minAgo(29), payload: { type: 'function_call', call_id: 'cxcs1', name: 'write_file', arguments: JSON.stringify({ path: repoA }) } }
+  ]);
+  runHook('templates/hooks/codex/memorix-gate.mjs', 'compact', {
+    session_id: cxCmdSyncSid, transcript_path: cxCmdSyncTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  fs.appendFileSync(cxCmdSyncTr.file, [
+    JSON.stringify({ type: 'compacted', timestamp: minAgo(20), payload: { message: 'compact 1' } }),
+    JSON.stringify({ type: 'event_msg', timestamp: minAgo(5), payload: { type: 'user_message', message: 'Epoch 2 right before /compact' } }),
+    JSON.stringify({ type: 'response_item', timestamp: minAgo(4), payload: { type: 'function_call', call_id: 'cxcs2', name: 'write_file', arguments: JSON.stringify({ path: repoB }) } })
+  ].join('\n') + '\n', 'utf8');
+  runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
+    session_id: cxCmdSyncSid, transcript_path: cxCmdSyncTr.file, cwd: wsDir, prompt: '/compact focus on epoch 2'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const cxCmdSyncC2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'compact', {
+    session_id: cxCmdSyncSid, transcript_path: cxCmdSyncTr.file, cwd: wsDir, source: 'compact'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  const cxCmdSyncText = cxCmdSyncC2.hookSpecificOutput?.additionalContext || '';
+  assert.match(cxCmdSyncText, /Epoch 2 right before \/compact/, 'Codex compact #2 after /compact sync must preserve epoch 2');
+  assert.match(cxCmdSyncText, /backtest_tune_bot1_eth\.py/);
+  fs.appendFileSync(cxCmdSyncTr.file, JSON.stringify({ type: 'compacted', timestamp: minAgo(0), payload: { message: 'compact 2' } }) + '\n', 'utf8');
+  const cxCmdSyncAfterB2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
+    session_id: cxCmdSyncSid, transcript_path: cxCmdSyncTr.file, cwd: wsDir, prompt: 'continue'
+  }, { MEMORIX_DATA_DIR: dataDir });
+  assert.deepEqual(cxCmdSyncAfterB2, {}, 'Codex must NOT double-fire post-compact after boundary #2 flushes');
+});

@@ -127,6 +127,11 @@
           "register": null
         },
         {
+          "template": "hooks/omp/check-in-guard.ts",
+          "dest": "<ompExt>/check-in-guard.ts",
+          "register": null
+        },
+        {
           "template": "hooks/omp/review-gate.ts",
           "dest": "<ompExt>/review-gate.ts",
           "register": null
@@ -154,6 +159,7 @@
           "<dir>/agents/advisor-readonly.md",
           "<dir>/review-prompt.md",
           "<ompExt>/review-gate.ts",
+          "<ompExt>/check-in-guard.ts",
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
@@ -277,6 +283,41 @@
             "matcher": "Bash|PowerShell",
             "shape": "claude",
             "command": "node \"<trashGuardPath>/pre-tool.mjs\""
+          }
+        },
+        {
+          "template": "hooks/claude/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "PreToolUse",
+            "matcher": "Bash|PowerShell",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/claude/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "PostToolUse",
+            "matcher": "Bash|PowerShell|.*job_.*|CronCreate|Monitor|TaskOutput|TaskStop|ScheduleWakeup",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/claude/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "Stop",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
+            "timeout": 5
           }
         },
         {
@@ -415,6 +456,7 @@
           "<dir>/review-prompt.md",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/check-in-guard.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
@@ -541,6 +583,10 @@
           "dest": "<dir>/plugins/no-hard-delete.js"
         },
         {
+          "template": "hooks/opencode/check-in-guard.js",
+          "dest": "<dir>/plugins/check-in-guard.js"
+        },
+        {
           "template": "hooks/opencode/review-gate.js",
           "dest": "<dir>/plugins/review-gate.js"
         },
@@ -572,6 +618,7 @@
           "<dir>/agents/advisor-readonly.md",
           "<dir>/review-prompt.md",
           "<dir>/plugins/no-hard-delete.js",
+          "<dir>/plugins/check-in-guard.js",
           "<dir>/plugins/review-gate.js",
           "<dir>/hooks/review-gate-run.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
@@ -693,6 +740,41 @@
           }
         },
         {
+          "template": "hooks/codex/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "PreToolUse",
+            "matcher": "Bash|bash|PowerShell|powershell|shell|shell_command|exec_command|run_command",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/codex/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "PostToolUse",
+            "matcher": ".*job_.*",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/codex/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "Stop",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
           "template": "hooks/codex/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
@@ -797,6 +879,7 @@
           "<dir>/agents/advisor-readonly.toml",
           "<dir>/review-prompt.md",
           "<dir>/hooks/pre-tool.mjs",
+          "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/hooks.json",
@@ -1112,6 +1195,22 @@
           }
         },
         {
+          "template": "hooks/antigravity/check-in-guard.mjs",
+          "dest": "<dir>/hooks/check-in-guard.mjs",
+          "register": {
+            "file": "<geminiConfig>/hooks.json",
+            "name": "check-in-guard",
+            "shape": "antigravity",
+            "event": "PreToolUse",
+            "matcher": [
+              "Bash",
+              "PowerShell",
+              "run_command"
+            ],
+            "command": "node \"<dirPath>/hooks/check-in-guard.mjs\""
+          }
+        },
+        {
           "template": "hooks/antigravity/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
@@ -1274,6 +1373,7 @@
           "<geminiConfig>/agents/advisor-readonly/agent.md",
           "<dir>/review-prompt.md",
           "<dir>/hooks/pre-tool.mjs",
+          "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/hud/hud.mjs"
