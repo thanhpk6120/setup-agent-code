@@ -46,6 +46,8 @@ const MAX_AGENT_DETAIL_LINES = 5;
 const MAX_RG_LIVE_RUNS = 3;
 const RG_LIVE_STALE_MS = 60_000;
 const RG_LIVE_FINISHED_TTL_MS = 20_000;
+const MAX_JOB_MONITOR_LINES = 3;
+const JOB_MONITOR_FINISHED_TTL_MS = 30_000;
 const THINKING_RECENCY_MS = 30_000;
 const STALE_AGENT_MS = 15 * 60_000;
 const GIT_CACHE_TTL_MS = 5_000;
@@ -63,6 +65,7 @@ const DEFAULT_HUD_CONFIG = {
   showReviewGate: true,
   showChecklist: true,
   showMode: true,
+  showJobs: true,
 };
 
 function toFiniteNumber(val) {
@@ -101,6 +104,7 @@ function loadHudConfig() {
     showReviewGate: parsed.showReviewGate !== false,
     showChecklist: parsed.showChecklist !== false,
     showMode: parsed.showMode !== false,
+    showJobs: parsed.showJobs !== false,
   };
 }
 
@@ -345,6 +349,105 @@ function writeCachedSpeed(sessionId, speedState) {
   }
 }
 
+function readCachedJobs(sessionId) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId) return { jobIds: [], updatedAt: null };
+  const parsed = readJson(join(tmpdir(), `claude-hud-jobs-${safeSessionId}.json`));
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobIds)) return { jobIds: [], updatedAt: null };
+  if (Number.isFinite(parsed.updatedAt) && Date.now() - parsed.updatedAt < STALE_CACHE_MS) {
+    return {
+      jobIds: parsed.jobIds.filter((id) => typeof id === "string" && id.trim()),
+      updatedAt: parsed.updatedAt,
+    };
+  }
+  return { jobIds: [], updatedAt: null };
+}
+
+function writeCachedJobs(sessionId, jobIds) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId || !Array.isArray(jobIds) || jobIds.length === 0) return;
+  try {
+    writeFileSync(
+      join(tmpdir(), `claude-hud-jobs-${safeSessionId}.json`),
+      JSON.stringify({ jobIds: jobIds.slice(-64), updatedAt: Date.now() }),
+    );
+  } catch {
+    // Best effort.
+  }
+}
+
+function classifyJobMonitorTool(toolName, rawInput) {
+  if (typeof toolName !== "string" || !toolName) return null;
+  let effectiveName = toolName;
+  let effectiveArgs = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput : {};
+  if (toolName === "call_mcp_tool") {
+    const server = String(effectiveArgs.ServerName || "").trim().toLowerCase();
+    if (server !== "job-monitor") return null;
+    effectiveName = String(effectiveArgs.ToolName || "").trim();
+    const inner = effectiveArgs.Arguments;
+    if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+      effectiveArgs = inner;
+    } else if (typeof inner === "string") {
+      try {
+        const parsed = JSON.parse(inner);
+        effectiveArgs = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        effectiveArgs = {};
+      }
+    } else {
+      effectiveArgs = {};
+    }
+  }
+  const m = String(effectiveName || "").match(/(?:^|__|_|\/|:)job_(run|wait|status|stop|list)$/i);
+  if (!m) return null;
+  const action = m[1].toLowerCase();
+  const kind = action === "run" ? "run" : (action === "list" ? "list" : "track");
+  return {
+    kind,
+    command: typeof effectiveArgs.command === "string" ? effectiveArgs.command.trim() : "",
+    cwd: typeof effectiveArgs.cwd === "string" ? effectiveArgs.cwd.trim() : "",
+    jobId: typeof effectiveArgs.jobId === "string" ? effectiveArgs.jobId.trim() : "",
+  };
+}
+
+function extractSingleJobSnapshotId(text) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const trimmed = text.trim();
+  if (/"jobs"\s*:\s*\[/.test(trimmed) && /"count"\s*:/.test(trimmed)) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (Array.isArray(parsed.jobs)) return null;
+      if (typeof parsed.jobId === "string" && parsed.jobId.trim() && typeof parsed.status === "string") {
+        return parsed.jobId.trim();
+      }
+    }
+  } catch {
+    const objStart = trimmed.indexOf("{");
+    const objEnd = trimmed.lastIndexOf("}");
+    if (objStart >= 0 && objEnd > objStart) {
+      const slice = trimmed.slice(objStart, objEnd + 1);
+      if (/"jobs"\s*:\s*\[/.test(slice)) return null;
+      try {
+        const parsed = JSON.parse(slice);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !Array.isArray(parsed.jobs)) {
+          if (typeof parsed.jobId === "string" && parsed.jobId.trim() && typeof parsed.status === "string") {
+            return parsed.jobId.trim();
+          }
+        }
+      } catch {
+        // Fall through to truncated-JSON regex fallback.
+      }
+    }
+    // Truncated single-job snapshot fallback (e.g. >64KB output cut before closing `}`)
+    if (!/"jobs"\s*:\s*\[/.test(trimmed) && /"status"\s*:\s*"[a-zA-Z_-]+"/.test(trimmed)) {
+      const idM = trimmed.match(/"jobId"\s*:\s*"([a-zA-Z0-9_-]{3,64})"/);
+      if (idM) return idM[1];
+    }
+  }
+  return null;
+}
+
 function getOrCreateSessionStart(sessionId) {
   const safeSessionId = sanitizeSessionId(sessionId);
   if (!safeSessionId) return null;
@@ -585,7 +688,8 @@ function validateTranscriptPath(candidatePath) {
 
   try {
     const resolvedPath = realpathSync(candidatePath);
-    const allowedRoot = realpathSync(join(homedir(), ".claude", "projects"));
+    const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+    const allowedRoot = realpathSync(join(configDir, "projects"));
     const stat = statSync(resolvedPath);
     if (!stat.isFile()) return null;
     return isPathInside(allowedRoot, resolvedPath) ? resolvedPath : null;
@@ -595,8 +699,11 @@ function validateTranscriptPath(candidatePath) {
 }
 
 function deriveTranscriptPath(workspacePath, sessionId, stdinCache, data) {
-  const directTranscriptPath = validateTranscriptPath(data?.transcript_path)
-    || validateTranscriptPath(stdinCache?.transcript_path);
+  const canUseStdinCache = Boolean(sessionId)
+    && typeof stdinCache?.session_id === "string"
+    && stdinCache.session_id.trim() === sessionId;
+  const directTranscriptPath = validateTranscriptPath(data?.transcript_path || data?.transcriptPath)
+    || (canUseStdinCache ? validateTranscriptPath(stdinCache?.transcript_path) : null);
   if (directTranscriptPath) return directTranscriptPath;
 
   if (!sessionId) return null;
@@ -605,10 +712,10 @@ function deriveTranscriptPath(workspacePath, sessionId, stdinCache, data) {
   const safeSessionId = sanitizeSessionId(sessionId);
   if (!sanitizedProjectDir || !safeSessionId) return null;
 
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   return validateTranscriptPath(
     join(
-      homedir(),
-      ".claude",
+      configDir,
       "projects",
       sanitizedProjectDir,
       `${safeSessionId}.jsonl`,
@@ -913,7 +1020,13 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
     checklist: null,
     thinkingActive: false,
     agents: [],
+    jobIds: new Set(),
+    inFlightJobRuns: [],
+    hasTranscript: false,
   };
+
+  const cachedJobsInfo = readCachedJobs(sessionId);
+  for (const id of cachedJobsInfo.jobIds) summary.jobIds.add(id);
 
   if (!transcriptPath || !existsSync(transcriptPath)) {
     const cachedReq = readCachedRequest(sessionId);
@@ -941,6 +1054,11 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
     if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
     return summary;
   }
+
+  summary.hasTranscript = true;
+  const tailJobIdsOrdered = [];
+  const pendingJobToolsById = new Map();
+  const inFlightJobRunsById = new Map();
 
   if (head) {
     for (const hLine of head.split(/\r?\n/)) {
@@ -1100,9 +1218,28 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
               summary.lastSkill = skillFromPath;
             }
           }
+
+          const jmTool = classifyJobMonitorTool(block.name, block.input);
+          pendingJobToolsById.set(block.id, jmTool ? jmTool.kind : "other");
+          if (jmTool) {
+            if (jmTool.kind === "run") {
+              if (jmTool.command) inFlightJobRunsById.set(block.id, { command: jmTool.command, cwd: jmTool.cwd, ts: timestamp ?? Date.now() });
+            } else if (jmTool.kind === "track") {
+              if (jmTool.jobId) tailJobIdsOrdered.push(jmTool.jobId);
+            }
+          }
         }
 
         if (block?.type === "tool_result" && block.tool_use_id) {
+          const pendingJobKind = pendingJobToolsById.get(block.tool_use_id) || null;
+          pendingJobToolsById.delete(block.tool_use_id);
+          inFlightJobRunsById.delete(block.tool_use_id);
+          if (pendingJobKind !== "list" && pendingJobKind !== "other") {
+            const resText = extractTextContent(block.content);
+            const snapJobId = extractSingleJobSnapshotId(resText);
+            if (snapJobId) tailJobIdsOrdered.push(snapJobId);
+          }
+
           const pendingTask = pendingTaskCreates.get(block.tool_use_id);
           if (pendingTask) {
             pendingTaskCreates.delete(block.tool_use_id);
@@ -1237,6 +1374,22 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
   } else {
     const cachedSpd = readCachedSpeed(sessionId);
     if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
+  }
+
+  summary.inFlightJobRuns = [...inFlightJobRunsById.values()];
+  if (tailJobIdsOrdered.length > 0) {
+    const beforeList = [...summary.jobIds];
+    for (const id of tailJobIdsOrdered) {
+      summary.jobIds.delete(id);
+      summary.jobIds.add(id);
+    }
+    const afterList = [...summary.jobIds];
+    const orderOrContentChanged = beforeList.length !== afterList.length
+      || beforeList.some((v, idx) => afterList[idx] !== v);
+    const cacheStale = !Number.isFinite(cachedJobsInfo.updatedAt) || (Date.now() - cachedJobsInfo.updatedAt > 3_600_000);
+    if (orderOrContentChanged || cacheStale) {
+      writeCachedJobs(sessionId, afterList);
+    }
   }
 
   return summary;
@@ -1476,9 +1629,8 @@ function readReviewGateLiveRuns(workspacePath, livePrefix, sessionId = null) {
     .slice(0, MAX_RG_LIVE_RUNS);
 }
 
-function renderReviewGateLiveLines(workspacePath, terminalWidth, sessionId = null) {
-  const runs = readReviewGateLiveRuns(workspacePath, "claude-review-gate-live", sessionId);
-  if (runs.length === 0) return [];
+function renderReviewGateLiveLines(runs, terminalWidth) {
+  if (!Array.isArray(runs) || runs.length === 0) return [];
   const now = Date.now();
   const maxThinkWidth = Math.max(48, Math.min(160, (Number.isFinite(terminalWidth) && terminalWidth > 20 ? terminalWidth : 120) - 10));
   const lines = [];
@@ -1526,6 +1678,241 @@ function renderReviewGateLiveLines(workspacePath, terminalWidth, sessionId = nul
   return lines;
 }
 
+function normalizePathForCompare(dirPath, baseDir = "") {
+  if (!dirPath || typeof dirPath !== "string") return "";
+  let resolved = baseDir ? resolve(baseDir, dirPath) : resolve(dirPath);
+  try {
+    resolved = realpathSync(resolved);
+  } catch {
+    // Keep resolved path if target does not exist yet.
+  }
+  const root = process.platform === "win32" ? resolved.slice(0, 3) : "/";
+  if (resolved.length > root.length && (resolved.endsWith("/") || resolved.endsWith("\\"))) {
+    resolved = resolved.slice(0, -1);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isNormalizedPathWithin(targetNorm, wsNorm, wsPrefix) {
+  if (!targetNorm || !wsNorm) return false;
+  return targetNorm === wsNorm || targetNorm.startsWith(wsPrefix);
+}
+
+function splitCommandSegmentsQuoteAware(src) {
+  const out = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        cur += src[++i];
+      } else if (ch === '"') {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";") {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && src[i + 1] === "&") {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function summarizeJobCommand(command, maxLen = 64) {
+  const normalized = String(command || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!normalized) return "job";
+
+  let focus = normalized;
+  const ifBlockMatch = focus.match(/if\s*\([^)]*LASTEXITCODE[^)]*\)\s*\{([^}]+)\}\s*$/i);
+  if (ifBlockMatch && ifBlockMatch[1].trim()) {
+    focus = ifBlockMatch[1].trim();
+  } else {
+    const segments = splitCommandSegmentsQuoteAware(focus);
+    if (segments.length > 1) {
+      const meaningful = segments.filter(
+        (s) => !/^(?:cd|set-location|pushd|export|\$env:)/i.test(s) && !/\b-m\s+py_compile\b/i.test(s),
+      );
+      focus = (meaningful.length > 0 ? meaningful[meaningful.length - 1] : segments[segments.length - 1]);
+    }
+  }
+
+  const tokens = focus.match(/"[^"]*"|'[^']*'|\S+/g) || [focus];
+  const shortened = tokens.map((rawTok, idx) => {
+    const unquoted = rawTok.replace(/^["']|["']$/g, "");
+    const looksLikeAbsPath = /^(?:[a-zA-Z]:[\\/]|\/[^/\s]+\/)/.test(unquoted);
+    if (!looksLikeAbsPath) return rawTok;
+    let base = unquoted.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || unquoted;
+    if (idx === 0) base = base.replace(/\.exe$/i, "");
+    return base;
+  });
+
+  const text = shortened.join(" ").trim() || "job";
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(8, maxLen - 3))}...`;
+}
+
+function matchesInFlightJobRun(meta, targetNorm, inFlightJobRuns, workspacePath = "") {
+  if (!Array.isArray(inFlightJobRuns) || inFlightJobRuns.length === 0) return false;
+  const metaCmd = String(meta.command || "").trim();
+  if (!metaCmd) return false;
+  const startedAt = Number(meta.startedAt);
+  return inFlightJobRuns.some((entry) => {
+    if (!entry || entry.command !== metaCmd) return false;
+    if (entry.cwd) {
+      const entryNorm = normalizePathForCompare(entry.cwd, workspacePath);
+      if (entryNorm && targetNorm && entryNorm !== targetNorm) return false;
+    }
+    if (Number.isFinite(entry.ts) && Number.isFinite(startedAt)) {
+      if (startedAt < entry.ts - 5_000 || startedAt > entry.ts + 120_000) return false;
+    }
+    return true;
+  });
+}
+
+function readJobMonitorJobs(workspacePath, sessionScope = null) {
+  if (!workspacePath) return [];
+  const wsNorm = normalizePathForCompare(workspacePath);
+  if (!wsNorm) return [];
+  const wsPrefix = wsNorm.endsWith(sep) ? wsNorm : `${wsNorm}${sep}`;
+
+  const scopedSessionId = typeof sessionScope?.sessionId === "string" && sessionScope.sessionId.trim()
+    ? sessionScope.sessionId.trim()
+    : null;
+  const scopedJobIds = sessionScope?.jobIds instanceof Set ? sessionScope.jobIds : null;
+  const scopedInFlightRuns = Array.isArray(sessionScope?.inFlightJobRuns) ? sessionScope.inFlightJobRuns : [];
+
+  const jobsDir = (process.env.JOB_MONITOR_DIR || "").trim() || join(tmpdir(), "agent-job-monitor");
+  let files;
+  try {
+    files = readdirSync(jobsDir).filter((f) => f.endsWith(".meta.json"));
+  } catch {
+    return [];
+  }
+
+  const now = Date.now();
+  const matched = [];
+  for (const file of files) {
+    const filePath = join(jobsDir, file);
+    try {
+      const st = lstatSync(filePath);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (process.platform !== "win32" && typeof process.getuid === "function" && st.uid !== process.getuid()) continue;
+    } catch {
+      continue;
+    }
+
+    const meta = readJson(filePath);
+    if (!meta || typeof meta !== "object" || !meta.jobId || !meta.cwd) continue;
+
+    let liveStatus = null;
+    if (meta.status === "running") {
+      const pid = Number(meta.pid);
+      if (!isPidAlive(pid)) continue;
+      liveStatus = "running";
+    } else if (Number.isFinite(Number(meta.finishedAt))) {
+      const finishedAt = Number(meta.finishedAt);
+      if (now >= finishedAt && now - finishedAt <= JOB_MONITOR_FINISHED_TTL_MS) {
+        liveStatus = meta.status || "exited";
+      }
+    }
+    if (!liveStatus) continue;
+
+    const metaSid = typeof meta.sessionId === "string" && meta.sessionId.trim() ? meta.sessionId.trim() : null;
+    if (metaSid && metaSid !== scopedSessionId) continue;
+
+    const targetNorm = normalizePathForCompare(meta.cwd);
+    if (!isNormalizedPathWithin(targetNorm, wsNorm, wsPrefix)) continue;
+
+    const matchedBySid = Boolean(metaSid && scopedSessionId && metaSid === scopedSessionId);
+    const matchedByTranscript = Boolean(scopedJobIds && scopedJobIds.has(meta.jobId));
+    const matchedInFlight = liveStatus === "running" && !metaSid && matchesInFlightJobRun(meta, targetNorm, scopedInFlightRuns, workspacePath);
+    if (!matchedBySid && !matchedByTranscript && !matchedInFlight) continue;
+
+    matched.push({ ...meta, _liveStatus: liveStatus });
+  }
+
+  return matched.sort((a, b) => {
+    const aRun = a._liveStatus === "running" ? 1 : 0;
+    const bRun = b._liveStatus === "running" ? 1 : 0;
+    if (aRun !== bRun) return bRun - aRun;
+    if (aRun) return (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0);
+    return (Number(b.finishedAt) || 0) - (Number(a.finishedAt) || 0);
+  });
+}
+
+function formatJobDuration(ms) {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  if (totalSec < 3600) return formatRequestDuration(safeMs);
+  const hours = Math.floor(totalSec / 3600);
+  const remMin = Math.floor((totalSec % 3600) / 60);
+  const remSec = totalSec % 60;
+  return `${hours}h${String(remMin).padStart(2, "0")}m${String(remSec).padStart(2, "0")}s`;
+}
+
+function renderJobMonitorLines(jobs, terminalWidth) {
+  if (!Array.isArray(jobs) || jobs.length === 0) return [];
+  const now = Date.now();
+  const maxCmdWidth = Math.max(36, Math.min(84, (Number.isFinite(terminalWidth) && terminalWidth > 20 ? terminalWidth : 120) - 38));
+  const visible = jobs.slice(0, MAX_JOB_MONITOR_LINES);
+  const hiddenCount = jobs.length - visible.length;
+  const lines = [];
+
+  visible.forEach((job, idx) => {
+    const isLast = idx === visible.length - 1 && hiddenCount === 0;
+    const prefix = isLast ? "└─" : "├─";
+    const rawExplicit = typeof job.name === "string" && job.name.trim()
+      ? job.name
+      : (typeof job.label === "string" && job.label.trim() ? job.label : "");
+    const explicitName = rawExplicit.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+    const label = explicitName
+      ? (explicitName.length > maxCmdWidth ? `${explicitName.slice(0, Math.max(8, maxCmdWidth - 3))}...` : explicitName)
+      : summarizeJobCommand(job.command, maxCmdWidth);
+
+    if (job._liveStatus === "running") {
+      const elapsed = formatJobDuration(Math.max(0, now - (Number(job.startedAt) || now)));
+      lines.push(
+        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.cyan}⚙${ANSI.reset} ${ANSI.cyan}${job.jobId}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.dim}│ ${label}${ANSI.reset}`,
+      );
+    } else {
+      const dur = formatRequestDuration(Math.max(0, (Number(job.finishedAt) || now) - (Number(job.startedAt) || now)));
+      const ok = job._liveStatus === "completed" || (job._liveStatus !== "stopped" && job._liveStatus !== "failed" && job.exitCode === 0);
+      const icon = ok ? `${ANSI.green}✓${ANSI.reset}` : `${ANSI.red}✖${ANSI.reset}`;
+      lines.push(
+        `${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.dim}${job.jobId} ${dur} │${ANSI.reset} ${label}`,
+      );
+    }
+  });
+
+  if (hiddenCount > 0) {
+    lines.push(`${ANSI.dim}└─ +${hiddenCount} more job${hiddenCount === 1 ? "" : "s"}...${ANSI.reset}`);
+  }
+
+  return lines;
+}
+
 function extractHostFromUrl(rawUrl) {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
@@ -1539,7 +1926,7 @@ function extractHostFromUrl(rawUrl) {
   }
 }
 
-function formatAgentState(data) {
+function formatAgentState(data, hasRunningProcesses = false) {
   if (data?.tool_confirmation_pending === true) {
     return `${ANSI.redBlink}⚠ WAIT y/n${ANSI.reset}`;
   }
@@ -1552,7 +1939,7 @@ function formatAgentState(data) {
     case "reviewing":
       return `${ANSI.magenta}● REVIEW${ANSI.reset}`;
     case "idle":
-      return `${ANSI.green}● IDLE${ANSI.reset}`;
+      return hasRunningProcesses ? `${ANSI.cyan}● WORK${ANSI.reset}` : `${ANSI.green}● IDLE${ANSI.reset}`;
     case "initializing":
       return `${ANSI.dim}◌ INIT${ANSI.reset}`;
     case "authenticating":
@@ -1807,10 +2194,26 @@ function renderFromPayload(data) {
 
   const remainingPercentage = deriveRemainingPercentage(data, activeStdinCache);
   const contextDetails = deriveContextDetails(data, activeStdinCache);
-  const sessionId = data?.session_id || resolvedSessionMeta.sessionId;
+  const rawTranscriptForRg = String(data?.transcript_path || data?.transcriptPath || "").trim();
+  const transcriptBaseForRg = rawTranscriptForRg ? basename(rawTranscriptForRg, extname(rawTranscriptForRg)).trim() : "";
+  const isUuidTranscript = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(transcriptBaseForRg);
+  const claudeProjectsRoot = normalizePathForCompare(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects"));
+  const claudeProjectsPrefix = claudeProjectsRoot.endsWith(sep) ? claudeProjectsRoot : `${claudeProjectsRoot}${sep}`;
+  const normRawTranscript = rawTranscriptForRg ? normalizePathForCompare(rawTranscriptForRg) : "";
+  const isUnderClaudeProjects = Boolean(validateTranscriptPath(rawTranscriptForRg))
+    || (Boolean(normRawTranscript)
+      && isNormalizedPathWithin(normRawTranscript, claudeProjectsRoot, claudeProjectsPrefix)
+      && /\.jsonl$/i.test(normRawTranscript));
+  const isClaudeProjTranscript = isUnderClaudeProjects
+    && /^[A-Za-z0-9_-]{4,128}$/.test(transcriptBaseForRg)
+    && !["transcript", "conversation", "messages", "history", "session", "session_log", "events", "log", "logs", "rollout"].includes(transcriptBaseForRg.toLowerCase());
+  const liveSessionId = String(
+    data?.session_id || data?.sessionId || data?.conversation_id || data?.conversationId || (isUuidTranscript || isClaudeProjTranscript ? transcriptBaseForRg : "")
+  ).trim() || null;
+  const sessionId = liveSessionId || resolvedSessionMeta.sessionId;
   const transcriptSummary = parseTranscriptSummary(
     deriveTranscriptPath(workspacePath, sessionId, activeStdinCache, data),
-    sessionId,
+    liveSessionId,
   );
   const sessionStart = resolvedSessionMeta.sessionStartTimestamp
     || transcriptSummary.sessionStartTimestamp
@@ -1859,7 +2262,17 @@ function renderFromPayload(data) {
     }
   }
   const rgBadge = cfg.showReviewGate ? readReviewGateBadge() : null;
-  const stateBadge = formatAgentState(data);
+  const rgLiveRuns = cfg.showReviewGate ? readReviewGateLiveRuns(workspacePath, "claude-review-gate-live", liveSessionId) : [];
+  const runningRgCount = rgLiveRuns.filter((r) => r.status === "running").length;
+  const jobMonitorJobs = cfg.showJobs && liveSessionId
+    ? readJobMonitorJobs(workspacePath, {
+        sessionId: liveSessionId,
+        jobIds: transcriptSummary.jobIds,
+        inFlightJobRuns: transcriptSummary.inFlightJobRuns,
+      })
+    : [];
+  const runningJobCount = jobMonitorJobs.filter((j) => j._liveStatus === "running").length;
+  const stateBadge = formatAgentState(data, runningJobCount > 0 || transcriptSummary.runningAgentCount > 0 || runningRgCount > 0);
 
   const modelColor = getModelTierColor(model);
   const displayWorkspace = formatWorkspacePath(workspacePath, Number(data?.terminal_width));
@@ -1919,6 +2332,7 @@ function renderFromPayload(data) {
   }
 
   if (Number(data?.task_count) > 0) line3Parts.push(`${ANSI.yellow}tasks:${data.task_count}${ANSI.reset}`);
+  if (runningJobCount > 0) line3Parts.push(`${ANSI.cyan}jobs:${runningJobCount}${ANSI.reset}`);
   if (Number(data?.artifact_count) > 0) line3Parts.push(`${ANSI.dim}📄${data.artifact_count}${ANSI.reset}`);
   if (Number(data?.pending_input_count) > 0) line3Parts.push(`${ANSI.yellow}📥${data.pending_input_count}${ANSI.reset}`);
 
@@ -1950,17 +2364,9 @@ function renderFromPayload(data) {
       .join("\n");
   }
 
-  const rawTranscriptForRg = String(data?.transcript_path || data?.transcriptPath || "").trim();
-  const transcriptBaseForRg = rawTranscriptForRg ? basename(rawTranscriptForRg, extname(rawTranscriptForRg)).trim() : "";
-  const isUuidTranscript = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(transcriptBaseForRg);
-  const isClaudeProjTranscript = /\/\.claude\/projects\/[^/]+\/[^/]+\.jsonl$/i.test(rawTranscriptForRg.replace(/\\/g, "/"))
-    && /^[A-Za-z0-9_-]{4,128}$/.test(transcriptBaseForRg)
-    && !["transcript", "conversation", "messages", "history", "session", "session_log", "events", "log", "logs", "rollout"].includes(transcriptBaseForRg.toLowerCase());
-  const liveSessionId = String(
-    data?.session_id || data?.sessionId || data?.conversation_id || data?.conversationId || (isUuidTranscript || isClaudeProjTranscript ? transcriptBaseForRg : "")
-  ).trim() || null;
-  const rgLiveLines = cfg.showReviewGate ? renderReviewGateLiveLines(workspacePath, Number(data?.terminal_width), liveSessionId) : [];
-  const detailLines = [...renderAgentDetailLines(transcriptSummary.agents), ...rgLiveLines];
+  const rgLiveLines = renderReviewGateLiveLines(rgLiveRuns, Number(data?.terminal_width));
+  const jobLines = renderJobMonitorLines(jobMonitorJobs, Number(data?.terminal_width));
+  const detailLines = [...renderAgentDetailLines(transcriptSummary.agents), ...jobLines, ...rgLiveLines];
   return detailLines.length > 0 ? `${header}\n${detailLines.join("\n")}` : header;
 }
 

@@ -12,6 +12,7 @@ import {
   existsSync,
   lstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   realpathSync,
@@ -42,6 +43,8 @@ const MAX_AGENT_DETAIL_LINES = 5;
 const MAX_RG_LIVE_RUNS = 3;
 const RG_LIVE_STALE_MS = 60_000;
 const RG_LIVE_FINISHED_TTL_MS = 20_000;
+const MAX_JOB_MONITOR_LINES = 3;
+const JOB_MONITOR_FINISHED_TTL_MS = 30_000;
 const THINKING_RECENCY_MS = 30_000;
 const STALE_AGENT_MS = 15 * 60_000;
 const STALE_GOAL_MS = 24 * 60 * 60_000;
@@ -59,6 +62,7 @@ const DEFAULT_HUD_CONFIG = {
   showReviewGate: true,
   showChecklist: true,
   showGoal: true,
+  showJobs: true,
 };
 
 function sanitizeSessionId(sessionId) {
@@ -104,6 +108,7 @@ function loadHudConfig() {
     showReviewGate: parsed.showReviewGate !== false,
     showChecklist: parsed.showChecklist !== false,
     showGoal: parsed.showGoal !== false,
+    showJobs: parsed.showJobs !== false,
   };
 }
 
@@ -447,6 +452,134 @@ function writeCachedSpeed(sessionId, speedState) {
   }
 }
 
+function readCachedJobs(sessionId) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId) return { jobIds: [], updatedAt: null };
+  const parsed = readJsonSafe(join(tmpdir(), `agy-hud-jobs-${safeSessionId}.json`));
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.jobIds)) return { jobIds: [], updatedAt: null };
+  if (Number.isFinite(parsed.updatedAt) && Date.now() - parsed.updatedAt < STALE_GOAL_MS) {
+    return {
+      jobIds: parsed.jobIds.filter((id) => typeof id === "string" && id.trim()),
+      updatedAt: parsed.updatedAt,
+    };
+  }
+  return { jobIds: [], updatedAt: null };
+}
+
+function writeCachedJobs(sessionId, jobIds) {
+  const safeSessionId = sanitizeSessionId(sessionId);
+  if (!safeSessionId || !Array.isArray(jobIds) || jobIds.length === 0) return;
+  try {
+    writeFileSync(
+      join(tmpdir(), `agy-hud-jobs-${safeSessionId}.json`),
+      JSON.stringify({ jobIds: jobIds.slice(-64), updatedAt: Date.now() }),
+    );
+  } catch {
+    // Best effort.
+  }
+}
+
+function extractJobArgString(val, isRawObject = false) {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (!trimmed) return "";
+  if (isRawObject) return trimmed;
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed.trim();
+    } catch {
+      // Keep original command string when outer quotes are part of a shell command (e.g. "python.exe" "train.py").
+    }
+  }
+  return trimmed;
+}
+
+function classifyJobMonitorTool(toolName, rawArgs) {
+  if (typeof toolName !== "string" || !toolName) return null;
+  let effectiveName = toolName;
+  let effectiveArgs = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+  let fromMcpWrapper = false;
+  if (toolName === "call_mcp_tool") {
+    const server = unwrapArgString(effectiveArgs.ServerName).toLowerCase();
+    if (server !== "job-monitor") return null;
+    effectiveName = unwrapArgString(effectiveArgs.ToolName);
+    fromMcpWrapper = true;
+    const inner = effectiveArgs.Arguments;
+    if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+      effectiveArgs = inner;
+    } else if (typeof inner === "string") {
+      try {
+        const parsed = JSON.parse(inner);
+        effectiveArgs = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        effectiveArgs = {};
+      }
+    } else {
+      effectiveArgs = {};
+    }
+  }
+  const m = String(effectiveName || "").match(/(?:^|__|_|\/|:)job_(run|wait|status|stop|list)$/i);
+  if (!m) return null;
+  const action = m[1].toLowerCase();
+  const kind = action === "run" ? "run" : (action === "list" ? "list" : "track");
+  return {
+    kind,
+    command: extractJobArgString(effectiveArgs.command, fromMcpWrapper),
+    cwd: extractJobArgString(effectiveArgs.cwd, fromMcpWrapper),
+    jobId: extractJobArgString(effectiveArgs.jobId, fromMcpWrapper),
+  };
+}
+
+function extractSingleJobSnapshot(text) {
+  if (typeof text !== "string" || !text.trim()) return null;
+  const trimmed = text.trim();
+  if (/"jobs"\s*:\s*\[/.test(trimmed) && /"count"\s*:/.test(trimmed)) return null;
+  const toSnap = (parsed) => {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Array.isArray(parsed.jobs)) return null;
+    if (typeof parsed.jobId !== "string" || !parsed.jobId.trim() || typeof parsed.status !== "string") return null;
+    return {
+      jobId: parsed.jobId.trim(),
+      command: typeof parsed.command === "string" ? parsed.command.trim() : "",
+      cwd: typeof parsed.cwd === "string" ? parsed.cwd.trim() : "",
+    };
+  };
+  try {
+    return toSnap(JSON.parse(trimmed));
+  } catch {
+    const objStart = trimmed.indexOf("{");
+    const objEnd = trimmed.lastIndexOf("}");
+    if (objStart >= 0 && objEnd > objStart) {
+      const slice = trimmed.slice(objStart, objEnd + 1);
+      if (/"jobs"\s*:\s*\[/.test(slice)) return null;
+      try {
+        const res = toSnap(JSON.parse(slice));
+        if (res) return res;
+      } catch {
+        // Fall through to truncated-JSON regex fallback.
+      }
+    }
+    // Truncated single-job snapshot fallback (e.g. >64KB output cut before closing `}`)
+    if (!/"jobs"\s*:\s*\[/.test(trimmed) && /"status"\s*:\s*"[a-zA-Z_-]+"/.test(trimmed)) {
+      const idM = trimmed.match(/"jobId"\s*:\s*"([a-zA-Z0-9_-]{3,64})"/);
+      if (idM) {
+        const cmdM = trimmed.match(/"command"\s*:\s*"((?:\\.|[^"\\])*)"/);
+        const cwdM = trimmed.match(/"cwd"\s*:\s*"((?:\\.|[^"\\])*)"/);
+        let cmd = "";
+        let cwdVal = "";
+        if (cmdM) {
+          try { cmd = JSON.parse(`"${cmdM[1]}"`).trim(); } catch { cmd = cmdM[1].trim(); }
+        }
+        if (cwdM) {
+          try { cwdVal = JSON.parse(`"${cwdM[1]}"`).trim(); } catch { cwdVal = cwdM[1].trim(); }
+        }
+        return { jobId: idM[1], command: cmd, cwd: cwdVal };
+      }
+    }
+  }
+  return null;
+}
+
 function findGitHead(startDir) {
   let current = startDir;
   for (let i = 0; i < 10; i++) {
@@ -728,7 +861,7 @@ function renderAgentDetailLines(agents) {
   return detailLines;
 }
 
-function parseTranscriptSummary(transcriptPath, sessionId) {
+function parseTranscriptSummary(transcriptPath, sessionId, workspacePath = "") {
   const summary = {
     sessionStartTimestamp: null,
     requestStartTimestamp: null,
@@ -746,7 +879,13 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
     goal: null,
     thinkingActive: false,
     agents: [],
+    jobIds: new Set(),
+    inFlightJobRuns: [],
+    hasTranscript: false,
   };
+
+  const cachedJobsInfo = readCachedJobs(sessionId);
+  for (const id of cachedJobsInfo.jobIds) summary.jobIds.add(id);
 
   if (!transcriptPath || !existsSync(transcriptPath)) {
     const cached = readCachedGoal(sessionId);
@@ -780,6 +919,11 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
     if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
     return summary;
   }
+
+  summary.hasTranscript = true;
+  const tailJobIdsOrdered = [];
+  const inFlightJobRuns = [];
+  let lastToolBatchHadJobMonitor = true;
 
   if (head) {
     const firstLine = head.split(/\r?\n/, 1)[0];
@@ -831,6 +975,8 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
         reqLastTs = timestamp;
       }
       pendingPlanner = null;
+      inFlightJobRuns.length = 0;
+      lastToolBatchHadJobMonitor = false;
     }
 
     if (pendingPlanner && entry?.type === "GENERIC" && timestamp != null) {
@@ -887,6 +1033,10 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
     }
 
     if (entry?.type === "PLANNER_RESPONSE") {
+      inFlightJobRuns.length = 0;
+      if (!Array.isArray(entry?.tool_calls) || entry.tool_calls.length === 0) {
+        lastToolBatchHadJobMonitor = false;
+      }
       if (typeof entry?.model === "string" && entry.model.trim()) {
         summary.lastModel = entry.model.trim();
       }
@@ -939,6 +1089,8 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
     }
 
     if (Array.isArray(entry?.tool_calls)) {
+      inFlightJobRuns.length = 0;
+      let batchHasJobMonitor = false;
       for (const tc of entry.tool_calls) {
         if (!tc || typeof tc.name !== "string") continue;
         summary.toolCallCount++;
@@ -994,11 +1146,39 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
             summary.lastSkill = skillName;
           }
         }
+
+        const jmTool = classifyJobMonitorTool(tc.name, args);
+        if (jmTool) {
+          if (jmTool.kind === "run") {
+            batchHasJobMonitor = true;
+            if (jmTool.command) inFlightJobRuns.push({ command: jmTool.command, cwd: jmTool.cwd, ts: timestamp ?? now });
+          } else if (jmTool.kind === "track") {
+            batchHasJobMonitor = true;
+            if (jmTool.jobId) tailJobIdsOrdered.push(jmTool.jobId);
+          }
+        }
       }
+      lastToolBatchHadJobMonitor = batchHasJobMonitor;
     }
 
     // Bind returned conversationId (FIFO) or detect subagent completion / server restart message
     if (entry?.type === "GENERIC" && entryContent) {
+      if (lastToolBatchHadJobMonitor) {
+        const snap = extractSingleJobSnapshot(entryContent);
+        if (snap) {
+          tailJobIdsOrdered.push(snap.jobId);
+          if (snap.command && inFlightJobRuns.length > 0) {
+            const snapCwdNorm = snap.cwd ? normalizePathForCompare(snap.cwd, workspacePath) : "";
+            const matchIdx = inFlightJobRuns.findIndex(
+              (r) => r.command === snap.command && (!r.cwd || !snapCwdNorm || normalizePathForCompare(r.cwd, workspacePath) === snapCwdNorm),
+            );
+            if (matchIdx >= 0) {
+              inFlightJobRuns.splice(matchIdx, 1);
+            }
+          }
+        }
+      }
+
       const idMatch = entryContent.match(/conversation[_\s]?id["'\s:=]+([0-9a-f-]{8,})/i);
       if (idMatch) {
         while (pendingSubagents.length > 0) {
@@ -1085,6 +1265,22 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
   } else {
     const cachedSpd = readCachedSpeed(sessionId);
     if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
+  }
+
+  summary.inFlightJobRuns = inFlightJobRuns;
+  if (tailJobIdsOrdered.length > 0) {
+    const beforeList = [...summary.jobIds];
+    for (const id of tailJobIdsOrdered) {
+      summary.jobIds.delete(id);
+      summary.jobIds.add(id);
+    }
+    const afterList = [...summary.jobIds];
+    const orderOrContentChanged = beforeList.length !== afterList.length
+      || beforeList.some((v, idx) => afterList[idx] !== v);
+    const cacheStale = !Number.isFinite(cachedJobsInfo.updatedAt) || (now - cachedJobsInfo.updatedAt > 3_600_000);
+    if (orderOrContentChanged || cacheStale) {
+      writeCachedJobs(sessionId, afterList);
+    }
   }
 
   return summary;
@@ -1203,7 +1399,7 @@ function formatQuota(quotaObj, modelName = "") {
   return lowest ? formatQuotaPct("Q", lowest) : null;
 }
 
-function formatAgentState(data) {
+function formatAgentState(data, hasRunningProcesses = false) {
   if (data?.tool_confirmation_pending === true) {
     return `${ANSI.redBlink}⚠ WAIT y/n${ANSI.reset}`;
   }
@@ -1216,7 +1412,7 @@ function formatAgentState(data) {
     case "reviewing":
       return `${ANSI.magenta}● REVIEW${ANSI.reset}`;
     case "idle":
-      return `${ANSI.green}● IDLE${ANSI.reset}`;
+      return hasRunningProcesses ? `${ANSI.cyan}● WORK${ANSI.reset}` : `${ANSI.green}● IDLE${ANSI.reset}`;
     case "initializing":
       return `${ANSI.dim}◌ INIT${ANSI.reset}`;
     case "authenticating":
@@ -1388,9 +1584,8 @@ function readReviewGateLiveRuns(workspacePath, livePrefix, sessionId = null) {
     .slice(0, MAX_RG_LIVE_RUNS);
 }
 
-function renderReviewGateLiveLines(workspacePath, terminalWidth, sessionId = null) {
-  const runs = readReviewGateLiveRuns(workspacePath, "agy-review-gate-live", sessionId);
-  if (runs.length === 0) return [];
+function renderReviewGateLiveLines(runs, terminalWidth) {
+  if (!Array.isArray(runs) || runs.length === 0) return [];
   const now = Date.now();
   const maxThinkWidth = Math.max(48, Math.min(160, (Number.isFinite(terminalWidth) && terminalWidth > 20 ? terminalWidth : 120) - 10));
   const lines = [];
@@ -1434,6 +1629,241 @@ function renderReviewGateLiveLines(workspacePath, terminalWidth, sessionId = nul
       lines.push(`${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.magenta}RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.dim}${dur} │${ANSI.reset} ${verdict}`);
     }
   });
+
+  return lines;
+}
+
+function normalizePathForCompare(dirPath, baseDir = "") {
+  if (!dirPath || typeof dirPath !== "string") return "";
+  let resolved = baseDir ? resolve(baseDir, dirPath) : resolve(dirPath);
+  try {
+    resolved = realpathSync(resolved);
+  } catch {
+    // Keep resolved path if target does not exist yet.
+  }
+  const root = process.platform === "win32" ? resolved.slice(0, 3) : "/";
+  if (resolved.length > root.length && (resolved.endsWith("/") || resolved.endsWith("\\"))) {
+    resolved = resolved.slice(0, -1);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isNormalizedPathWithin(targetNorm, wsNorm, wsPrefix) {
+  if (!targetNorm || !wsNorm) return false;
+  return targetNorm === wsNorm || targetNorm.startsWith(wsPrefix);
+}
+
+function splitCommandSegmentsQuoteAware(src) {
+  const out = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = "";
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        cur += src[++i];
+      } else if (ch === '"') {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";") {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "&" && src[i + 1] === "&") {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+function summarizeJobCommand(command, maxLen = 64) {
+  const normalized = String(command || "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!normalized) return "job";
+
+  let focus = normalized;
+  const ifBlockMatch = focus.match(/if\s*\([^)]*LASTEXITCODE[^)]*\)\s*\{([^}]+)\}\s*$/i);
+  if (ifBlockMatch && ifBlockMatch[1].trim()) {
+    focus = ifBlockMatch[1].trim();
+  } else {
+    const segments = splitCommandSegmentsQuoteAware(focus);
+    if (segments.length > 1) {
+      const meaningful = segments.filter(
+        (s) => !/^(?:cd|set-location|pushd|export|\$env:)/i.test(s) && !/\b-m\s+py_compile\b/i.test(s),
+      );
+      focus = (meaningful.length > 0 ? meaningful[meaningful.length - 1] : segments[segments.length - 1]);
+    }
+  }
+
+  const tokens = focus.match(/"[^"]*"|'[^']*'|\S+/g) || [focus];
+  const shortened = tokens.map((rawTok, idx) => {
+    const unquoted = rawTok.replace(/^["']|["']$/g, "");
+    const looksLikeAbsPath = /^(?:[a-zA-Z]:[\\/]|\/[^/\s]+\/)/.test(unquoted);
+    if (!looksLikeAbsPath) return rawTok;
+    let base = unquoted.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || unquoted;
+    if (idx === 0) base = base.replace(/\.exe$/i, "");
+    return base;
+  });
+
+  const text = shortened.join(" ").trim() || "job";
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(8, maxLen - 3))}...`;
+}
+
+function matchesInFlightJobRun(meta, targetNorm, inFlightJobRuns, workspacePath = "") {
+  if (!Array.isArray(inFlightJobRuns) || inFlightJobRuns.length === 0) return false;
+  const metaCmd = String(meta.command || "").trim();
+  if (!metaCmd) return false;
+  const startedAt = Number(meta.startedAt);
+  return inFlightJobRuns.some((entry) => {
+    if (!entry || entry.command !== metaCmd) return false;
+    if (entry.cwd) {
+      const entryNorm = normalizePathForCompare(entry.cwd, workspacePath);
+      if (entryNorm && targetNorm && entryNorm !== targetNorm) return false;
+    }
+    if (Number.isFinite(entry.ts) && Number.isFinite(startedAt)) {
+      if (startedAt < entry.ts - 5_000 || startedAt > entry.ts + 120_000) return false;
+    }
+    return true;
+  });
+}
+
+function readJobMonitorJobs(workspacePath, sessionScope = null) {
+  if (!workspacePath) return [];
+  const wsNorm = normalizePathForCompare(workspacePath);
+  if (!wsNorm) return [];
+  const wsPrefix = wsNorm.endsWith(sep) ? wsNorm : `${wsNorm}${sep}`;
+
+  const scopedSessionId = typeof sessionScope?.sessionId === "string" && sessionScope.sessionId.trim()
+    ? sessionScope.sessionId.trim()
+    : null;
+  const scopedJobIds = sessionScope?.jobIds instanceof Set ? sessionScope.jobIds : null;
+  const scopedInFlightRuns = Array.isArray(sessionScope?.inFlightJobRuns) ? sessionScope.inFlightJobRuns : [];
+
+  const jobsDir = (process.env.JOB_MONITOR_DIR || "").trim() || join(tmpdir(), "agent-job-monitor");
+  let files;
+  try {
+    files = readdirSync(jobsDir).filter((f) => f.endsWith(".meta.json"));
+  } catch {
+    return [];
+  }
+
+  const now = Date.now();
+  const matched = [];
+  for (const file of files) {
+    const filePath = join(jobsDir, file);
+    try {
+      const st = lstatSync(filePath);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      if (process.platform !== "win32" && typeof process.getuid === "function" && st.uid !== process.getuid()) continue;
+    } catch {
+      continue;
+    }
+
+    const meta = readJsonSafe(filePath);
+    if (!meta || typeof meta !== "object" || !meta.jobId || !meta.cwd) continue;
+
+    let liveStatus = null;
+    if (meta.status === "running") {
+      const pid = Number(meta.pid);
+      if (!isPidAlive(pid)) continue;
+      liveStatus = "running";
+    } else if (Number.isFinite(Number(meta.finishedAt))) {
+      const finishedAt = Number(meta.finishedAt);
+      if (now >= finishedAt && now - finishedAt <= JOB_MONITOR_FINISHED_TTL_MS) {
+        liveStatus = meta.status || "exited";
+      }
+    }
+    if (!liveStatus) continue;
+
+    const metaSid = typeof meta.sessionId === "string" && meta.sessionId.trim() ? meta.sessionId.trim() : null;
+    if (metaSid && metaSid !== scopedSessionId) continue;
+
+    const targetNorm = normalizePathForCompare(meta.cwd);
+    if (!isNormalizedPathWithin(targetNorm, wsNorm, wsPrefix)) continue;
+
+    const matchedBySid = Boolean(metaSid && scopedSessionId && metaSid === scopedSessionId);
+    const matchedByTranscript = Boolean(scopedJobIds && scopedJobIds.has(meta.jobId));
+    const matchedInFlight = liveStatus === "running" && !metaSid && matchesInFlightJobRun(meta, targetNorm, scopedInFlightRuns, workspacePath);
+    if (!matchedBySid && !matchedByTranscript && !matchedInFlight) continue;
+
+    matched.push({ ...meta, _liveStatus: liveStatus });
+  }
+
+  return matched.sort((a, b) => {
+    const aRun = a._liveStatus === "running" ? 1 : 0;
+    const bRun = b._liveStatus === "running" ? 1 : 0;
+    if (aRun !== bRun) return bRun - aRun;
+    if (aRun) return (Number(b.startedAt) || 0) - (Number(a.startedAt) || 0);
+    return (Number(b.finishedAt) || 0) - (Number(a.finishedAt) || 0);
+  });
+}
+
+function formatJobDuration(ms) {
+  const safeMs = Number.isFinite(ms) ? Math.max(0, ms) : 0;
+  const totalSec = Math.floor(safeMs / 1000);
+  if (totalSec < 3600) return formatRequestDuration(safeMs);
+  const hours = Math.floor(totalSec / 3600);
+  const remMin = Math.floor((totalSec % 3600) / 60);
+  const remSec = totalSec % 60;
+  return `${hours}h${String(remMin).padStart(2, "0")}m${String(remSec).padStart(2, "0")}s`;
+}
+
+function renderJobMonitorLines(jobs, terminalWidth) {
+  if (!Array.isArray(jobs) || jobs.length === 0) return [];
+  const now = Date.now();
+  const maxCmdWidth = Math.max(36, Math.min(84, (Number.isFinite(terminalWidth) && terminalWidth > 20 ? terminalWidth : 120) - 38));
+  const visible = jobs.slice(0, MAX_JOB_MONITOR_LINES);
+  const hiddenCount = jobs.length - visible.length;
+  const lines = [];
+
+  visible.forEach((job, idx) => {
+    const isLast = idx === visible.length - 1 && hiddenCount === 0;
+    const prefix = isLast ? "└─" : "├─";
+    const rawExplicit = typeof job.name === "string" && job.name.trim()
+      ? job.name
+      : (typeof job.label === "string" && job.label.trim() ? job.label : "");
+    const explicitName = rawExplicit.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+    const label = explicitName
+      ? (explicitName.length > maxCmdWidth ? `${explicitName.slice(0, Math.max(8, maxCmdWidth - 3))}...` : explicitName)
+      : summarizeJobCommand(job.command, maxCmdWidth);
+
+    if (job._liveStatus === "running") {
+      const elapsed = formatJobDuration(Math.max(0, now - (Number(job.startedAt) || now)));
+      lines.push(
+        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.cyan}⚙${ANSI.reset} ${ANSI.cyan}${job.jobId}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.dim}│ ${label}${ANSI.reset}`,
+      );
+    } else {
+      const dur = formatRequestDuration(Math.max(0, (Number(job.finishedAt) || now) - (Number(job.startedAt) || now)));
+      const ok = job._liveStatus === "completed" || (job._liveStatus !== "stopped" && job._liveStatus !== "failed" && job.exitCode === 0);
+      const icon = ok ? `${ANSI.green}✓${ANSI.reset}` : `${ANSI.red}✖${ANSI.reset}`;
+      lines.push(
+        `${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.dim}${job.jobId} ${dur} │${ANSI.reset} ${label}`,
+      );
+    }
+  });
+
+  if (hiddenCount > 0) {
+    lines.push(`${ANSI.dim}└─ +${hiddenCount} more job${hiddenCount === 1 ? "" : "s"}...${ANSI.reset}`);
+  }
 
   return lines;
 }
@@ -1618,7 +2048,7 @@ function renderFromPayload(data) {
     : null;
   const sessionId = data?.session_id || data?.conversation_id || data?.conversationId || data?.sessionId || (transcriptConvMatch ? transcriptConvMatch[1] : null);
 
-  const transcriptSummary = parseTranscriptSummary(deriveTranscriptPath(sessionId, data), sessionId);
+  const transcriptSummary = parseTranscriptSummary(deriveTranscriptPath(sessionId, data), sessionId, workspacePath);
   const sessionStart = transcriptSummary.sessionStartTimestamp || getOrCreateSessionStart(sessionId);
   const sessionDuration = formatSessionDuration(sessionStart);
   const gitInfo = getGitInfo(workspacePath, data);
@@ -1627,7 +2057,6 @@ function renderFromPayload(data) {
   const quotaText = cfg.showQuota ? formatQuota(data?.quota, modelName) : null;
   const activeMode = resolveActiveMode(data);
   const modeBadge = formatCycleMode(activeMode);
-  const stateBadge = formatAgentState(data);
   const goalBadge = cfg.showGoal ? formatGoalBadge(transcriptSummary.goal) : null;
   const rgBadge = cfg.showReviewGate ? readReviewGateBadge() : null;
 
@@ -1676,6 +2105,17 @@ function renderFromPayload(data) {
 
   const runningAgents = mergeSubagents(data?.subagents, transcriptSummary.agents);
   const runningCount = runningAgents.length;
+  const jobMonitorJobs = cfg.showJobs
+    ? readJobMonitorJobs(workspacePath, {
+        sessionId,
+        jobIds: transcriptSummary.jobIds,
+        inFlightJobRuns: transcriptSummary.inFlightJobRuns,
+      })
+    : [];
+  const runningJobCount = jobMonitorJobs.filter((j) => j._liveStatus === "running").length;
+  const rgLiveRuns = cfg.showReviewGate ? readReviewGateLiveRuns(workspacePath, "agy-review-gate-live", sessionId) : [];
+  const runningRgCount = rgLiveRuns.filter((r) => r.status === "running").length;
+  const stateBadge = formatAgentState(data, runningJobCount > 0 || runningCount > 0 || runningRgCount > 0);
 
   const modelColor = getModelTierColor(modelName);
   let modelLabel = modelName;
@@ -1739,6 +2179,7 @@ function renderFromPayload(data) {
   }
 
   if (Number(data?.task_count) > 0) line3Parts.push(`${ANSI.yellow}tasks:${data.task_count}${ANSI.reset}`);
+  if (runningJobCount > 0) line3Parts.push(`${ANSI.cyan}jobs:${runningJobCount}${ANSI.reset}`);
   if (Number(data?.artifact_count) > 0) line3Parts.push(`${ANSI.dim}📄${data.artifact_count}${ANSI.reset}`);
   if (Number(data?.pending_input_count) > 0) line3Parts.push(`${ANSI.yellow}📥${data.pending_input_count}${ANSI.reset}`);
 
@@ -1768,8 +2209,9 @@ function renderFromPayload(data) {
       .join("\n");
   }
 
-  const rgLiveLines = cfg.showReviewGate ? renderReviewGateLiveLines(workspacePath, Number(data?.terminal_width), sessionId) : [];
-  const detailLines = [...renderAgentDetailLines(runningAgents), ...rgLiveLines];
+  const rgLiveLines = renderReviewGateLiveLines(rgLiveRuns, Number(data?.terminal_width));
+  const jobLines = renderJobMonitorLines(jobMonitorJobs, Number(data?.terminal_width));
+  const detailLines = [...renderAgentDetailLines(runningAgents), ...jobLines, ...rgLiveLines];
   return detailLines.length > 0 ? `${header}\n${detailLines.join("\n")}` : header;
 }
 

@@ -27,6 +27,7 @@ function runHud(scriptPath, payload, homeDir, extraEnv = {}) {
     TMP: tmpDir,
     TEMP: tmpDir,
     TMPDIR: tmpDir,
+    JOB_MONITOR_DIR: '',
     ANTHROPIC_BASE_URL: '',
     GOOGLE_GEMINI_BASE_URL: '',
     GEMINI_API_BASE_URL: '',
@@ -1509,6 +1510,515 @@ test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refr
     const cWallAfterIdle = JSON.parse(fs.readFileSync(cWallSpdFile, 'utf8'));
     assert.equal(cWallAfterIdle.wallTs, undefined);
     assert.ok(Number.isFinite(cWallAfterIdle.wallRate));
+  } finally {
+    U.trash(tmpHome);
+  }
+});
+
+test('antigravity & claude hud: display active and recently finished job-monitor processes with job names', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-job-monitor-test-'));
+  try {
+    const wsDir = path.join(tmpHome, 'workspace-a');
+    const subDir = path.join(wsDir, 'bot2-NoDSLDTP');
+    const siblingPrefixDir = path.join(tmpHome, 'workspace-a-other');
+    const jobsDir = path.join(tmpHome, 'jobs');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(siblingPrefixDir, { recursive: true });
+    fs.mkdirSync(jobsDir, { recursive: true });
+
+    const now = Date.now();
+    const pyExe = path.join(wsDir, '.venv', 'Scripts', 'python.exe');
+    const pyScript = path.join(subDir, 'run_mt5_12m_daily_dynamic_tuning.py');
+
+    // 1) Running job in workspace subdir (compound py_compile + if ($LASTEXITCODE -eq 0) { ... })
+    fs.writeFileSync(
+      path.join(jobsDir, 'job-run1-abc123.meta.json'),
+      JSON.stringify({
+        jobId: 'job-run1-abc123',
+        pid: process.pid,
+        command: `"${pyExe}" -m py_compile a.py; if ($LASTEXITCODE -eq 0) { "${pyExe}" -u "${pyScript}" --round custom --round-tag DAILY_V2_ROUND2 }`,
+        cwd: subDir,
+        status: 'running',
+        exitCode: null,
+        startedAt: now - 125_000,
+        finishedAt: null,
+      }),
+    );
+
+    // 2) Recently completed job (5s ago) in workspace
+    fs.writeFileSync(
+      path.join(jobsDir, 'job-done1-def456.meta.json'),
+      JSON.stringify({
+        jobId: 'job-done1-def456',
+        pid: 99999999,
+        command: 'npm run test:unit',
+        cwd: wsDir,
+        status: 'completed',
+        exitCode: 0,
+        startedAt: now - 65_000,
+        finishedAt: now - 5_000,
+      }),
+    );
+
+    // 3) Recently stopped job with exitCode 0 -> must render ✖ (not ✓) and sanitize newline in explicit name
+    fs.writeFileSync(
+      path.join(jobsDir, 'job-stop1-777888.meta.json'),
+      JSON.stringify({
+        jobId: 'job-stop1-777888',
+        pid: 99999996,
+        name: 'Backtest\nRound 1',
+        command: 'echo ignored',
+        cwd: wsDir,
+        status: 'stopped',
+        exitCode: 0,
+        startedAt: now - 40_000,
+        finishedAt: now - 3_000,
+      }),
+    );
+
+    // 4) Old completed job (2m ago) -> should NOT be shown
+    fs.writeFileSync(
+      path.join(jobsDir, 'job-old1-000111.meta.json'),
+      JSON.stringify({
+        jobId: 'job-old1-000111',
+        pid: 99999998,
+        command: 'echo old',
+        cwd: wsDir,
+        status: 'completed',
+        exitCode: 0,
+        startedAt: now - 180_000,
+        finishedAt: now - 120_000,
+      }),
+    );
+
+    // 5) Stale running job with dead PID -> should NOT be shown
+    fs.writeFileSync(
+      path.join(jobsDir, 'job-dead1-222333.meta.json'),
+      JSON.stringify({
+        jobId: 'job-dead1-222333',
+        pid: 99999997,
+        command: 'echo ghost',
+        cwd: wsDir,
+        status: 'running',
+        exitCode: null,
+        startedAt: now - 60_000,
+        finishedAt: null,
+      }),
+    );
+
+    // 6) Running job in sibling prefix workspace (workspace-a-other) -> must NOT match workspace-a
+    fs.writeFileSync(
+      path.join(jobsDir, 'job-other1-444555.meta.json'),
+      JSON.stringify({
+        jobId: 'job-other1-444555',
+        pid: process.pid,
+        command: 'node other.js',
+        cwd: siblingPrefixDir,
+        status: 'running',
+        exitCode: null,
+        startedAt: now - 30_000,
+        finishedAt: null,
+      }),
+    );
+
+    const agySessADir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'sess-job-1', '.system_generated', 'logs');
+    const agySessBDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'sess-job-2', '.system_generated', 'logs');
+    const claudeProjDir = path.join(tmpHome, '.claude', 'projects', 'proj-job-test');
+    fs.mkdirSync(agySessADir, { recursive: true });
+    fs.mkdirSync(agySessBDir, { recursive: true });
+    fs.mkdirSync(claudeProjDir, { recursive: true });
+
+    const agySessAContent = [
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-run1-abc123","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-done1-def456","status":"completed"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-stop1-777888","status":"stopped"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-old1-000111","status":"completed"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-dead1-222333","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-other1-444555","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-q1","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-q2","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-q3","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-q4","status":"running"}' }),
+      JSON.stringify({ type: 'GENERIC', content: '{"jobId":"job-done2","status":"completed"}' }),
+    ].join('\n') + '\n';
+    const claudeSessAContent = [
+      'job-run1-abc123', 'job-done1-def456', 'job-stop1-777888',
+      'job-old1-000111', 'job-dead1-222333', 'job-other1-444555',
+      'job-q1', 'job-q2', 'job-q3', 'job-q4', 'job-done2',
+    ].map((jid, i) => JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: `tu-${i}`, content: JSON.stringify({ jobId: jid, status: 'running' }) }],
+      },
+    })).join('\n') + '\n';
+
+    // Session B calls job_list + reads Session A's meta.json via read_file/Read -> must NOT leak!
+    const agySessBContent = [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'check job-run1-abc123' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'job-monitor', ToolName: 'job_list', Arguments: {} } }] }),
+      JSON.stringify({ type: 'GENERIC', content: JSON.stringify({ count: 1, jobs: [{ jobId: 'job-run1-abc123', status: 'running' }] }) }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: '/tmp/job-run1-abc123.meta.json' } }] }),
+      JSON.stringify({ type: 'GENERIC', content: JSON.stringify({ jobId: 'job-run1-abc123', status: 'running', command: 'echo x' }) }),
+    ].join('\n') + '\n';
+    const claudeSessBContent = [
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-list-1', name: 'mcp__job-monitor__job_list', input: {} }] } }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-list-1', content: JSON.stringify({ count: 1, jobs: [{ jobId: 'job-run1-abc123', status: 'running' }] }) }] } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-read-1', name: 'Read', input: { file_path: '/tmp/job-run1-abc123.meta.json' } }] } }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-read-1', content: JSON.stringify({ jobId: 'job-run1-abc123', status: 'running' }) }] } }),
+    ].join('\n') + '\n';
+
+    const agySessATranscript = path.join(agySessADir, 'transcript.jsonl');
+    const agySessBTranscript = path.join(agySessBDir, 'transcript.jsonl');
+    const claudeSessATranscript = path.join(claudeProjDir, 'sess-job-1.jsonl');
+    const claudeSessBTranscript = path.join(claudeProjDir, 'sess-job-2.jsonl');
+    fs.writeFileSync(agySessATranscript, agySessAContent);
+    fs.writeFileSync(agySessBTranscript, agySessBContent);
+    fs.writeFileSync(claudeSessATranscript, claudeSessAContent);
+    fs.writeFileSync(claudeSessBTranscript, claudeSessBContent);
+
+    const payloadFor = (hudScript, sid) => ({
+      session_id: sid,
+      transcript_path: hudScript === AGY_HUD
+        ? (sid === 'sess-job-1' ? agySessATranscript : agySessBTranscript)
+        : (sid === 'sess-job-1' ? claudeSessATranscript : claudeSessBTranscript),
+      agent_state: 'idle',
+      task_count: 1,
+      model: { display_name: 'Gemini 4 Neon (Medium)' },
+      workspace: { current_dir: wsDir },
+      terminal_width: 140,
+    });
+
+    for (const hudScript of [AGY_HUD, CLAUDE_HUD]) {
+      const out = runHud(hudScript, payloadFor(hudScript, 'sess-job-1'), tmpHome, { JOB_MONITOR_DIR: jobsDir });
+      assert.match(out, /● WORK/);
+      assert.doesNotMatch(out, /● IDLE/);
+      assert.match(out, /tasks:1/);
+      assert.match(out, /jobs:1/);
+      assert.match(out, /⚙ job-run1-abc123 2m\d+s │ python -u run_mt5_12m_daily_dynamic_tuning\.py --round custom --round-tag DAILY_V2/);
+      assert.match(out, /✖ job-stop1-777888 37s │ Backtest Round 1/);
+      assert.match(out, /✓ job-done1-def456 1m(?:0s)? │ npm run test:unit/);
+      assert.doesNotMatch(out, /job-old1-000111/);
+      assert.doesNotMatch(out, /job-dead1-222333/);
+      assert.doesNotMatch(out, /job-other1-444555/);
+
+      // Another session in the EXACT SAME workspace (even after calling job_list) must NOT see Session A's jobs
+      const outOtherSession = runHud(
+        hudScript,
+        payloadFor(hudScript, 'sess-job-2'),
+        tmpHome,
+        { JOB_MONITOR_DIR: jobsDir },
+      );
+      assert.match(outOtherSession, /● IDLE/);
+      assert.doesNotMatch(outOtherSession, /● WORK/);
+      assert.doesNotMatch(outOtherSession, /jobs:/);
+      assert.doesNotMatch(outOtherSession, /job-run1-abc123/);
+
+      // Fail-closed: bare payload with no session_id and no transcript must NOT leak jobs
+      const outNoSession = runHud(
+        hudScript,
+        { agent_state: 'idle', model: { display_name: 'Gemini 4 Neon (Medium)' }, workspace: { current_dir: wsDir } },
+        tmpHome,
+        { JOB_MONITOR_DIR: jobsDir },
+      );
+      assert.match(outNoSession, /● IDLE/);
+      assert.doesNotMatch(outNoSession, /jobs:/);
+      assert.doesNotMatch(outNoSession, /job-run1-abc123/);
+    }
+
+    // Once no running job remains (only finished jobs), idle state returns to ● IDLE while still showing finished job
+    const jobsDirDoneOnly = path.join(tmpHome, 'jobs-done-only');
+    fs.mkdirSync(jobsDirDoneOnly, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobsDirDoneOnly, 'job-done2.meta.json'),
+      JSON.stringify({
+        jobId: 'job-done2',
+        pid: 99999995,
+        command: 'npm test',
+        cwd: wsDir,
+        status: 'completed',
+        exitCode: 0,
+        startedAt: now - 20_000,
+        finishedAt: now - 2_000,
+      }),
+    );
+    for (const hudScript of [AGY_HUD, CLAUDE_HUD]) {
+      const outDone = runHud(hudScript, payloadFor(hudScript, 'sess-job-1'), tmpHome, { JOB_MONITOR_DIR: jobsDirDoneOnly });
+      assert.match(outDone, /● IDLE/);
+      assert.doesNotMatch(outDone, /● WORK/);
+      assert.doesNotMatch(outDone, /jobs:/);
+      assert.match(outDone, /✓ job-done2 18s │ npm test/);
+    }
+
+    // In-flight job_run with outer quotes (before job_run returns jobId during first tick) must display in owning session only
+    const jobsDirInFlight = path.join(tmpHome, 'jobs-inflight');
+    fs.mkdirSync(jobsDirInFlight, { recursive: true });
+    const inFlightCmd = `"${pyExe}" -u "${pyScript}"`;
+    fs.writeFileSync(
+      path.join(jobsDirInFlight, 'job-inflight-112233.meta.json'),
+      JSON.stringify({
+        jobId: 'job-inflight-112233',
+        pid: process.pid,
+        command: inFlightCmd,
+        cwd: wsDir,
+        status: 'running',
+        startedAt: now - 5_000,
+      }),
+    );
+    // Also a job with a mismatched explicit meta.sessionId -> must be excluded
+    fs.writeFileSync(
+      path.join(jobsDirInFlight, 'job-wrongsid-998877.meta.json'),
+      JSON.stringify({
+        jobId: 'job-wrongsid-998877',
+        sessionId: 'sess-other-owner',
+        pid: process.pid,
+        command: 'echo wrong-owner',
+        cwd: wsDir,
+        status: 'running',
+        startedAt: now - 5_000,
+      }),
+    );
+    const agyInFlightDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'sess-inflight', '.system_generated', 'logs');
+    fs.mkdirSync(agyInFlightDir, { recursive: true });
+    const agyInFlightTranscript = path.join(agyInFlightDir, 'transcript.jsonl');
+    fs.writeFileSync(
+      agyInFlightTranscript,
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - 6_000).toISOString(),
+          tool_calls: [
+            { name: 'call_mcp_tool', args: { ServerName: 'job-monitor', ToolName: 'job_run', Arguments: { command: inFlightCmd, cwd: '.' } } },
+            { name: 'mcp_job-monitor_job_status', args: { jobId: 'job-wrongsid-998877' } },
+          ],
+        }),
+      ].join('\n') + '\n',
+    );
+    const claudeInFlightTranscript = path.join(claudeProjDir, 'sess-inflight.jsonl');
+    fs.writeFileSync(
+      claudeInFlightTranscript,
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(now - 6_000).toISOString(),
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'tu-if-1', name: 'mcp_job-monitor_job_run', input: { command: inFlightCmd, cwd: '.' } },
+            { type: 'tool_use', id: 'tu-if-2', name: 'mcp_job-monitor_job_status', input: { jobId: 'job-wrongsid-998877' } },
+          ],
+        },
+      }) + '\n',
+    );
+    for (const [hudScript, tPath] of [[AGY_HUD, agyInFlightTranscript], [CLAUDE_HUD, claudeInFlightTranscript]]) {
+      const outIf = runHud(
+        hudScript,
+        { session_id: 'sess-inflight', transcript_path: tPath, agent_state: 'idle', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: wsDir } },
+        tmpHome,
+        { JOB_MONITOR_DIR: jobsDirInFlight },
+      );
+      assert.match(outIf, /● WORK/);
+      assert.match(outIf, /jobs:1/);
+      assert.match(outIf, /⚙ job-inflight-112233 \d+s │ python -u run_mt5_12m_daily_dynamic_tuning\.py/);
+      assert.doesNotMatch(outIf, /job-wrongsid-998877/);
+
+      // Unrelated sess-job-2 in same workspace must NOT see sess-inflight's job
+      const outOtherIf = runHud(
+        hudScript,
+        payloadFor(hudScript, 'sess-job-2'),
+        tmpHome,
+        { JOB_MONITOR_DIR: jobsDirInFlight },
+      );
+      assert.match(outOtherIf, /● IDLE/);
+      assert.doesNotMatch(outOtherIf, /job-inflight-112233/);
+    }
+
+    // Claude HUD: fail-closed when .omc/state has Session A cache & forward-slash transcript_path works on Windows
+    const omcStateDir = path.join(wsDir, '.omc', 'state');
+    fs.mkdirSync(omcStateDir, { recursive: true });
+    fs.writeFileSync(path.join(omcStateDir, 'hud-state.json'), JSON.stringify({ sessionId: 'sess-job-1' }));
+    fs.writeFileSync(path.join(omcStateDir, 'hud-stdin-cache.json'), JSON.stringify({ session_id: 'sess-job-1', transcript_path: claudeSessATranscript }));
+    const claudeNoSidWithOmcState = runHud(
+      CLAUDE_HUD,
+      { agent_state: 'idle', model: { display_name: 'Claude Sonnet 5' }, workspace: { current_dir: wsDir } },
+      tmpHome,
+      { JOB_MONITOR_DIR: jobsDir },
+    );
+    assert.match(claudeNoSidWithOmcState, /● IDLE/);
+    assert.doesNotMatch(claudeNoSidWithOmcState, /jobs:/);
+    assert.doesNotMatch(claudeNoSidWithOmcState, /job-run1-abc123/);
+
+    const claudeForwardSlashOut = runHud(
+      CLAUDE_HUD,
+      {
+        transcript_path: claudeSessATranscript.replace(/\\/g, '/'),
+        agent_state: 'idle',
+        model: { display_name: 'Claude Sonnet 5' },
+        workspace: { current_dir: wsDir },
+      },
+      tmpHome,
+      { JOB_MONITOR_DIR: jobsDir },
+    );
+    assert.match(claudeForwardSlashOut, /● WORK/);
+    assert.match(claudeForwardSlashOut, /job-run1-abc123/);
+
+    // Truncated single-job snapshot (missing closing `}`) still recovers jobId on both HUDs
+    const agyTruncDir = path.join(tmpHome, '.gemini', 'antigravity-cli', 'brain', 'sess-trunc', '.system_generated', 'logs');
+    fs.mkdirSync(agyTruncDir, { recursive: true });
+    const agyTruncTranscript = path.join(agyTruncDir, 'transcript.jsonl');
+    const truncPayload = '{"jobId":"job-run1-abc123","status":"running","tail":"very long output truncated...';
+    fs.writeFileSync(
+      agyTruncTranscript,
+      [
+        JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: 'job-monitor', ToolName: 'job_run', Arguments: { command: 'x' } } }] }),
+        JSON.stringify({ type: 'GENERIC', content: truncPayload }),
+      ].join('\n') + '\n',
+    );
+    const claudeTruncTranscript = path.join(claudeProjDir, 'sess-trunc.jsonl');
+    fs.writeFileSync(
+      claudeTruncTranscript,
+      [
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-tr-1', name: 'mcp__job-monitor__job_run', input: { command: 'x' } }] } }),
+        JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-tr-1', content: truncPayload }] } }),
+      ].join('\n') + '\n',
+    );
+    for (const [hudScript, tPath] of [[AGY_HUD, agyTruncTranscript], [CLAUDE_HUD, claudeTruncTranscript]]) {
+      const outTrunc = runHud(
+        hudScript,
+        { session_id: 'sess-trunc', transcript_path: tPath, agent_state: 'idle', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: wsDir } },
+        tmpHome,
+        { JOB_MONITOR_DIR: jobsDir },
+      );
+      assert.match(outTrunc, /● WORK/);
+      assert.match(outTrunc, /job-run1-abc123/);
+    }
+
+    // 7) Quote-aware ; split, Windows /d /s /c flags preserved, Windows \ path cross-platform, and >3 running jobs count
+    const qNow = Date.now();
+    const jobsDir2 = path.join(tmpHome, 'jobs-extra');
+    fs.mkdirSync(jobsDir2, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobsDir2, 'job-q1.meta.json'),
+      JSON.stringify({
+        jobId: 'job-q1',
+        pid: process.pid,
+        command: 'node -e "console.log(\'a\'); console.log(\'b\')"',
+        cwd: wsDir,
+        status: 'running',
+        startedAt: qNow - 10_000,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(jobsDir2, 'job-q2.meta.json'),
+      JSON.stringify({
+        jobId: 'job-q2',
+        pid: process.pid,
+        command: 'cmd /d /s /c npm test',
+        cwd: wsDir,
+        status: 'running',
+        startedAt: qNow - 20_000,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(jobsDir2, 'job-q3.meta.json'),
+      JSON.stringify({
+        jobId: 'job-q3',
+        pid: process.pid,
+        command: 'C:\\Tools\\python.exe C:\\Repo\\train.py',
+        cwd: wsDir,
+        status: 'running',
+        startedAt: qNow - 3_907_000, // 1h05m07s -> must retain seconds for >=1h jobs
+      }),
+    );
+    fs.writeFileSync(
+      path.join(jobsDir2, 'job-q4.meta.json'),
+      JSON.stringify({
+        jobId: 'job-q4',
+        pid: process.pid,
+        command: 'npm run build',
+        cwd: wsDir,
+        status: 'running',
+        startedAt: qNow - 4_000_000,
+      }),
+    );
+
+    for (const hudScript of [AGY_HUD, CLAUDE_HUD]) {
+      const out2 = runHud(hudScript, payloadFor(hudScript, 'sess-job-1'), tmpHome, { JOB_MONITOR_DIR: jobsDir2 });
+      assert.match(out2, /jobs:4/);
+      assert.match(out2, /⚙ job-q1 \d+s │ node -e "console\.log\('a'\); console\.log\('b'\)"/);
+      assert.match(out2, /⚙ job-q2 \d+s │ cmd \/d \/s \/c npm test/);
+      assert.match(out2, /⚙ job-q3 1h05m\d{2}s │ python train\.py/);
+      assert.match(out2, /└─ \+1 more job\.\.\./);
+    }
+
+    // 8) showJobs: false suppresses job-monitor badge and detail lines
+    const agyCfgDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    const claudeCfgDir = path.join(tmpHome, '.claude');
+    fs.mkdirSync(agyCfgDir, { recursive: true });
+    fs.mkdirSync(claudeCfgDir, { recursive: true });
+    fs.writeFileSync(path.join(agyCfgDir, 'hud-config.json'), JSON.stringify({ showJobs: false }));
+    fs.writeFileSync(path.join(claudeCfgDir, 'hud-config.json'), JSON.stringify({ showJobs: false }));
+
+    for (const hudScript of [AGY_HUD, CLAUDE_HUD]) {
+      const outOff = runHud(hudScript, payloadFor(hudScript, 'sess-job-1'), tmpHome, { JOB_MONITOR_DIR: jobsDir2 });
+      assert.doesNotMatch(outOff, /jobs:/);
+      assert.doesNotMatch(outOff, /job-q1/);
+    }
+
+    // 9) Active Review Gate live run flips idle -> ● WORK, and returns to ● IDLE once done
+    const rgWs = path.join(tmpHome, 'workspace-rg-work');
+    fs.mkdirSync(rgWs, { recursive: true });
+    const rgReal = fs.realpathSync(rgWs);
+    const rgKey = crypto.createHash('sha1').update(process.platform === 'win32' ? rgReal.toLowerCase() : rgReal).digest('hex').slice(0, 12);
+    const rgTmpDir = path.join(tmpHome, 'tmp');
+    fs.mkdirSync(rgTmpDir, { recursive: true });
+    for (const [hudScript, prefix] of [[AGY_HUD, 'agy-review-gate-live'], [CLAUDE_HUD, 'claude-review-gate-live']]) {
+      const liveFile = path.join(rgTmpDir, `${prefix}-${rgKey}.json`);
+      const rgNow = Date.now();
+      fs.writeFileSync(liveFile, JSON.stringify({
+        runs: {
+          [String(process.pid)]: {
+            pid: process.pid,
+            sessionId: 'sess-rg-work',
+            model: 'gemini-4-neon-high',
+            status: 'running',
+            startedAt: rgNow - 15_000,
+            updatedAt: rgNow - 1_000,
+            reads: 4,
+            lastActivity: 'analyzing',
+          },
+        },
+      }));
+      const rgPayload = {
+        session_id: 'sess-rg-work',
+        agent_state: 'idle',
+        model: { display_name: 'Gemini 4 Neon (Medium)' },
+        workspace: { current_dir: rgWs },
+      };
+      const outRgRun = runHud(hudScript, rgPayload, tmpHome);
+      assert.match(outRgRun, /● WORK/);
+      assert.doesNotMatch(outRgRun, /● IDLE/);
+      assert.match(outRgRun, /🔍 RG/);
+
+      const rgDoneNow = Date.now();
+      fs.writeFileSync(liveFile, JSON.stringify({
+        runs: {
+          [String(process.pid)]: {
+            pid: process.pid,
+            sessionId: 'sess-rg-work',
+            model: 'gemini-4-neon-high',
+            status: 'done',
+            startedAt: rgDoneNow - 15_000,
+            updatedAt: rgDoneNow - 1_000,
+            finishedAt: rgDoneNow - 1_000,
+            verdict: 'OK — no issues',
+          },
+        },
+      }));
+      const outRgDone = runHud(hudScript, rgPayload, tmpHome);
+      assert.match(outRgDone, /● IDLE/);
+      assert.doesNotMatch(outRgDone, /● WORK/);
+      assert.match(outRgDone, /✓ RG/);
+    }
   } finally {
     U.trash(tmpHome);
   }
