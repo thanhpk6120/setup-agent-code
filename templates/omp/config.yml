@@ -71,6 +71,27 @@ dev:
   autoqaConsent: granted
 advisor:
   enabled: true
+statusLine:
+  preset: custom
+  separator: pipe
+  contextLine: embedded
+  sessionAccent: true
+  showHookStatus: true
+  leftSegments:
+    - vim
+    - model
+    - mode
+    - hostname
+    - path
+    - git
+  rightSegments:
+    - context_pct
+    - cache_hit
+    - cost
+    - usage
+    - token_rate
+    - time_spent
+    - subagents
 update:
   auto: true
 

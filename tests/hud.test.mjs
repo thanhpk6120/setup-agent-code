@@ -1464,11 +1464,51 @@ test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refr
     assert.match(claudeTwoLine.split('\n')[0], /RG:opus-4-6/);
     assert.doesNotMatch(claudeTwoLine, /thanh@company\.com|192\.168\.1\.68/);
 
-    // 3) Claude settings template configures 5s auto-refreshInterval
+    // 3) Claude settings template configures 5s auto-refreshInterval; OMP & Codex templates configure unified statusLine
     const claudeSettingsTpl = JSON.parse(
       fs.readFileSync(path.join(ROOT, 'templates', 'claude', 'settings.json'), 'utf8'),
     );
     assert.equal(claudeSettingsTpl?.statusLine?.refreshInterval, 5);
+
+    const ompConfigTpl = fs.readFileSync(path.join(ROOT, 'templates', 'omp', 'config.yml'), 'utf8');
+    assert.match(ompConfigTpl, /statusLine:\s*\r?\n\s*preset:\s*custom/);
+    assert.match(ompConfigTpl, /-\s*token_rate/);
+    assert.match(ompConfigTpl, /-\s*hostname/);
+
+    const codexConfigTpl = fs.readFileSync(path.join(ROOT, 'templates', 'codex', 'config.toml'), 'utf8');
+    assert.match(codexConfigTpl, /\[tui\]\s*\r?\nstatus_line\s*=\s*\[/);
+    assert.match(codexConfigTpl, /"model-with-reasoning"/);
+    assert.match(codexConfigTpl, /"five-hour-limit"/);
+
+    // 4) Claude HUD wallRate fallback computes tok/s without total_api_duration_ms and clears wallTs on idle
+    const cWallSid = 'sess-claude-wall-1';
+    const cWallSpdFile = path.join(tmpHome, 'tmp', `claude-hud-speed-${cWallSid}.json`);
+    const cWallBase = {
+      session_id: cWallSid,
+      agent_state: 'working',
+      model: { display_name: 'Claude Sonnet 5' },
+      workspace: { current_dir: tmpHome },
+      context_window: { remaining_percentage: 85, total_output_tokens: 100 },
+    };
+    runHud(CLAUDE_HUD, cWallBase, tmpHome);
+    const cWallInit = JSON.parse(fs.readFileSync(cWallSpdFile, 'utf8'));
+    cWallInit.wallTs = Date.now() - 10_000;
+    fs.writeFileSync(cWallSpdFile, JSON.stringify(cWallInit));
+    const cWallOut = runHud(
+      CLAUDE_HUD,
+      { ...cWallBase, context_window: { remaining_percentage: 80, total_output_tokens: 1100 } },
+      tmpHome,
+    );
+    assert.match(cWallOut, /\b(?:[6-9]\d|1[0-2]\d) tok\/s/);
+    const cWallIdleOut = runHud(
+      CLAUDE_HUD,
+      { ...cWallBase, agent_state: 'idle', context_window: { remaining_percentage: 80, total_output_tokens: 1100 } },
+      tmpHome,
+    );
+    assert.match(cWallIdleOut, /\b(?:[6-9]\d|1[0-2]\d) tok\/s/);
+    const cWallAfterIdle = JSON.parse(fs.readFileSync(cWallSpdFile, 'utf8'));
+    assert.equal(cWallAfterIdle.wallTs, undefined);
+    assert.ok(Number.isFinite(cWallAfterIdle.wallRate));
   } finally {
     U.trash(tmpHome);
   }

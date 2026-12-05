@@ -1714,7 +1714,7 @@ function deriveRemainingPercentage(data, stdinCache) {
   return null;
 }
 
-function deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId) {
+function deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId, isIdleOrStopped) {
   const direct = toFiniteNumber(
     data?.speed?.tokens_per_second
     ?? data?.tokens_per_second
@@ -1758,6 +1758,31 @@ function deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId) 
     return transcriptSummary.transcriptSpeed;
   }
 
+  if (totalOut != null && totalOut > 0 && !isIdleOrStopped) {
+    const now = Date.now();
+    let wallRate = Number.isFinite(prevSpd?.wallRate) ? prevSpd.wallRate : null;
+    const hasValidAnchor = prevSpd && Number.isFinite(prevSpd.totalOut) && Number.isFinite(prevSpd.wallTs) && totalOut >= prevSpd.totalOut;
+    if (!hasValidAnchor) {
+      writeCachedSpeed(sessionId, { ...(prevSpd || {}), totalOut, wallTs: now });
+      return wallRate != null && wallRate > 0 ? wallRate : null;
+    }
+    const dTok = totalOut - prevSpd.totalOut;
+    const dtSec = (now - prevSpd.wallTs) / 1000;
+    if (dTok >= 10 && dtSec >= 0.5 && dtSec <= 120 && dTok / dtSec <= 5000) {
+      wallRate = dTok / dtSec;
+      writeCachedSpeed(sessionId, { ...(prevSpd || {}), totalOut, wallTs: now, wallRate });
+    } else if (dtSec > 120 || (dtSec >= 0.5 && dTok / dtSec > 5000)) {
+      writeCachedSpeed(sessionId, { ...(prevSpd || {}), totalOut, wallTs: now });
+    }
+    if (wallRate != null && wallRate > 0) return wallRate;
+  } else if (isIdleOrStopped && prevSpd) {
+    if (Number.isFinite(prevSpd.wallTs)) {
+      const { wallTs: _drop, ...rest } = prevSpd;
+      writeCachedSpeed(sessionId, rest);
+    }
+    if (Number.isFinite(prevSpd.wallRate) && prevSpd.wallRate > 0) return prevSpd.wallRate;
+  }
+
   return null;
 }
 
@@ -1797,7 +1822,15 @@ function renderFromPayload(data) {
   const modeBadge = formatPermissionMode(data?.permission_mode) || formatPermissionMode(data?.cycle_mode);
   const costText = cfg.showCost ? formatCostAndLines(data?.cost) : null;
   const rateText = cfg.showQuota ? formatRateLimits(data?.rate_limits, data?.quota) : null;
-  const speedVal = cfg.showSpeed ? deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId) : null;
+  const agentStateLower = typeof data?.agent_state === "string" ? data.agent_state.toLowerCase() : "";
+  const isIdleOrStopped =
+    data?.tool_confirmation_pending === true ||
+    agentStateLower === "idle" ||
+    agentStateLower === "error" ||
+    agentStateLower === "initializing" ||
+    agentStateLower === "authenticating" ||
+    (!transcriptSummary.requestActive && transcriptSummary.requestCompletedDurationMs != null);
+  const speedVal = cfg.showSpeed ? deriveTokenSpeed(data, activeStdinCache, transcriptSummary, sessionId, isIdleOrStopped) : null;
   const speedStr = speedVal != null ? formatTokenSpeed(speedVal) : null;
   const rateWithSpeed = [rateText, speedStr ? `${ANSI.cyan}${speedStr}${ANSI.reset}` : null]
     .filter(Boolean)
@@ -1827,14 +1860,6 @@ function renderFromPayload(data) {
   }
   const rgBadge = cfg.showReviewGate ? readReviewGateBadge() : null;
   const stateBadge = formatAgentState(data);
-  const agentStateLower = typeof data?.agent_state === "string" ? data.agent_state.toLowerCase() : "";
-  const isIdleOrStopped =
-    data?.tool_confirmation_pending === true ||
-    agentStateLower === "idle" ||
-    agentStateLower === "error" ||
-    agentStateLower === "initializing" ||
-    agentStateLower === "authenticating" ||
-    (!transcriptSummary.requestActive && transcriptSummary.requestCompletedDurationMs != null);
 
   const modelColor = getModelTierColor(model);
   const displayWorkspace = formatWorkspacePath(workspacePath, Number(data?.terminal_width));

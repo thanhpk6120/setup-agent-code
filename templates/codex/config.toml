@@ -9,6 +9,9 @@ project_doc_fallback_filenames = ["AGENTS.md"]
 [features]
 codex_hooks = true
 
+[tui]
+status_line = ["model-with-reasoning", "current-dir", "git-branch", "context-used", "five-hour-limit", "weekly-limit", "used-tokens", "fast-mode"]
+
 [model_providers.custom]
 name = "custom"
 base_url = "__AI_BASE_URL__"
