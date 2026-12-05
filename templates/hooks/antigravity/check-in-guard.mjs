@@ -5,10 +5,18 @@
 import fs from 'node:fs';
 import process from 'node:process';
 
+const MAX_NOTIFICATION_TIMEOUT_SEC = 180;
+
 const MISSING_CHECKIN_REASON = [
   '[CHECK-IN REQUIRED] Thieu NotificationTimeoutSeconds tren run_command!',
-  'Khong kill tien trinh, nhung BAT BUOC dat moc kiem tra (vd NotificationTimeoutSeconds: 60 hoac 120) de he thong bao thuc neu lenh chay lau/treo.',
+  'Khong kill tien trinh, nhung BAT BUOC dat moc kiem tra (1..180s, vd NotificationTimeoutSeconds: 60 hoac 120) de he thong bao thuc neu lenh chay lau/treo.',
   'Neu la daemon/server chay lien tuc, dat IsDaemon: true; hoac dung MCP job-monitor (job_run / job_wait).'
+].join('\n');
+
+const TOO_LARGE_CHECKIN_REASON = [
+  `[CHECK-IN REQUIRED] NotificationTimeoutSeconds vuot qua muc tran ${MAX_NOTIFICATION_TIMEOUT_SEC}s!`,
+  `Dat NotificationTimeoutSeconds <= ${MAX_NOTIFICATION_TIMEOUT_SEC} (vd 60, 120 hoac 180) de check-in dinh ky som thay vi im lang qua lau.`,
+  'Voi tien trinh chay dai (> 3 phut), khuyen nghi dung MCP job-monitor (job_run / job_wait) hoac tool schedule.'
 ].join('\n');
 
 const SLEEP_POLL_REASON = [
@@ -71,6 +79,8 @@ async function main() {
   const nts = Number(toolArgs.NotificationTimeoutSeconds);
   if (!Number.isFinite(nts) || nts <= 0) {
     deny(MISSING_CHECKIN_REASON);
+  } else if (nts > MAX_NOTIFICATION_TIMEOUT_SEC) {
+    deny(TOO_LARGE_CHECKIN_REASON);
   }
 }
 

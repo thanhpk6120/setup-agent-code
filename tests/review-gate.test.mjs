@@ -418,7 +418,7 @@ test('antigravity review-gate supports exact model IDs via agy CLI, rejects unsa
   assert.ok(rExact.reason.includes('review-gate.mjs'));
   assert.ok(rExact.reason.includes('--run'));
   assert.ok(rExact.reason.includes('--packet'));
-  assert.ok(rExact.reason.includes('NotificationTimeoutSeconds: 1815'));
+  assert.ok(rExact.reason.includes('NotificationTimeoutSeconds: 180'));
   assert.ok(rExact.reason.includes('CHỈ ĐỌC'));
   assert.ok(!rExact.reason.includes('tối đa 5-8 dòng'));
   assert.ok(!rExact.reason.includes('invoke_subagent'));

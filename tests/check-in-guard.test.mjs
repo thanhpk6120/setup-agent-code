@@ -64,18 +64,36 @@ test('Antigravity check-in-guard denies run_command without NotificationTimeoutS
   assert.match(out.reason, /NotificationTimeoutSeconds/);
 });
 
-test('Antigravity check-in-guard allows run_command with NotificationTimeoutSeconds or IsDaemon', () => {
+test('Antigravity check-in-guard allows run_command with NotificationTimeoutSeconds <= 180 or IsDaemon', () => {
   const withTimer = runHook(AGY_GUARD, {
     toolCall: { name: 'run_command', args: { CommandLine: 'npm test', WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 120 } }
   });
   assert.equal(withTimer.status, 0);
   assert.equal(withTimer.stdout.trim(), '');
 
+  const atCap = runHook(AGY_GUARD, {
+    toolCall: { name: 'run_command', args: { CommandLine: 'npm test', WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 180 } }
+  });
+  assert.equal(atCap.status, 0);
+  assert.equal(atCap.stdout.trim(), '');
+
   const daemon = runHook(AGY_GUARD, {
     toolCall: { name: 'run_command', args: { CommandLine: 'npm run dev', WaitMsBeforeAsync: 500, IsDaemon: true } }
   });
   assert.equal(daemon.status, 0);
   assert.equal(daemon.stdout.trim(), '');
+});
+
+test('Antigravity check-in-guard denies run_command with NotificationTimeoutSeconds > 180', () => {
+  for (const val of [181, 1800, 1815]) {
+    const res = runHook(AGY_GUARD, {
+      toolCall: { name: 'run_command', args: { CommandLine: 'python train.py', WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: val } }
+    });
+    assert.equal(res.status, 0);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.decision, 'deny');
+    assert.match(out.reason, /180/);
+  }
 });
 
 test('Antigravity check-in-guard blocks pure sleep polling but allows compound commands', () => {

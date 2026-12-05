@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * AGY HUD - Statusline Script
- * Renders a 2-line (or compact) HUD for Antigravity CLI (agy) using full
+ * Renders a 3-line (or 2-line / compact) HUD for Antigravity CLI (agy) using full
  * statusLine stdin JSON payload + transcript.jsonl (/goal, steps, subagents, phase).
  */
 
@@ -46,11 +46,12 @@ const THINKING_RECENCY_MS = 30_000;
 const STALE_AGENT_MS = 15 * 60_000;
 const STALE_GOAL_MS = 24 * 60 * 60_000;
 const RECENT_GOAL_BADGE_MS = 60_000;
-const GIT_CACHE_TTL_MS = 10_000;
+const GIT_CACHE_TTL_MS = 5_000;
 const AGENT_TOOL_NAMES = new Set(["invoke_subagent", "run_workflow"]);
 
 const DEFAULT_HUD_CONFIG = {
-  layout: "two-line",
+  layout: "three-line",
+  showAccount: true,
   showCost: true,
   showQuota: true,
   showSpeed: true,
@@ -88,8 +89,14 @@ function loadHudConfig() {
   const cfgPath = join(homedir(), ".gemini", "antigravity-cli", "hud-config.json");
   const parsed = readJsonSafe(cfgPath);
   if (!parsed || typeof parsed !== "object") return { ...DEFAULT_HUD_CONFIG };
+  const layout = parsed.layout === "compact"
+    ? "compact"
+    : parsed.layout === "two-line"
+      ? "two-line"
+      : "three-line";
   return {
-    layout: parsed.layout === "compact" ? "compact" : "two-line",
+    layout,
+    showAccount: parsed.showAccount !== false,
     showCost: parsed.showCost !== false,
     showQuota: parsed.showQuota !== false,
     showSpeed: parsed.showSpeed !== false,
@@ -1431,6 +1438,96 @@ function renderReviewGateLiveLines(workspacePath, terminalWidth, sessionId = nul
   return lines;
 }
 
+function extractHostFromUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /^__[A-Z0-9_]+__$/.test(trimmed)) return null;
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withScheme);
+    return parsed.host || null;
+  } catch {
+    return trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0] || null;
+  }
+}
+
+function firstNonEmptyString(candidates) {
+  for (const val of candidates) {
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return null;
+}
+
+function firstValidHost(candidates) {
+  for (const val of candidates) {
+    const host = extractHostFromUrl(val);
+    if (host) return host;
+  }
+  return null;
+}
+
+function resolveAccountInfo(data) {
+  const email = firstNonEmptyString([
+    data?.email,
+    data?.account?.email,
+    data?.user?.email,
+    data?.account_email,
+  ]);
+  const planTier = firstNonEmptyString([data?.plan_tier]);
+
+  let host = firstValidHost([
+    data?.api_host,
+    data?.base_url,
+    data?.host,
+    data?.endpoint,
+    process.env.GOOGLE_GEMINI_BASE_URL,
+    process.env.GEMINI_API_BASE_URL,
+    process.env.AGY_BASE_URL,
+  ]);
+
+  if (!host) {
+    const agySettings = readJsonSafe(join(homedir(), ".gemini", "antigravity-cli", "settings.json"));
+    if (agySettings && typeof agySettings === "object") {
+      host = firstValidHost([
+        agySettings?.customModelsConfig?.baseUrl,
+        agySettings?.customModelsConfig?.base_url,
+        agySettings?.customModelsConfig?.endpoint,
+      ]);
+      if (!host) {
+        const gcpProject = firstNonEmptyString([
+          agySettings?.gcp?.projectId,
+          agySettings?.gcp?.project,
+          process.env.GOOGLE_CLOUD_PROJECT,
+          process.env.GCLOUD_PROJECT,
+        ]);
+        if (gcpProject) host = `gcp:${gcpProject}`;
+      }
+    } else {
+      const gcpProject = firstNonEmptyString([
+        process.env.GOOGLE_CLOUD_PROJECT,
+        process.env.GCLOUD_PROJECT,
+      ]);
+      if (gcpProject) host = `gcp:${gcpProject}`;
+    }
+  }
+
+  return { account: email, planTier, host };
+}
+
+function formatAccountBadges(info) {
+  const badges = [];
+  if (info?.account) {
+    const tierSuffix = info.planTier ? ` ${ANSI.dim}(${info.planTier})${ANSI.reset}` : "";
+    badges.push(`${ANSI.cyan}👤 ${info.account}${ANSI.reset}${tierSuffix}`);
+  } else if (info?.planTier) {
+    badges.push(`${ANSI.cyan}👤 ${info.planTier}${ANSI.reset}`);
+  }
+  if (info?.host) {
+    badges.push(`${ANSI.cyan}🌐 ${info.host}${ANSI.reset}`);
+  }
+  return badges;
+}
+
 function formatWorkspacePath(workspacePath, terminalWidth) {
   if (!workspacePath) return "";
   if (Number.isFinite(terminalWidth) && terminalWidth > 0 && terminalWidth < 120 && workspacePath.length > 36) {
@@ -1603,7 +1700,9 @@ function renderFromPayload(data) {
   const gitBadge = gitInfo
     ? ` ${ANSI.cyan}(${gitInfo.branch}${gitInfo.dirty ? `${ANSI.yellow}*${ANSI.cyan}` : ""})${ANSI.reset}`
     : "";
+  const accountBadges = cfg.showAccount ? formatAccountBadges(resolveAccountInfo(data)) : [];
 
+  // Line 1: Identity & Environment (state, model, agent, mode, sandbox/vim, account/host, workspace+git)
   const line1Parts = [];
   if (stateBadge) line1Parts.push(stateBadge);
   line1Parts.push(`${ANSI.bold}${modelColor}${modelLabel}${ANSI.reset}`);
@@ -1613,42 +1712,60 @@ function renderFromPayload(data) {
   if (modeBadge) line1Parts.push(modeBadge);
   if (data?.sandbox?.enabled === true) line1Parts.push(`${ANSI.green}🔒SBX${ANSI.reset}`);
   if (data?.vim?.mode) line1Parts.push(`${ANSI.blue}VIM:${data.vim.mode}${ANSI.reset}`);
+  for (const badge of accountBadges) line1Parts.push(badge);
   line1Parts.push(`${ANSI.dim}${displayWorkspace}${ANSI.reset}${gitBadge}`);
-  if (goalBadge) line1Parts.push(goalBadge);
-  if (rgBadge) line1Parts.push(rgBadge);
 
+  // Line 2: Resources & Timing (context bar, cost, quota+speed, session, req)
   const line2Parts = [];
   if (contextText) line2Parts.push(contextText);
   if (costText) line2Parts.push(costText);
   if (quotaWithSpeed) line2Parts.push(quotaWithSpeed);
   if (sessionDuration) line2Parts.push(`${ANSI.cyan}session:${sessionDuration}${ANSI.reset}`);
   if (requestBadge) line2Parts.push(requestBadge);
+
+  // Line 3: Workflow & Activity (goal, review-gate, thinking, skill, checklist, tasks/artifacts/queue, agents, call counts)
+  const line3Parts = [];
+  if (goalBadge) line3Parts.push(goalBadge);
+  if (rgBadge) line3Parts.push(rgBadge);
   if (transcriptSummary.thinkingActive && !isIdleOrStopped) {
-    line2Parts.push(`${ANSI.cyan}thinking${ANSI.reset}`);
+    line3Parts.push(`${ANSI.cyan}thinking${ANSI.reset}`);
   }
-  if (transcriptSummary.lastSkill) line2Parts.push(`${ANSI.cyan}skill:${transcriptSummary.lastSkill}${ANSI.reset}`);
+  if (transcriptSummary.lastSkill) line3Parts.push(`${ANSI.cyan}skill:${transcriptSummary.lastSkill}${ANSI.reset}`);
 
   if (cfg.showChecklist && transcriptSummary.checklist) {
     const { done, total, current } = transcriptSummary.checklist;
     const curLabel = current ? `: ${current}` : "";
-    line2Parts.push(`${ANSI.cyan}☑ ${done}/${total}${curLabel}${ANSI.reset}`);
+    line3Parts.push(`${ANSI.cyan}☑ ${done}/${total}${curLabel}${ANSI.reset}`);
   }
 
-  if (Number(data?.task_count) > 0) line2Parts.push(`${ANSI.yellow}tasks:${data.task_count}${ANSI.reset}`);
-  if (Number(data?.artifact_count) > 0) line2Parts.push(`${ANSI.dim}📄${data.artifact_count}${ANSI.reset}`);
-  if (Number(data?.pending_input_count) > 0) line2Parts.push(`${ANSI.yellow}📥${data.pending_input_count}${ANSI.reset}`);
+  if (Number(data?.task_count) > 0) line3Parts.push(`${ANSI.yellow}tasks:${data.task_count}${ANSI.reset}`);
+  if (Number(data?.artifact_count) > 0) line3Parts.push(`${ANSI.dim}📄${data.artifact_count}${ANSI.reset}`);
+  if (Number(data?.pending_input_count) > 0) line3Parts.push(`${ANSI.yellow}📥${data.pending_input_count}${ANSI.reset}`);
 
-  if (runningCount > 0) line2Parts.push(`${ANSI.cyan}agents:${runningCount}${ANSI.reset}`);
-  line2Parts.push(`${ANSI.dim}${formatCallCounts(transcriptSummary)}${ANSI.reset}`);
+  if (runningCount > 0) line3Parts.push(`${ANSI.cyan}agents:${runningCount}${ANSI.reset}`);
+  line3Parts.push(`${ANSI.dim}${formatCallCounts(transcriptSummary)}${ANSI.reset}`);
 
   const sepPipe = ` ${ANSI.dim}│${ANSI.reset} `;
   let header;
   if (cfg.layout === "compact") {
-    header = line2Parts.length > 0
-      ? `${line1Parts.join(sepPipe)}${sepPipe}${line2Parts.join(sepPipe)}`
-      : line1Parts.join(sepPipe);
+    header = [...line1Parts, ...line2Parts, ...line3Parts].join(sepPipe);
+  } else if (cfg.layout === "two-line") {
+    const legacyLine1 = [...line1Parts];
+    if (goalBadge) legacyLine1.push(goalBadge);
+    if (rgBadge) legacyLine1.push(rgBadge);
+    const legacyLine2 = [
+      ...line2Parts,
+      ...line3Parts.filter((item) => item !== goalBadge && item !== rgBadge),
+    ];
+    header = [legacyLine1, legacyLine2]
+      .filter((parts) => parts.length > 0)
+      .map((parts) => parts.join(sepPipe))
+      .join("\n");
   } else {
-    header = `${line1Parts.join(sepPipe)}\n${line2Parts.join(sepPipe)}`;
+    header = [line1Parts, line2Parts, line3Parts]
+      .filter((parts) => parts.length > 0)
+      .map((parts) => parts.join(sepPipe))
+      .join("\n");
   }
 
   const rgLiveLines = cfg.showReviewGate ? renderReviewGateLiveLines(workspacePath, Number(data?.terminal_width), sessionId) : [];

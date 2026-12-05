@@ -16,21 +16,34 @@ function stripAnsi(str) {
   return String(str).replace(/\x1b\[[0-9;]*m/g, '');
 }
 
-function runHud(scriptPath, payload, homeDir) {
+function runHud(scriptPath, payload, homeDir, extraEnv = {}) {
   const tmpDir = path.join(homeDir, 'tmp');
   fs.mkdirSync(tmpDir, { recursive: true });
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    CLAUDE_CONFIG_DIR: path.join(homeDir, '.claude'),
+    TMP: tmpDir,
+    TEMP: tmpDir,
+    TMPDIR: tmpDir,
+    ANTHROPIC_BASE_URL: '',
+    GOOGLE_GEMINI_BASE_URL: '',
+    GEMINI_API_BASE_URL: '',
+    AGY_BASE_URL: '',
+    GOOGLE_CLOUD_PROJECT: '',
+    GCLOUD_PROJECT: '',
+    CLAUDE_CODE_USE_BEDROCK: '',
+    CLAUDE_CODE_USE_VERTEX: '',
+    AWS_REGION: '',
+    ANTHROPIC_VERTEX_PROJECT_ID: '',
+    CLOUD_ML_REGION: '',
+    ...extraEnv,
+  };
   const res = spawnSync(process.execPath, [scriptPath], {
     input: JSON.stringify(payload),
     encoding: 'utf8',
-    env: {
-      ...process.env,
-      HOME: homeDir,
-      USERPROFILE: homeDir,
-      CLAUDE_CONFIG_DIR: path.join(homeDir, '.claude'),
-      TMP: tmpDir,
-      TEMP: tmpDir,
-      TMPDIR: tmpDir,
-    },
+    env,
     timeout: 10000,
   });
   assert.equal(res.status, 0, `HUD ${scriptPath} failed: ${res.stderr}`);
@@ -295,25 +308,25 @@ test('antigravity hud: renders Tier 1-3 fields, /goal lifecycle + >512KB persist
     const out = runHud(AGY_HUD, payload, tmpHome);
     assert.doesNotMatch(out, /undefined/);
     const lines = out.split('\n');
-    assert.ok(lines.length >= 3, `Expected 2 header lines + subagent line, got:\n${out}`);
+    assert.ok(lines.length >= 4, `Expected 3 header lines + subagent line, got:\n${out}`);
     assert.match(lines[0], /● WORK/);
     assert.match(lines[0], /Orchestrator \(Neon\) \[Exec:4-hydrogen-medium\]|Orchestrator \(Neon\) \[Exec:hydrogen-medium\]/);
     assert.match(lines[0], /auto/);
     assert.match(lines[0], /🔒SBX/);
     assert.match(lines[0], /VIM:NORMAL/);
     assert.match(lines[0], /…\/workspace\/my-cool-repo/);
-    assert.match(lines[0], /🎯 GOAL .* #1/);
-    assert.match(lines[0], /RG:4-neon-high|RG:neon-high/);
     assert.match(lines[1], /32% \(400k\/1M\) 💾 75%/);
     assert.doesNotMatch(lines[1], />200k/);
     assert.match(lines[1], /~\$0\.42 \(sub:\$0\.05\)/);
     assert.match(lines[1], /5h:98%\/2h 7d:45%\/2d/);
-    assert.match(lines[1], /☑ 1\/3: Edit HUD script/);
-    assert.match(lines[1], /tasks:2/);
-    assert.match(lines[1], /📄3/);
-    assert.match(lines[1], /📥1/);
-    assert.match(lines[1], /agents:1/);
-    assert.match(lines[2], /Codebase Explorer/);
+    assert.match(lines[2], /🎯 GOAL .* #1/);
+    assert.match(lines[2], /RG:4-neon-high|RG:neon-high/);
+    assert.match(lines[2], /☑ 1\/3: Edit HUD script/);
+    assert.match(lines[2], /tasks:2/);
+    assert.match(lines[2], /📄3/);
+    assert.match(lines[2], /📥1/);
+    assert.match(lines[2], /agents:1/);
+    assert.match(lines[3], /Codebase Explorer/);
 
     // Claude model selects 3p-* 5h + 7d quota buckets
     const out3p = runHud(AGY_HUD, { ...payload, model: { display_name: 'Claude Sonnet 5.5' }, subagents: [] }, tmpHome);
@@ -424,20 +437,20 @@ test('claude hud: renders Tier 1-3 fields (cost, lines, rate_limits, cache%, Tod
 
     const out = runHud(CLAUDE_HUD, payload, tmpHome);
     const lines = out.split('\n');
-    assert.equal(lines.length, 2);
+    assert.equal(lines.length, 3);
     assert.match(lines[0], /Claude Sonnet 4\.5/);
     assert.match(lines[0], /@reviewer/);
     assert.match(lines[0], /acceptEdits/);
     assert.match(lines[0], /style:concise/);
     assert.match(lines[0], /VIM:INSERT/);
     assert.match(lines[0], /…\/very-long-folder-name\/claude-demo-app/);
-    assert.match(lines[0], /🎯 RALPH #2\/5/);
-    assert.match(lines[0], /RG:opus/);
     assert.match(lines[1], /36% \(60k\/200k\) 💾 67%/);
     assert.doesNotMatch(lines[1], />200k/);
     assert.match(lines[1], /\$1\.25 \+42\/-7/);
     assert.match(lines[1], /5h:80% 7d:15%/);
-    assert.match(lines[1], /☑ 1\/3: Implementing HUD/);
+    assert.match(lines[2], /🎯 RALPH #2\/5/);
+    assert.match(lines[2], /RG:opus/);
+    assert.match(lines[2], /☑ 1\/3: Implementing HUD/);
   } finally {
     U.trash(tmpHome);
   }
@@ -471,13 +484,14 @@ test('hud display fixes: suppresses thinking when idle, uses consistent │, ren
     // New USER_EXPLICIT turn resets stale [Exec:hydrogen-high] to [Plan] even in accept-edits mode
     const outResetPlan = runHud(AGY_HUD, { ...basePayload, cycle_mode: 'accept-edits', agent_state: 'working' }, tmpHome);
     const resetLines = outResetPlan.split('\n');
+    assert.equal(resetLines.length, 3);
     assert.match(resetLines[0], /Orchestrator \(Neon\) \[Plan\]/);
     assert.doesNotMatch(resetLines[0], /hydrogen-high|Exec:/);
     assert.match(resetLines[1], /█░░░░░░░░░ 9%/);
-    assert.match(resetLines[1], /thinking/);
-    assert.doesNotMatch(resetLines[1], /agents:0/);
-    assert.doesNotMatch(resetLines[1], / \| /);
     assert.match(resetLines[1], / │ /);
+    assert.match(resetLines[2], /thinking/);
+    assert.doesNotMatch(resetLines[2], /agents:0/);
+    assert.doesNotMatch(outResetPlan, / \| /);
 
     // Once planning model responds in accept-edits mode, shows [Plan:neon-high] (NOT [Exec:neon-high])
     fs.appendFileSync(
@@ -528,10 +542,11 @@ test('hud display fixes: suppresses thinking when idle, uses consistent │, ren
       tmpHome,
     );
     const claudeLines = outClaudeLow.split('\n');
+    assert.equal(claudeLines.length, 3);
     assert.match(claudeLines[1], /█░░░░░░░░░ 8%/);
-    assert.doesNotMatch(claudeLines[1], /agents:0/);
-    assert.doesNotMatch(claudeLines[1], / \| /);
-    assert.match(claudeLines[1], / │ /);
+    assert.doesNotMatch(outClaudeLow, /agents:0/);
+    assert.doesNotMatch(outClaudeLow, / \| /);
+    assert.match(claudeLines[0], / │ /);
 
     const outClaudeZero = runHud(
       CLAUDE_HUD,
@@ -1275,6 +1290,185 @@ test('claude hud unfreezes req duration during Stop-hook continuation and update
     const secondDone = runHud(CLAUDE_HUD, { session_id: scrollSid, transcript_path: scrollPath, model: { display_name: 'Claude Opus 4.6' }, workspace: { current_dir: tmpHome } }, tmpHome);
     assert.match(secondDone, /req:1m\b/, `>512KB scrollover end_turn #2 must update req to 1m: ${secondDone}`);
     assert.doesNotMatch(secondDone, /req:10s/);
+  } finally {
+    U.trash(tmpHome);
+  }
+});
+
+test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refreshInterval config', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-account-host-'));
+  try {
+    const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    const claudeDir = path.join(tmpHome, '.claude');
+    fs.mkdirSync(agyDir, { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+
+    // 1) Antigravity HUD: email + plan_tier + custom host on line 1
+    const agyOut = runHud(
+      AGY_HUD,
+      {
+        agent_state: 'idle',
+        email: 'dev@example.com',
+        plan_tier: 'Pro',
+        base_url: 'http://192.168.1.68:20126/v1',
+        model: { display_name: 'Gemini 4 Neon (Medium)' },
+        workspace: { current_dir: tmpHome },
+        context_window: { used_percentage: 20, context_window_size: 1000000 },
+      },
+      tmpHome,
+    );
+    const agyLines = agyOut.split('\n');
+    assert.equal(agyLines.length, 3);
+    assert.match(agyLines[0], /👤 dev@example\.com \(Pro\)/);
+    assert.match(agyLines[0], /🌐 192\.168\.1\.68:20126/);
+
+    // Antigravity HUD: GCP project fallback works even when email is present (and custom baseUrl overrides GCP)
+    fs.writeFileSync(
+      path.join(agyDir, 'settings.json'),
+      JSON.stringify({ gcp: { projectId: 'my-gcp-proj' } }),
+    );
+    const agyGcpWithEmail = runHud(
+      AGY_HUD,
+      { email: 'dev@example.com', model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: tmpHome }, context_window: { used_percentage: 10 } },
+      tmpHome,
+    );
+    assert.match(agyGcpWithEmail.split('\n')[0], /👤 dev@example\.com/);
+    assert.match(agyGcpWithEmail.split('\n')[0], /🌐 gcp:my-gcp-proj/);
+
+    fs.writeFileSync(
+      path.join(agyDir, 'settings.json'),
+      JSON.stringify({ gcp: { projectId: 'my-gcp-proj' }, customModelsConfig: { baseUrl: '   ', endpoint: 'https://proxy.internal:8443/v1' } }),
+    );
+    const agyFallback = runHud(
+      AGY_HUD,
+      { model: { display_name: 'Gemini 4 Neon' }, workspace: { current_dir: tmpHome }, context_window: { used_percentage: 10 } },
+      tmpHome,
+    );
+    assert.match(agyFallback.split('\n')[0], /🌐 proxy\.internal:8443/);
+
+    // Antigravity HUD: legacy two-line layout + showAccount: false
+    fs.writeFileSync(path.join(agyDir, 'hud-config.json'), JSON.stringify({ layout: 'two-line', showAccount: false }));
+    const agyTwoLine = runHud(
+      AGY_HUD,
+      {
+        email: 'hidden@example.com',
+        model: { display_name: 'Gemini 4 Neon' },
+        workspace: { current_dir: tmpHome },
+        context_window: { used_percentage: 15 },
+      },
+      tmpHome,
+    );
+    assert.equal(agyTwoLine.split('\n').length, 2);
+    assert.doesNotMatch(agyTwoLine, /hidden@example\.com|my-gcp-proj|proxy\.internal/);
+
+    // 2) Claude Code HUD: ANTHROPIC_BASE_URL from settings.json + OAuth email from ~/.claude.json
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://192.168.1.68:20126/v1' } }),
+    );
+    fs.writeFileSync(
+      path.join(tmpHome, '.claude.json'),
+      JSON.stringify({ oauthAccount: { emailAddress: 'thanh@company.com', displayName: 'Thanh', subscriptionType: 'Max' } }),
+    );
+    fs.writeFileSync(
+      path.join(claudeDir, 'review-gate.json'),
+      JSON.stringify({ enabled: true, model: 'claude-opus-4-6' }),
+    );
+    const claudeOut = runHud(
+      CLAUDE_HUD,
+      {
+        agent_state: 'working',
+        model: { display_name: 'Claude Sonnet 5' },
+        workspace: { current_dir: tmpHome },
+        context_window: { remaining_percentage: 80 },
+      },
+      tmpHome,
+    );
+    const claudeLines = claudeOut.split('\n');
+    assert.equal(claudeLines.length, 3);
+    assert.match(claudeLines[0], /● WORK/);
+    assert.match(claudeLines[0], /👤 thanh@company\.com \(Max\)/);
+    assert.match(claudeLines[0], /🌐 192\.168\.1\.68:20126/);
+    assert.match(claudeLines[2], /RG:opus-4-6/);
+
+    // Claude Code HUD: unexpanded placeholder __AI_BASE_URL__ is ignored; Bedrock env renders bedrock host
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: '__AI_BASE_URL__' } }),
+    );
+    const claudeBedrock = runHud(
+      CLAUDE_HUD,
+      {
+        model: { display_name: 'Claude Sonnet 5' },
+        workspace: { current_dir: tmpHome },
+        context_window: { remaining_percentage: 80 },
+      },
+      tmpHome,
+      { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'us-east-1' },
+    );
+    assert.doesNotMatch(claudeBedrock, /__AI_BASE_URL__/);
+    assert.match(claudeBedrock.split('\n')[0], /🌐 bedrock:us-east-1/);
+
+    // Claude Code HUD: placeholder in env falls back cleanly to valid settings.json URL; custom CLAUDE_CONFIG_DIR does not leak default ~/.claude.json
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://192.168.1.68:20126/v1' } }),
+    );
+    const claudePlaceholderFallback = runHud(
+      CLAUDE_HUD,
+      {
+        model: { display_name: 'Claude Sonnet 5' },
+        workspace: { current_dir: tmpHome },
+        context_window: { remaining_percentage: 80 },
+      },
+      tmpHome,
+      { ANTHROPIC_BASE_URL: '__AI_BASE_URL__' },
+    );
+    assert.match(claudePlaceholderFallback.split('\n')[0], /🌐 192\.168\.1\.68:20126/);
+
+    const customClaudeDir = path.join(tmpHome, '.claude-work');
+    fs.mkdirSync(customClaudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(customClaudeDir, 'settings.json'),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://work-proxy.local/v1' } }),
+    );
+    const claudeCustomProfile = runHud(
+      CLAUDE_HUD,
+      {
+        model: { display_name: 'Claude Sonnet 5' },
+        workspace: { current_dir: tmpHome },
+        context_window: { remaining_percentage: 80 },
+      },
+      tmpHome,
+      { CLAUDE_CONFIG_DIR: customClaudeDir },
+    );
+    assert.match(claudeCustomProfile.split('\n')[0], /🌐 work-proxy\.local/);
+    assert.doesNotMatch(claudeCustomProfile, /thanh@company\.com/);
+
+    // Claude Code HUD: two-line layout + showAccount: false hides both account and valid host
+    fs.writeFileSync(
+      path.join(claudeDir, 'settings.json'),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'http://192.168.1.68:20126/v1' } }),
+    );
+    fs.writeFileSync(path.join(claudeDir, 'hud-config.json'), JSON.stringify({ layout: 'two-line', showAccount: false }));
+    const claudeTwoLine = runHud(
+      CLAUDE_HUD,
+      {
+        model: { display_name: 'Claude Sonnet 5' },
+        workspace: { current_dir: tmpHome },
+        context_window: { remaining_percentage: 80 },
+      },
+      tmpHome,
+    );
+    assert.equal(claudeTwoLine.split('\n').length, 2);
+    assert.match(claudeTwoLine.split('\n')[0], /RG:opus-4-6/);
+    assert.doesNotMatch(claudeTwoLine, /thanh@company\.com|192\.168\.1\.68/);
+
+    // 3) Claude settings template configures 5s auto-refreshInterval
+    const claudeSettingsTpl = JSON.parse(
+      fs.readFileSync(path.join(ROOT, 'templates', 'claude', 'settings.json'), 'utf8'),
+    );
+    assert.equal(claudeSettingsTpl?.statusLine?.refreshInterval, 5);
   } finally {
     U.trash(tmpHome);
   }
