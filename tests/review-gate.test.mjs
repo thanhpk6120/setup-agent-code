@@ -34,10 +34,14 @@ function isolatedRunEnv(dir, extraEnv = {}) {
     'OPENCODE_CONFIG_DIR',
     'OPENCODE_CONFIG_CONTENT',
     'CODEX_HOME',
-    'CLAUDE_CONFIG_DIR'
+    'CLAUDE_CONFIG_DIR',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'ANTIGRAVITY_CONVERSATION_ID'
   ]);
   for (const [k, v] of Object.entries(process.env)) {
-    if (k.startsWith('REVIEW_GATE_') || blocked.has(k)) continue;
+    const upper = k.toUpperCase();
+    if (upper.startsWith('REVIEW_GATE_') || blocked.has(upper)) continue;
     env[k] = v;
   }
   const tmpSub = path.join(dir, 'tmp');
@@ -4496,4 +4500,91 @@ test('antigravity runner strips ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKE
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('antigravity orphan ledger sweeps dead-PID review sessions while preserving live-PID entries and pickerGrouping placeholder is configured', () => {
+  const agySettingsTpl = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'templates', 'antigravity', 'settings.json'), 'utf8')
+  );
+  assert.equal(agySettingsTpl.pickerGrouping, '__AGY_PICKER_GROUPING__');
+
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const a = 1;\n');
+  const cfg = path.join(dir, 'agy.json');
+  fs.writeFileSync(cfg, JSON.stringify({ enabled: true, model: 'gemini-4-neon-high', sessionPersistence: 'none' }));
+
+  const deadOrphanId = '22222222-2222-4222-8222-222222222222';
+  const poisonOrphanId = '55555555-5555-4555-8555-555555555555';
+  const liveOtherId = '33333333-3333-4333-8333-333333333333';
+  const currentChildId = '44444444-4444-4444-8444-444444444444';
+  const ledgerPath = path.join(dir, 'orphan-ledger.json');
+  fs.writeFileSync(ledgerPath, JSON.stringify({
+    [deadOrphanId]: { pid: 99999999, createdAt: Date.now() - 60_000 },
+    [poisonOrphanId]: { pid: 99999998, createdAt: Date.now() - 60_000 },
+    [liveOtherId]: { pid: process.pid, createdAt: Date.now() - 5_000 }
+  }));
+
+  const callLog = path.join(dir, 'calls.jsonl');
+  const mockScript = path.join(dir, 'mock-agy-orphan.mjs');
+  fs.writeFileSync(mockScript, [
+    'import fs from "node:fs";',
+    `fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");`,
+    'if (process.argv.includes("conversations")) {',
+    '  if (process.env.MOCK_CLEAN_FAIL === "1") process.exit(1);',
+    `  if (process.env.MOCK_POISON === "1" && process.argv.includes(${JSON.stringify(poisonOrphanId)})) process.exit(1);`,
+    '  process.exit(0);',
+    '}',
+    `console.log(JSON.stringify({ event: "init", conversation_id: ${JSON.stringify(currentChildId)}, init: { model: "gemini-4-neon-high" } }));`,
+    `console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "OK — no issues", conversation_id: ${JSON.stringify(currentChildId)} } }));`
+  ].join('\n'));
+  const shim = path.join(dir, process.platform === 'win32' ? 'mock-orp.cmd' : 'mock-orp.sh');
+  if (process.platform === 'win32') fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`);
+  else { fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`); fs.chmodSync(shim, 0o755); }
+
+  // Pass 1: cleanup fails -> currentChildId must be persisted to ledger and deadOrphanId/liveOtherId retained
+  const resFailClean = spawnSync(process.execPath, [HOOK, '--run', '--cwd', repoDir, '--files', 'a.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, {
+      REVIEW_GATE_CONFIG: cfg,
+      REVIEW_GATE_AGY_BIN: shim,
+      REVIEW_GATE_CLEAN_SESSIONS: '1',
+      REVIEW_GATE_ORPHAN_LEDGER: ledgerPath,
+      MOCK_CLEAN_FAIL: '1'
+    })
+  });
+  assert.equal(resFailClean.status, 0, resFailClean.stderr);
+  const afterFailLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  assert.ok(afterFailLedger[currentChildId], 'currentChildId must be persisted in orphan ledger when cleanup fails');
+  assert.ok(afterFailLedger[deadOrphanId], 'deadOrphanId must remain in orphan ledger when cleanup fails');
+  assert.ok(afterFailLedger[liveOtherId], 'liveOtherId must remain in orphan ledger');
+
+  // Pass 2: poisonOrphanId fails batch -> fallback cleans currentChildId & deadOrphanId individually, retains poisonOrphanId & liveOtherId
+  fs.writeFileSync(callLog, '');
+  const res = spawnSync(process.execPath, [HOOK, '--run', '--cwd', repoDir, '--files', 'a.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, {
+      REVIEW_GATE_CONFIG: cfg,
+      REVIEW_GATE_AGY_BIN: shim,
+      REVIEW_GATE_CLEAN_SESSIONS: '1',
+      REVIEW_GATE_ORPHAN_LEDGER: ledgerPath,
+      MOCK_POISON: '1'
+    })
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), 'OK — no issues');
+
+  const calls = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const cleanCalls = calls.filter((argv) => argv[0] === 'conversations' && argv[1] === 'clean');
+  assert.ok(cleanCalls.length >= 2, `Expected batch + per-id fallback clean calls, got: ${JSON.stringify(calls)}`);
+  assert.ok(cleanCalls.some((c) => c.includes(currentChildId)), `Expected current child cleaned: ${JSON.stringify(cleanCalls)}`);
+  assert.ok(cleanCalls.some((c) => c.includes(deadOrphanId)), `Expected dead orphan cleaned: ${JSON.stringify(cleanCalls)}`);
+  assert.ok(!cleanCalls.some((c) => c.includes(liveOtherId)), `Live PID session must NOT be cleaned: ${JSON.stringify(cleanCalls)}`);
+
+  const remainingLedger = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  assert.equal(remainingLedger[currentChildId], undefined);
+  assert.equal(remainingLedger[deadOrphanId], undefined);
+  assert.ok(remainingLedger[poisonOrphanId], 'Failed poison orphan must remain in ledger');
+  assert.ok(remainingLedger[liveOtherId], 'Live PID entry must remain in ledger');
 });

@@ -1145,7 +1145,8 @@
           "placeholders": true,
           "preserveFromExisting": {
             "model": "AGY_MODEL",
-            "agentMode": "AGY_AGENT_MODE"
+            "agentMode": "AGY_AGENT_MODE",
+            "pickerGrouping": "AGY_PICKER_GROUPING"
           },
           "stripKeys": [
             "sandbox",

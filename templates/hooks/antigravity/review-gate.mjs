@@ -751,7 +751,7 @@ function parseReviewGateCliArgs(argv) {
   return out;
 }
 
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS|REVIEW_GATE_ORPHAN_LEDGER';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -2539,7 +2539,7 @@ function buildIsolatedAgyChildEnv(extra = {}) {
   return env;
 }
 
-function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model = '', agentName = '', heartbeatMs = resolveHeartbeatMs(), quiet = false, liveTracker = null, resumeConvId = '', initialTranscriptOffset = 0, accel }) {
+function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model = '', agentName = '', heartbeatMs = resolveHeartbeatMs(), quiet = false, liveTracker = null, resumeConvId = '', initialTranscriptOffset = 0, onConversationId = null, accel }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -2694,6 +2694,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
       const candidate = typeof rawConvId === 'string' ? rawConvId.trim() : '';
       if (!candidate || childConvId || !SAFE_CONVERSATION_ID_RE.test(candidate)) return;
       childConvId = candidate;
+      try { onConversationId?.(candidate); } catch {}
       if (resumeConvId && candidate === resumeConvId && Number.isFinite(initialTranscriptOffset) && initialTranscriptOffset > 0) {
         childTranscriptOffset = initialTranscriptOffset;
       }
@@ -3384,6 +3385,12 @@ async function runCliReview(opts) {
           liveTracker: passTracker,
           resumeConvId: convId,
           initialTranscriptOffset,
+          onConversationId: (cid) => {
+            if (cid && SAFE_CONVERSATION_ID_RE.test(cid) && !(convId && cid === convId) && !protectedConvIds.has(cid)) {
+              createdChildConvIds.add(cid);
+              if (effSessionPersistence !== 'keep') recordPendingAgyConversation(cid);
+            }
+          },
           accel
         });
       };
@@ -3391,6 +3398,7 @@ async function runCliReview(opts) {
           const cid = String(r?.conversationId || '').trim();
           if (cid && SAFE_CONVERSATION_ID_RE.test(cid) && !(resumedFromId && cid === resumedFromId) && !protectedConvIds.has(cid)) {
             createdChildConvIds.add(cid);
+            if (effSessionPersistence !== 'keep') recordPendingAgyConversation(cid);
           }
           return r;
         };
@@ -3648,7 +3656,10 @@ async function runCliReview(opts) {
       });
     }
     if (!failed && wantContinue && useCache && !hasUnreadableSnapshot && !shardPlan.enabled && res.conversationId) {
-      createdChildConvIds.delete(String(res.conversationId).trim());
+      const keptId = String(res.conversationId).trim();
+      protectedConvIds.add(keptId);
+      createdChildConvIds.delete(keptId);
+      clearPendingAgyConversations([keptId]);
     }
     const fallbackErrText = [res.parsedError, hasAgyStderrError ? res.stderr : '', res.error?.message].filter(Boolean).join('\n').trim();
     writePendingReviewReport({
@@ -3692,12 +3703,17 @@ async function runCliReview(opts) {
       ? (res.status ?? 1)
       : ((res.parsedError || hasAgyStderrError || emptyOutput) ? 1 : 0);
   } finally {
-    await cleanupEphemeralAgyConversations([...createdChildConvIds], {
+    const orphanConvIds = effSessionPersistence !== 'keep'
+      ? collectDeadOrphanAgyConversations(protectedConvIds)
+      : [];
+    const allCleanupIds = [...new Set([...createdChildConvIds, ...orphanConvIds])];
+    const cleanedIds = await cleanupEphemeralAgyConversations(allCleanupIds, {
       mode: effSessionPersistence,
       target,
       protectedConvIds,
       quiet
     });
+    if (cleanedIds.length > 0) clearPendingAgyConversations(cleanedIds);
   }
   }
   } finally {
@@ -3750,21 +3766,105 @@ function formatShellFileArg(filePath) {
   return `"${filePath.replace(/"/g, '\\"')}"`;
 }
 
+const ORPHAN_LEDGER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_ORPHAN_SWEEP_PER_RUN = 40;
+const CLI_CLEANUP_BUDGET_MS = 25_000;
+
+function getOrphanLedgerPath() {
+  const override = String(process.env.REVIEW_GATE_ORPHAN_LEDGER || '').trim();
+  if (override) return path.resolve(override);
+  const uidSuffix = (process.platform !== 'win32' && typeof process.getuid === 'function')
+    ? `-${process.getuid()}`
+    : '';
+  return path.join(os.tmpdir(), `agy-review-gate-orphans${uidSuffix}.json`);
+}
+
+function readOrphanLedger() {
+  const ledgerPath = getOrphanLedgerPath();
+  try {
+    if (!isOwnedRegularFile(ledgerPath)) return {};
+    const st = fs.lstatSync(ledgerPath);
+    if (st.size > 512 * 1024) return {};
+    const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+function writeOrphanLedger(entries) {
+  const ledgerPath = getOrphanLedgerPath();
+  try {
+    const now = Date.now();
+    const pruned = {};
+    for (const [id, meta] of Object.entries(entries || {})) {
+      if (!SAFE_CONVERSATION_ID_RE.test(id) || !meta || typeof meta !== 'object') continue;
+      const createdAt = Number(meta.createdAt) || 0;
+      if (createdAt > 0 && now - createdAt > ORPHAN_LEDGER_TTL_MS) continue;
+      pruned[id] = { pid: Number(meta.pid) || 0, createdAt: createdAt || now };
+    }
+    const res = writeLiveFileAtomic(ledgerPath, JSON.stringify(pruned));
+    if (res?.failedTmpPath) trashFileSafe(res.failedTmpPath);
+  } catch {
+    // Best-effort ledger persistence.
+  }
+}
+
+function recordPendingAgyConversation(convId) {
+  const id = String(convId || '').trim();
+  if (!SAFE_CONVERSATION_ID_RE.test(id)) return;
+  const entries = readOrphanLedger();
+  entries[id] = { pid: process.pid, createdAt: Date.now() };
+  writeOrphanLedger(entries);
+}
+
+function collectDeadOrphanAgyConversations(protectedConvIds = new Set()) {
+  const entries = readOrphanLedger();
+  const dead = [];
+  for (const [id, meta] of Object.entries(entries)) {
+    if (!SAFE_CONVERSATION_ID_RE.test(id) || protectedConvIds.has(id)) continue;
+    const pid = Number(meta?.pid) || 0;
+    if (pid === process.pid || !isPidAlive(pid)) {
+      dead.push(id);
+      if (dead.length >= MAX_ORPHAN_SWEEP_PER_RUN) break;
+    }
+  }
+  return dead;
+}
+
+function clearPendingAgyConversations(convIds) {
+  if (!Array.isArray(convIds) || convIds.length === 0) return;
+  const toDrop = new Set(convIds.map((id) => String(id || '').trim()).filter(Boolean));
+  if (toDrop.size === 0) return;
+  const entries = readOrphanLedger();
+  let changed = false;
+  for (const id of toDrop) {
+    if (Object.prototype.hasOwnProperty.call(entries, id)) {
+      delete entries[id];
+      changed = true;
+    }
+  }
+  if (changed) writeOrphanLedger(entries);
+}
+
 async function cleanupEphemeralAgyConversations(convIds, { mode = 'none', target = null, protectedConvIds = new Set(), quiet = true } = {}) {
-  if (mode === 'keep' || !Array.isArray(convIds) || convIds.length === 0) return;
+  if (mode === 'keep' || !Array.isArray(convIds) || convIds.length === 0) return [];
   const targets = [...new Set(convIds.map((id) => String(id || '').trim()).filter((id) => SAFE_CONVERSATION_ID_RE.test(id) && !protectedConvIds.has(id)))];
-  if (targets.length === 0) return;
+  if (targets.length === 0) return [];
 
   const lsAddr = String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
   const csrfToken = String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
   const remainingForCli = [];
+  const cleaned = new Set();
 
   if (lsAddr && csrfToken && typeof fetch === 'function') {
     const lsBase = (/^https?:\/\//i.test(lsAddr) ? lsAddr : `http://${lsAddr}`).replace(/\/+$/, '');
     const endpoint = mode === 'archive'
       ? `${lsBase}/product.v1.ConversationService/UpdateConversation`
       : `${lsBase}/product.v1.ConversationService/DeleteConversation`;
-    for (const id of targets) {
+    for (let i = 0; i < targets.length; i++) {
+      const id = targets[i];
       try {
         const body = mode === 'archive'
           ? { conversationId: id, annotations: { archived: true } }
@@ -3779,9 +3879,17 @@ async function cleanupEphemeralAgyConversations(convIds, { mode = 'none', target
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(3000)
         });
-        if (!resp.ok && mode === 'none') remainingForCli.push(id);
+        if (resp.ok || (mode === 'archive' && resp.status === 404)) {
+          cleaned.add(id);
+        } else if (resp.status === 401 || resp.status === 403) {
+          if (mode === 'none') remainingForCli.push(...targets.slice(i));
+          break;
+        } else if (mode === 'none') {
+          remainingForCli.push(id);
+        }
       } catch {
-        if (mode === 'none') remainingForCli.push(id);
+        if (mode === 'none') remainingForCli.push(...targets.slice(i));
+        break;
       }
     }
   } else if (mode === 'none') {
@@ -3792,27 +3900,82 @@ async function cleanupEphemeralAgyConversations(convIds, { mode = 'none', target
     const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const forceClean = process.env.REVIEW_GATE_CLEAN_SESSIONS === '1' || process.env.REVIEW_GATE_CLEAN_SESSIONS === 'true';
     const brainRoot = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
-    const cliTargets = remainingForCli.filter((id) => {
-      if (!UUID_RE.test(id) && !forceClean) return false;
-      if (forceClean || lsAddr) return true;
-      try { return fs.existsSync(path.join(brainRoot, id)); } catch { return false; }
-    });
-    if (cliTargets.length > 0) {
+    const cliTargets = [];
+    for (const id of remainingForCli) {
+      if (!UUID_RE.test(id) && !forceClean) {
+        cleaned.add(id);
+        continue;
+      }
+      let existsOnDisk = false;
+      try { existsOnDisk = fs.existsSync(path.join(brainRoot, id)); } catch { existsOnDisk = false; }
+      if (forceClean || lsAddr || existsOnDisk) {
+        cliTargets.push(id);
+      } else {
+        // Already absent on disk; safe to drop from orphan ledger.
+        cleaned.add(id);
+      }
+    }
+    const runCleanBatch = (ids) => {
+      const launch = buildAgyLaunch(target, ['conversations', 'clean', '--yes', ...ids]);
+      execFileSync(launch.cmd, launch.args, {
+        env: buildIsolatedAgyChildEnv(),
+        encoding: 'utf8',
+        timeout: 15_000,
+        stdio: ['ignore', 'ignore', 'ignore'],
+        windowsHide: true,
+        windowsVerbatimArguments: launch.verbatim
+      });
+    };
+    const BATCH_SIZE = 20;
+    const cliDeadline = Date.now() + CLI_CLEANUP_BUDGET_MS;
+    let abortCli = false;
+    for (let i = 0; i < cliTargets.length && !abortCli; i += BATCH_SIZE) {
+      if (Date.now() >= cliDeadline) break;
+      const batch = cliTargets.slice(i, i + BATCH_SIZE);
       try {
-        const launch = buildAgyLaunch(target, ['conversations', 'clean', '--yes', ...cliTargets]);
-        execFileSync(launch.cmd, launch.args, {
-          env: buildIsolatedAgyChildEnv(),
-          encoding: 'utf8',
-          timeout: 10_000,
-          stdio: ['ignore', 'ignore', 'ignore'],
-          windowsHide: true,
-          windowsVerbatimArguments: launch.verbatim
-        });
+        runCleanBatch(batch);
+        for (const id of batch) cleaned.add(id);
       } catch (err) {
-        if (!quiet) process.stderr.write(`[Review Gate] Cleanup of ephemeral conversations skipped: ${err?.message || 'error'}\n`);
+        const fatal = err?.code === 'ENOENT' || err?.code === 'ETIMEDOUT';
+        if (fatal) {
+          if (!quiet) process.stderr.write(`[Review Gate] Cleanup of ephemeral conversations skipped: ${err?.message || 'error'}\n`);
+          break;
+        }
+        if (batch.length > 1) {
+          let batchCleaned = 0;
+          let consecutiveFailures = 0;
+          for (const id of batch) {
+            if (Date.now() >= cliDeadline) {
+              abortCli = true;
+              break;
+            }
+            try {
+              runCleanBatch([id]);
+              cleaned.add(id);
+              batchCleaned += 1;
+              consecutiveFailures = 0;
+            } catch (singleErr) {
+              consecutiveFailures += 1;
+              if (!quiet) process.stderr.write(`[Review Gate] Cleanup of ephemeral conversation ${id} skipped: ${singleErr?.message || 'error'}\n`);
+              if (
+                singleErr?.code === 'ENOENT'
+                || singleErr?.code === 'ETIMEDOUT'
+                || (consecutiveFailures >= 5 && batchCleaned === 0)
+              ) {
+                abortCli = true;
+                break;
+              }
+            }
+          }
+          if (batchCleaned === 0) abortCli = true;
+        } else if (!quiet) {
+          process.stderr.write(`[Review Gate] Cleanup of ephemeral conversations skipped: ${err?.message || 'error'}\n`);
+        }
       }
     }
   }
+
+  return [...cleaned];
 }
 
 async function runPreToolGuard() {

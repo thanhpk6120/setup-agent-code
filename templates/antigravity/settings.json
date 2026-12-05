@@ -6,5 +6,6 @@
     "enabled": true
   },
   "agentMode": "__AGY_AGENT_MODE__",
-  "artifactReviewPolicy": "always-proceed"
+  "artifactReviewPolicy": "always-proceed",
+  "pickerGrouping": "__AGY_PICKER_GROUPING__"
 }

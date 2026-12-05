@@ -998,6 +998,7 @@ function buildVars(c) {
     CONTEXT7_API_KEY: ctx.vars.CONTEXT7_API_KEY || '',
     AGY_MODEL: ctx.vars.AGY_MODEL || 'custom/claude-sonnet-5',
     AGY_AGENT_MODE: ctx.vars.AGY_AGENT_MODE || 'accept-edits',
+    AGY_PICKER_GROUPING: ctx.vars.AGY_PICKER_GROUPING || 'grouped',
     GITNEXUS_PATH: gitnexus ? gitnexus.spec.command === 'cmd' ? gitnexus.spec.args[1] : gitnexus.spec.command : 'gitnexus',
     CONTEXT7_PATH: context7 ? context7.spec.args[0] : '',
     CLOAKBROWSER_SCRIPT: cloak ? cloak.spec.args[0] : '',
