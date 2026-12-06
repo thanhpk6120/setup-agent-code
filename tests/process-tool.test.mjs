@@ -568,6 +568,10 @@ test('Direct CLI mode (--cli) supports search, outline, slice, check, and --stdi
   assert.equal(checkOk.status, 0, checkOk.stderr);
   assert.match(checkOk.stdout, /\[PASS\].*3 passed/);
 
+  const checkFull = runCli(['check', '--cwd', tmpDir, '--output-mode', 'full', 'node -e "console.log(\'FULL_ONLY_LINE\'); console.log(\'3 passed\')"']);
+  assert.equal(checkFull.status, 0, checkFull.stderr);
+  assert.match(checkFull.stdout, /FULL_ONLY_LINE/);
+
   const checkBad = runCli(['check', '--cwd', tmpDir, 'rm -rf ./nope']);
   assert.equal(checkBad.status, 1);
   assert.match(checkBad.stdout + checkBad.stderr, /xoa cung/i);
@@ -578,6 +582,15 @@ test('Direct CLI mode (--cli) supports search, outline, slice, check, and --stdi
   }));
   assert.equal(stdinRes.status, 0, stdinRes.stderr);
   assert.match(stdinRes.stdout, /demo\.js/);
+
+  // Literal JSON search pattern (with and without --) must not be swallowed as tool JSON args
+  fs.writeFileSync(path.join(tmpDir, 'json-lit.js'), 'const obj = {};\n');
+  const litWithDash = runCli(['search', '--cwd', tmpDir, '--', '{}']);
+  assert.equal(litWithDash.status, 0, litWithDash.stderr);
+  assert.match(litWithDash.stdout, /json-lit\.js/);
+  const litNoDash = runCli(['search', '--cwd', tmpDir, '{}']);
+  assert.equal(litNoDash.status, 0, litNoDash.stderr);
+  assert.match(litNoDash.stdout, /json-lit\.js/);
 
   // Positional brace-glob must NOT be mistakenly parsed as JSON
   const braceGlobRes = runCli(['search', '--cwd', tmpDir, '--type', 'glob', '{*.js,*.ts}']);

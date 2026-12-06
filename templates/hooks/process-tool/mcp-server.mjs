@@ -446,7 +446,7 @@ async function runCliMode(argv) {
       else if (a === '--pattern') { qPattern = val; hasSearchFlags = true; }
       else if (a === '--path') { qPath = val; hasSearchFlags = true; }
       else if (a === '--glob') { qGlob = val; hasSearchFlags = true; }
-      else if (a === '--output-mode') { qOutputMode = val; hasSearchFlags = true; }
+      else if (a === '--output-mode') { qOutputMode = val; if (toolName === 'proc_search') hasSearchFlags = true; }
       else if (a === '--max-results') { qMaxResults = Number(val); hasSearchFlags = true; }
       continue;
     }
@@ -488,12 +488,20 @@ async function runCliMode(argv) {
       return writeAndExit(process.stderr, 'CLI --json must be a plain object\n', 2);
     }
     args = parsed;
-  } else if (!hasSearchFlags && positional.length === 1 && positional[0].trim().startsWith('{')) {
+  } else if (!afterDoubleDash && !hasSearchFlags && positional.length === 1 && positional[0].trim().startsWith('{')) {
+    const reqKey = {
+      proc_search: 'queries',
+      proc_outline: 'paths',
+      proc_slice: 'slices',
+      proc_checks: 'commands'
+    }[toolName];
     try {
       const parsed = JSON.parse(positional[0]);
-      if (isPlainObject(parsed)) args = parsed;
+      if (isPlainObject(parsed) && reqKey && Object.prototype.hasOwnProperty.call(parsed, reqKey)) {
+        args = parsed;
+      }
     } catch {
-      // Not valid JSON (e.g. glob "{*.ts,*.py}" or shell block): fall through to positional handling
+      // Not a matching tool JSON payload (e.g. glob "{*.ts,*.py}" or literal "{}"): fall through to positional handling
     }
   }
 
@@ -522,6 +530,9 @@ async function runCliMode(argv) {
   if (cwd && !args.cwd) args.cwd = cwd;
   if (maxChars !== undefined && Number.isFinite(maxChars) && args.maxChars === undefined) {
     args.maxChars = maxChars;
+  }
+  if (toolName === 'proc_checks' && qOutputMode && args.outputMode === undefined) {
+    args.outputMode = qOutputMode;
   }
 
   try {
