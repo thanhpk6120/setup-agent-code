@@ -220,7 +220,8 @@ export function buildServerSpec(server, resolvers) {
     .replace(/<npm:([^>]+)>/g, (_, rel) => resolvers.npmPath(rel) || `<missing:${rel}>`)
     .replace(/<cloakbrowser>/g, resolvers.cloakbrowser)
     .replace(/<memorixWrapper>/g, resolvers.memorixWrapper || '')
-    .replace(/<jobMonitor>/g, resolvers.jobMonitor || '');
+    .replace(/<processTool>/g, resolvers.processTool || resolvers.jobMonitor || '')
+    .replace(/<jobMonitor>/g, resolvers.processTool || resolvers.jobMonitor || '');
 
   if (server.kind === 'gitnexus') {
     if (isWin) {
@@ -243,9 +244,9 @@ export function buildServerSpec(server, resolvers) {
   } else if (server.kind === 'cloakbrowser') {
     command = 'node';
     args = [resolvers.cloakbrowser];
-  } else if (server.kind === 'job-monitor') {
+  } else if (server.kind === 'process-tool' || server.kind === 'job-monitor') {
     command = 'node';
-    args = [resolvers.jobMonitor];
+    args = [resolvers.processTool || resolvers.jobMonitor];
   } else {
     args = args.map(substitute);
   }

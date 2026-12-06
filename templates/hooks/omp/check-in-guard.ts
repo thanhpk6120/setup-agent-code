@@ -1,6 +1,6 @@
 // @orca-managed-pi-extension
 // Check-in guard for OMP: never kills processes; blocks pure sleep-polling,
-// tracks running job-monitor jobs, and prompts once per job for check-in on agent_end.
+// tracks running process-tool jobs, and prompts once per job for check-in on agent_end.
 interface PiInstance {
   on(event: string, handler: (event: unknown, ctx?: unknown) => unknown): void;
   sendUserMessage?(text: string, opts?: { deliverAs?: string }): unknown;
@@ -8,11 +8,11 @@ interface PiInstance {
 
 const SHELL_TOOLS = new Set(['bash', 'shell', 'powershell', 'run_command', 'exec_command', 'shell_command']);
 const PURE_SLEEP_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?[smhd]?|start-sleep(?:\s+-(?:s|seconds|m|milliseconds))?\s+\d+|timeout\s+\/t\s+\d+(?:\s+\/nobreak)?)\s*$/i;
-const JOB_RUN_RE = /(?:^|[_:])job_run$/i;
-const JOB_CHECK_RE = /(?:^|[_:])(?:job_wait|job_status)$/i;
-const JOB_STOP_RE = /(?:^|[_:])job_stop$/i;
-const JOB_LIST_RE = /(?:^|[_:])job_list$/i;
-const JOB_ANY_RE = /(?:^|[_:])job_(?:run|wait|status|stop|list)$/i;
+const JOB_RUN_RE = /(?:^|[_:])(?:proc|job)_run$/i;
+const JOB_CHECK_RE = /(?:^|[_:])(?:proc|job)_(?:wait|status)$/i;
+const JOB_STOP_RE = /(?:^|[_:])(?:proc|job)_stop$/i;
+const JOB_LIST_RE = /(?:^|[_:])(?:proc|job)_list$/i;
+const JOB_ANY_RE = /(?:^|[_:])(?:proc|job)_(?:run|wait|status|stop|list)$/i;
 const NOT_FOUND_RE = /job not found/i;
 const GATE_FOLLOWUP_RE = /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i;
 
@@ -106,7 +106,7 @@ export default function (pi: PiInstance) {
     if (cmd && PURE_SLEEP_RE.test(cmd)) {
       return {
         block: true,
-        reason: '[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh! Hay dung MCP job-monitor (job_run / job_wait) de kiem tra theo chu ky ma khong kill tien trinh.'
+        reason: '[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh! Hay dung MCP process-tool (proc_run / proc_wait) de kiem tra theo chu ky ma khong kill tien trinh.'
       };
     }
   });
@@ -180,7 +180,7 @@ export default function (pi: PiInstance) {
     for (const id of unwarned) warnedJobs.add(id);
     if (typeof pi.sendUserMessage === 'function') {
       return pi.sendUserMessage(
-        `[CHECK-IN REQUIRED] Con job-monitor dang chay chua kiem tra (${unwarned.join(', ')}). Khong kill tien trinh, nhung hay goi job_wait / job_status de kiem tra truoc khi ket thuc turn.`,
+        `[CHECK-IN REQUIRED] Con process-tool dang chay chua kiem tra (${unwarned.join(', ')}). Khong kill tien trinh, nhung hay goi proc_wait / proc_status de kiem tra truoc khi ket thuc turn.`,
         { deliverAs: 'followUp' }
       );
     }

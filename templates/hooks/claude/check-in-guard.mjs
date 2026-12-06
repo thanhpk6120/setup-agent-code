@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Check-in guard for Claude Code (PreToolUse + PostToolUse + Stop).
 // Never kills processes; ensures background/monitored jobs always have an active check-in
-// and blocks pure sleep-polling commands in favor of MCP job-monitor (job_wait) or Monitor/CronCreate.
+// and blocks pure sleep-polling commands in favor of MCP process-tool (proc_wait) or Monitor/CronCreate.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,16 +11,16 @@ import process from 'node:process';
 const STATE_DIR = process.env.CHECKIN_GUARD_STATE_DIR || path.join(os.tmpdir(), 'agent-checkin-guard');
 const PURE_SLEEP_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?[smhd]?|start-sleep(?:\s+-(?:s|seconds|m|milliseconds))?\s+\d+|timeout\s+\/t\s+\d+(?:\s+\/nobreak)?)\s*$/i;
 const SHELL_TOOL_RE = /^(?:bash|powershell)$/i;
-const JOB_RUN_RE = /(?:^|[_:])job_run$/i;
-const JOB_CHECK_RE = /(?:^|[_:])(?:job_wait|job_status)$/i;
-const JOB_STOP_RE = /(?:^|[_:])job_stop$/i;
-const JOB_LIST_RE = /(?:^|[_:])job_list$/i;
+const JOB_RUN_RE = /(?:^|[_:])(?:proc|job)_run$/i;
+const JOB_CHECK_RE = /(?:^|[_:])(?:proc|job)_(?:wait|status)$/i;
+const JOB_STOP_RE = /(?:^|[_:])(?:proc|job)_stop$/i;
+const JOB_LIST_RE = /(?:^|[_:])(?:proc|job)_list$/i;
 const NATIVE_BG_CHECK_RE = /^(?:Monitor|CronCreate|ScheduleWakeup|TaskOutput|TaskStop)$/i;
 const NOT_FOUND_RE = /job not found/i;
 
 const SLEEP_POLL_REASON = [
   '[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh!',
-  'Hay dung MCP job-monitor (job_run / job_wait) hoac Monitor/CronCreate de kiem tra theo chu ky ma khong treo turn.'
+  'Hay dung MCP process-tool (proc_run / proc_wait) hoac Monitor/CronCreate de kiem tra theo chu ky ma khong treo turn.'
 ].join('\n');
 
 async function readStdin() {
@@ -271,7 +271,7 @@ if (eventName === 'Stop') {
   if (state.pendingBg.length > 0 || state.pendingJobs.length > 0) {
     const details = [
       state.pendingBg.length > 0 ? `${state.pendingBg.length} background shell task(s)` : '',
-      state.pendingJobs.length > 0 ? `job-monitor running: ${state.pendingJobs.join(', ')}` : ''
+      state.pendingJobs.length > 0 ? `process-tool running: ${state.pendingJobs.join(', ')}` : ''
     ].filter(Boolean).join('; ');
     // Clear warned items so stale entries never re-trigger in future turns
     state.pendingBg = [];
@@ -279,7 +279,7 @@ if (eventName === 'Stop') {
     saveState(statePath, state);
     stopBlock(
       `[CHECK-IN REQUIRED] Con tien trinh nen dang chay chua dat job kiem tra (${details}). ` +
-      'Khong kill tien trinh, nhung hay goi job_wait / job_status / Monitor / CronCreate de kiem tra hoac dat moc theo doi truoc khi ket thuc turn.'
+      'Khong kill tien trinh, nhung hay goi proc_wait / proc_status / Monitor / CronCreate de kiem tra hoac dat moc theo doi truoc khi ket thuc turn.'
     );
   }
   stopAllow();

@@ -66,7 +66,8 @@ const READONLY_MCP_EXACT_TOOLS_BY_SERVER = Object.freeze({
     'memorix_search_reasoning', 'memorix_timeline', 'memorix_detail',
     'memorix_session_context'
   ]),
-  exa: new Set(['web_search_exa', 'get_code_context_exa'])
+  exa: new Set(['web_search_exa', 'get_code_context_exa']),
+  'process-tool': new Set(['proc_search', 'proc_outline'])
 });
 
 const MEMORIX_KNOWLEDGE_READONLY_ACTIONS = new Set([
@@ -106,7 +107,9 @@ const KNOWN_MCP_SERVERS_PREFIXES = [
   'gitnexus',
   'context7',
   'memorix',
-  'exa'
+  'exa',
+  'process-tool',
+  'process_tool'
 ];
 
 export function resolveStallTimeoutMs(hardTimeoutMs = 0) {
@@ -1548,6 +1551,9 @@ export function isReadOnlyMcpTool(rawToolName, rawArgs = null, mcpPolicy = DEFAU
   if (!tool) return false;
   const canonServer = canonicalizeMcpServerKey(parsed.server);
   const serverExact = READONLY_MCP_EXACT_TOOLS_BY_SERVER[canonServer];
+  if (canonServer === 'process-tool') {
+    return Boolean(serverExact && serverExact.has(tool));
+  }
   if (canonServer === 'memorix') {
     const memorixTool = tool.startsWith('memorix_') ? tool : `memorix_${tool}`;
     if (serverExact && serverExact.has(memorixTool)) return true;

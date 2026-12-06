@@ -137,6 +137,16 @@
           "register": null
         },
         {
+          "template": "hooks/omp/workspace-snapshot.ts",
+          "dest": "<ompExt>/workspace-snapshot.ts",
+          "register": null
+        },
+        {
+          "template": "hooks/common/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot-core.mjs",
+          "register": null
+        },
+        {
           "whenMcp": "memorix",
           "template": "hooks/omp/memorix-gate.ts",
           "dest": "<ompExt>/memorix-gate.ts",
@@ -160,6 +170,8 @@
           "<dir>/review-prompt.md",
           "<ompExt>/review-gate.ts",
           "<ompExt>/check-in-guard.ts",
+          "<ompExt>/workspace-snapshot.ts",
+          "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
@@ -303,7 +315,7 @@
           "register": {
             "file": "<dir>/settings.json",
             "event": "PostToolUse",
-            "matcher": "Bash|PowerShell|.*job_.*|CronCreate|Monitor|TaskOutput|TaskStop|ScheduleWakeup",
+            "matcher": "Bash|PowerShell|.*(?:proc|job)_(?:run|wait|status|stop|list)|CronCreate|Monitor|TaskOutput|TaskStop|ScheduleWakeup",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
             "timeout": 5
@@ -319,6 +331,23 @@
             "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
             "timeout": 5
           }
+        },
+        {
+          "template": "hooks/claude/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "SessionStart",
+            "matcher": "startup|resume",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/workspace-snapshot.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/common/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot-core.mjs",
+          "register": null
         },
         {
           "template": "hooks/claude/review-gate.mjs",
@@ -457,6 +486,8 @@
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/hooks/check-in-guard.mjs",
+          "<dir>/hooks/workspace-snapshot.mjs",
+          "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
@@ -599,6 +630,14 @@
           "dest": "<dir>/hooks/review-gate-accel.mjs"
         },
         {
+          "template": "hooks/opencode/workspace-snapshot.js",
+          "dest": "<dir>/plugins/workspace-snapshot.js"
+        },
+        {
+          "template": "hooks/common/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot-core.mjs"
+        },
+        {
           "whenMcp": "memorix",
           "template": "hooks/opencode/memorix-gate.js",
           "dest": "<dir>/plugins/memorix-gate.js"
@@ -622,6 +661,8 @@
           "<dir>/plugins/review-gate.js",
           "<dir>/hooks/review-gate-run.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/plugins/workspace-snapshot.js",
+          "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ],
         "forbiddenAbsent": [
@@ -757,7 +798,7 @@
           "register": {
             "file": "<dir>/hooks.json",
             "event": "PostToolUse",
-            "matcher": ".*job_.*",
+            "matcher": ".*(?:proc|job)_(?:run|wait|status|stop|list)",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
             "timeout": 5
@@ -773,6 +814,23 @@
             "command": "node \"<dirPath>/hooks/check-in-guard.mjs\"",
             "timeout": 5
           }
+        },
+        {
+          "template": "hooks/codex/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "SessionStart",
+            "matcher": "startup|resume",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/workspace-snapshot.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/common/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot-core.mjs",
+          "register": null
         },
         {
           "template": "hooks/codex/review-gate.mjs",
@@ -882,6 +940,8 @@
           "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/workspace-snapshot.mjs",
+          "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/hooks.json",
           "<dir>/skills/advisor/SKILL.md"
         ],
@@ -1212,6 +1272,23 @@
           }
         },
         {
+          "template": "hooks/antigravity/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot.mjs",
+          "register": {
+            "file": "<geminiConfig>/hooks.json",
+            "name": "workspace-snapshot",
+            "shape": "antigravity",
+            "event": "PreInvocation",
+            "command": "node \"<dirPath>/hooks/workspace-snapshot.mjs\"",
+            "timeout": 5
+          }
+        },
+        {
+          "template": "hooks/common/workspace-snapshot.mjs",
+          "dest": "<dir>/hooks/workspace-snapshot-core.mjs",
+          "register": null
+        },
+        {
           "template": "hooks/antigravity/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
@@ -1377,6 +1454,8 @@
           "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/workspace-snapshot.mjs",
+          "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/hud/hud.mjs"
         ],
         "forbiddenAbsent": [

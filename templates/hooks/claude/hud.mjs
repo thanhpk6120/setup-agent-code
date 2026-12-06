@@ -382,7 +382,7 @@ function classifyJobMonitorTool(toolName, rawInput) {
   let effectiveArgs = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? rawInput : {};
   if (toolName === "call_mcp_tool") {
     const server = String(effectiveArgs.ServerName || "").trim().toLowerCase();
-    if (server !== "job-monitor") return null;
+    if (server !== "process-tool" && server !== "job-monitor") return null;
     effectiveName = String(effectiveArgs.ToolName || "").trim();
     const inner = effectiveArgs.Arguments;
     if (inner && typeof inner === "object" && !Array.isArray(inner)) {
@@ -398,7 +398,7 @@ function classifyJobMonitorTool(toolName, rawInput) {
       effectiveArgs = {};
     }
   }
-  const m = String(effectiveName || "").match(/(?:^|__|_|\/|:)job_(run|wait|status|stop|list)$/i);
+  const m = String(effectiveName || "").match(/(?:^|__|_|\/|:)(?:proc|job)_(run|wait|status|stop|list)$/i);
   if (!m) return null;
   const action = m[1].toLowerCase();
   const kind = action === "run" ? "run" : (action === "list" ? "list" : "track");
@@ -1803,7 +1803,7 @@ function readJobMonitorJobs(workspacePath, sessionScope = null) {
   const scopedJobIds = sessionScope?.jobIds instanceof Set ? sessionScope.jobIds : null;
   const scopedInFlightRuns = Array.isArray(sessionScope?.inFlightJobRuns) ? sessionScope.inFlightJobRuns : [];
 
-  const jobsDir = (process.env.JOB_MONITOR_DIR || "").trim() || join(tmpdir(), "agent-job-monitor");
+  const jobsDir = (process.env.PROCESS_TOOL_DIR || process.env.JOB_MONITOR_DIR || "").trim() || join(tmpdir(), "agent-process-tool");
   let files;
   try {
     files = readdirSync(jobsDir).filter((f) => f.endsWith(".meta.json"));

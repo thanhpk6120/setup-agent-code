@@ -413,10 +413,11 @@ const PHASE_IMPL = {
 
   P6: async (c) => {
     if (ctx.opts['skip-install']) { U.log.skip('skip-install: bo qua cai MCP'); return; }
-    const jobMonitorFile = path.join(ctx.home, 'mcp-servers', 'job-monitor', 'mcp-server.mjs');
+    const processToolFile = path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs');
     const resolveFile = (value) => String(value)
       .replace(/<npm:([^>]+)>/g, (_, rel) => U.resolveNpmPath(rel))
-      .replace(/<jobMonitor>/g, jobMonitorFile);
+      .replace(/<processTool>/g, processToolFile)
+      .replace(/<jobMonitor>/g, processToolFile);
     for (const id of ctx.selectedMcp) {
       const server = ctx.manifests.mcp.servers.find((s) => s.id === id);
       if (!server) continue;
@@ -431,10 +432,10 @@ const PHASE_IMPL = {
         c.rows.push(V.result(`install:${id}`, ok ? 'PASS' : 'FAIL', ok ? 'da cai' : 'copy/npm install that bai'));
         continue;
       }
-      if (id === 'job-monitor') {
-        const ok = installJobMonitor();
+      if (id === 'process-tool') {
+        const ok = installProcessTool();
         if (!ok) ctx.blockedMcp.add(id);
-        c.rows.push(V.result(`install:${id}`, ok ? 'PASS' : 'FAIL', ok ? jobMonitorFile : 'khong copy duoc job-monitor'));
+        c.rows.push(V.result(`install:${id}`, ok ? 'PASS' : 'FAIL', ok ? processToolFile : 'khong copy duoc process-tool'));
         continue;
       }
       if (id === 'memorix') installMemorixWrapper();
@@ -826,10 +827,11 @@ const PHASE_IMPL = {
       }
     }
     // Version pin check (e.g. mcp-atlassian==0.23.1) even when the MCP was already installed.
-    const jobMonitorFile = `${ctx.home || ''}/mcp-servers/job-monitor/mcp-server.mjs`;
+    const processToolFile = `${ctx.home || ''}/mcp-servers/process-tool/mcp-server.mjs`;
     const resolveFile = (value) => String(value)
       .replace(/<npm:([^>]+)>/g, (_, rel) => U.resolveNpmPath(rel))
-      .replace(/<jobMonitor>/g, jobMonitorFile);
+      .replace(/<processTool>/g, processToolFile)
+      .replace(/<jobMonitor>/g, processToolFile);
     const serversForVerify = isDoctor
       ? (ctx.manifests?.mcp?.servers || []).filter((server) => activeMcp.includes(server.id)).map((server) => ({ id: server.id, server }))
       : (c.tokens.servers || buildSelectedSpecs(c));
@@ -986,7 +988,7 @@ function buildVars(c) {
   const gitnexus = servers.find((s) => s.id === 'gitnexus');
   const context7 = servers.find((s) => s.id === 'context7');
   const cloak = servers.find((s) => s.id === 'cloakbrowser');
-  const jobMonitor = servers.find((s) => s.id === 'job-monitor');
+  const processTool = servers.find((s) => s.id === 'process-tool');
   return {
     ...ctx.vars,
     AI_BASE_URL: ctx.vars.AI_BASE_URL || 'http://localhost:20128/v1',
@@ -1002,7 +1004,8 @@ function buildVars(c) {
     GITNEXUS_PATH: gitnexus ? gitnexus.spec.command === 'cmd' ? gitnexus.spec.args[1] : gitnexus.spec.command : 'gitnexus',
     CONTEXT7_PATH: context7 ? context7.spec.args[0] : '',
     CLOAKBROWSER_SCRIPT: cloak ? cloak.spec.args[0] : '',
-    JOB_MONITOR_SCRIPT: jobMonitor ? jobMonitor.spec.args[0] : '',
+    PROCESS_TOOL_SCRIPT: processTool ? processTool.spec.args[0] : '',
+    JOB_MONITOR_SCRIPT: processTool ? processTool.spec.args[0] : '',
     OMP_EXT_DIR: c.paths.extra.ompExt || '',
     CLAUDE_DIR: c.paths.dir,
     CLAUDE_HUD_PATH: path.join(c.paths.dir, 'hud', 'hud.mjs').split(path.sep).join('/'),
@@ -1052,15 +1055,16 @@ function buildSelectedSpecs(c) {
   if (ctx.selectedMcp.has('memorix') && !ctx.blockedMcp.has('memorix') && ctx.mode === 'install') {
     installMemorixWrapper();
   }
-  if (ctx.selectedMcp.has('job-monitor') && !ctx.blockedMcp.has('job-monitor') && ctx.mode === 'install') {
-    installJobMonitor();
+  if (ctx.selectedMcp.has('process-tool') && !ctx.blockedMcp.has('process-tool') && ctx.mode === 'install') {
+    installProcessTool();
   }
   const resolvers = {
     bin: (name) => U.resolveStableBin?.(name) ?? U.which(name),
     npmPath: (rel) => U.resolveNpmPath(rel),
     cloakbrowser: path.join(ctx.home, 'mcp-servers', 'cloakbrowser', 'mcp-server-full.mjs'),
     memorixWrapper: path.join(ctx.home, 'mcp-servers', 'memorix', 'memorix-mcp-wrapper.mjs'),
-    jobMonitor: path.join(ctx.home, 'mcp-servers', 'job-monitor', 'mcp-server.mjs')
+    processTool: path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs'),
+    jobMonitor: path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs')
   };
   const specs = [];
   for (const id of ctx.selectedMcp) {
@@ -1389,12 +1393,29 @@ function copyTemplateIfChanged(src, dest) {
   U.writeFileAtomic(dest, content);
 }
 
-function installJobMonitor() {
-  const src = path.join(ROOT, 'templates', 'hooks', 'job-monitor', 'mcp-server.mjs');
-  const dest = path.join(ctx.home, 'mcp-servers', 'job-monitor', 'mcp-server.mjs');
-  if (!U.exists(src)) { U.log.warn('Khong co source job-monitor trong templates/hooks/job-monitor.'); return false; }
-  copyTemplateIfChanged(src, dest);
-  return U.exists(dest);
+function copyTemplateTree(srcDir, destDir) {
+  U.ensureDir(destDir);
+  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const s = path.join(srcDir, ent.name);
+    const d = path.join(destDir, ent.name);
+    if (ent.isDirectory()) {
+      copyTemplateTree(s, d);
+    } else if (ent.isFile()) {
+      copyTemplateIfChanged(s, d);
+    }
+  }
+}
+
+function installProcessTool() {
+  const srcDir = path.join(ROOT, 'templates', 'hooks', 'process-tool');
+  const destDir = path.join(ctx.home, 'mcp-servers', 'process-tool');
+  const entry = path.join(destDir, 'mcp-server.mjs');
+  if (!U.exists(path.join(srcDir, 'mcp-server.mjs'))) {
+    U.log.warn('Khong co source process-tool trong templates/hooks/process-tool.');
+    return false;
+  }
+  copyTemplateTree(srcDir, destDir);
+  return U.exists(entry);
 }
 
 function installMemorixWrapper() {

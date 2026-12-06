@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // PreToolUse check-in guard for Antigravity CLI & App.
 // Enforces non-killing check-in timers on run_command (NotificationTimeoutSeconds)
-// and blocks pure sleep-polling commands in favor of schedule / MCP job-monitor.
+// and blocks pure sleep-polling commands in favor of schedule / MCP process-tool.
 import fs from 'node:fs';
 import process from 'node:process';
 
@@ -10,18 +10,18 @@ const MAX_NOTIFICATION_TIMEOUT_SEC = 180;
 const MISSING_CHECKIN_REASON = [
   '[CHECK-IN REQUIRED] Thieu NotificationTimeoutSeconds tren run_command!',
   'Khong kill tien trinh, nhung BAT BUOC dat moc kiem tra (1..180s, vd NotificationTimeoutSeconds: 60 hoac 120) de he thong bao thuc neu lenh chay lau/treo.',
-  'Neu la daemon/server chay lien tuc, dat IsDaemon: true; hoac dung MCP job-monitor (job_run / job_wait).'
+  'Neu la daemon/server chay lien tuc, dat IsDaemon: true; hoac dung MCP process-tool (proc_run / proc_wait).'
 ].join('\n');
 
 const TOO_LARGE_CHECKIN_REASON = [
   `[CHECK-IN REQUIRED] NotificationTimeoutSeconds vuot qua muc tran ${MAX_NOTIFICATION_TIMEOUT_SEC}s!`,
   `Dat NotificationTimeoutSeconds <= ${MAX_NOTIFICATION_TIMEOUT_SEC} (vd 60, 120 hoac 180) de check-in dinh ky som thay vi im lang qua lau.`,
-  'Voi tien trinh chay dai (> 3 phut), khuyen nghi dung MCP job-monitor (job_run / job_wait) hoac tool schedule.'
+  'Voi tien trinh chay dai (> 3 phut), khuyen nghi dung MCP process-tool (proc_run / proc_wait) hoac tool schedule.'
 ].join('\n');
 
 const SLEEP_POLL_REASON = [
   '[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh!',
-  'Hay dung tool schedule (timer) hoac MCP job-monitor (job_wait) de kiem tra theo chu ky ma khong treo turn.'
+  'Hay dung tool schedule (timer) hoac MCP process-tool (proc_wait) de kiem tra theo chu ky ma khong treo turn.'
 ].join('\n');
 
 const PURE_SLEEP_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?[smhd]?|start-sleep(?:\s+-(?:s|seconds|m|milliseconds))?\s+\d+|timeout\s+\/t\s+\d+(?:\s+\/nobreak)?)\s*$/i;

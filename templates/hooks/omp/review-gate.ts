@@ -65,7 +65,8 @@ const READONLY_MCP_EXACT_TOOLS_BY_SERVER: Record<string, Set<string>> = {
     'memorix_search_reasoning', 'memorix_timeline', 'memorix_detail',
     'memorix_session_context'
   ]),
-  exa: new Set(['web_search_exa', 'get_code_context_exa'])
+  exa: new Set(['web_search_exa', 'get_code_context_exa']),
+  'process-tool': new Set(['proc_search', 'proc_outline'])
 };
 const MEMORIX_KNOWLEDGE_READONLY_ACTIONS = new Set([
   'status', 'claim_list', 'lint', 'workflow_list', 'workflow_select', 'workflow_preview'
@@ -93,7 +94,7 @@ const READONLY_MCP_TOKENS = new Set([
 const KNOWN_MCP_PREFIXES = [
   'agy-powertools_external', 'agy_powertools_external', 'agy_powertools-external',
   'agy-powertools-external', 'company-atlassian', 'company_atlassian',
-  'cloakbrowser', 'gitnexus', 'context7', 'memorix', 'exa'
+  'cloakbrowser', 'gitnexus', 'context7', 'memorix', 'exa', 'process-tool', 'process_tool'
 ];
 const VALID_PARALLEL_MODES = new Set(['auto', 'shard', 'perspective']);
 const DEFAULT_PARALLEL_CONFIG: ParallelConfig = {
@@ -472,6 +473,9 @@ function isReadOnlyMcpToolOmp(rawToolName: string, mcpCfg: McpConfig, rawArgs: u
   }
   if (tool === 'list_resources' || tool === 'read_resource') return true;
   const serverExact = READONLY_MCP_EXACT_TOOLS_BY_SERVER[canonServer];
+  if (canonServer === 'process-tool') {
+    return Boolean(serverExact && serverExact.has(tool));
+  }
   if (canonServer === 'memorix') {
     const memorixTool = tool.startsWith('memorix_') ? tool : `memorix_${tool}`;
     if (serverExact && serverExact.has(memorixTool)) return true;

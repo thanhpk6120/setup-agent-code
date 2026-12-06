@@ -4,7 +4,8 @@
   "retired": [
     "mostlogin",
     "agency",
-    "9remote"
+    "9remote",
+    "job-monitor"
   ],
   "servers": [
     {
@@ -264,10 +265,10 @@
       ]
     },
     {
-      "id": "job-monitor",
-      "label": "Job Monitor (non-killing check-in runner)",
+      "id": "process-tool",
+      "label": "Process Tool (non-killing check-in runner, concurrent checks, batched search & outline)",
       "default": true,
-      "kind": "job-monitor",
+      "kind": "process-tool",
       "install": {
         "win": [],
         "unix": []
@@ -279,14 +280,14 @@
       "spec": {
         "command": "node",
         "args": [
-          "<jobMonitor>"
+          "<processTool>"
         ]
       },
       "verify": {
-        "file": "<jobMonitor>"
+        "file": "<processTool>"
       },
       "installGuidance": [
-        "Chay lai installer de copy ~/mcp-servers/job-monitor/mcp-server.mjs"
+        "Chay lai installer de copy ~/mcp-servers/process-tool/"
       ]
     }
   ]

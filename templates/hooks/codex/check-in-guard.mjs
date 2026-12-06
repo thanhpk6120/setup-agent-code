@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Check-in guard for Codex CLI (PreToolUse + PostToolUse + Stop).
 // Never kills processes; blocks pure sleep-polling (string or argv array) and reminds agent
-// before stopping if a job-monitor running job has not finished or been stopped.
+// before stopping if a process-tool running job has not finished or been stopped.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,15 +11,15 @@ import process from 'node:process';
 const STATE_DIR = process.env.CHECKIN_GUARD_STATE_DIR || path.join(os.tmpdir(), 'agent-checkin-guard');
 const PURE_SLEEP_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?[smhd]?|start-sleep(?:\s+-(?:s|seconds|m|milliseconds))?\s+\d+|timeout\s+\/t\s+\d+(?:\s+\/nobreak)?)\s*$/i;
 const SHELL_TOOL_RE = /^(?:bash|powershell|shell|shell_command|exec_command|run_command)$/i;
-const JOB_RUN_RE = /(?:^|[_:])job_run$/i;
-const JOB_CHECK_RE = /(?:^|[_:])(?:job_wait|job_status)$/i;
-const JOB_STOP_RE = /(?:^|[_:])job_stop$/i;
-const JOB_LIST_RE = /(?:^|[_:])job_list$/i;
+const JOB_RUN_RE = /(?:^|[_:])(?:proc|job)_run$/i;
+const JOB_CHECK_RE = /(?:^|[_:])(?:proc|job)_(?:wait|status)$/i;
+const JOB_STOP_RE = /(?:^|[_:])(?:proc|job)_stop$/i;
+const JOB_LIST_RE = /(?:^|[_:])(?:proc|job)_list$/i;
 const NOT_FOUND_RE = /job not found/i;
 
 const SLEEP_POLL_REASON = [
   '[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh!',
-  'Hay dung MCP job-monitor (job_run / job_wait) de kiem tra theo chu ky ma khong treo turn.'
+  'Hay dung MCP process-tool (proc_run / proc_wait) de kiem tra theo chu ky ma khong treo turn.'
 ].join('\n');
 
 async function readStdin() {
@@ -284,8 +284,8 @@ if (eventName === 'Stop') {
     state.pendingJobs = [];
     saveState(statePath, state);
     stopBlock(
-      `[CHECK-IN REQUIRED] Con job-monitor dang chay chua kiem tra (${list}). ` +
-      'Khong kill tien trinh, nhung hay goi job_wait / job_status de kiem tra truoc khi ket thuc turn.'
+      `[CHECK-IN REQUIRED] Con process-tool dang chay chua kiem tra (${list}). ` +
+      'Khong kill tien trinh, nhung hay goi proc_wait / proc_status de kiem tra truoc khi ket thuc turn.'
     );
   }
   stopAllow();

@@ -1,17 +1,17 @@
 // @opencode-plugin: check-in-guard
 // Never kills processes; blocks pure sleep-polling on shell actions,
-// tracks running job-monitor jobs, and prompts once per user turn for check-in on session idle.
+// tracks running process-tool jobs, and prompts once per user turn for check-in on session idle.
 import { Plugin } from "@opencode/plugin"
 
 const PURE_SLEEP_RE = /^\s*(?:sleep\s+\d+(?:\.\d+)?[smhd]?|start-sleep(?:\s+-(?:s|seconds|m|milliseconds))?\s+\d+|timeout\s+\/t\s+\d+(?:\s+\/nobreak)?)\s*$/i
-const JOB_RUN_RE = /(?:^|[_:])job_run$/i
-const JOB_CHECK_RE = /(?:^|[_:])(?:job_wait|job_status)$/i
-const JOB_STOP_RE = /(?:^|[_:])job_stop$/i
-const JOB_LIST_RE = /(?:^|[_:])job_list$/i
-const JOB_ANY_RE = /(?:^|[_:])job_(?:run|wait|status|stop|list)$/i
+const JOB_RUN_RE = /(?:^|[_:])(?:proc|job)_run$/i
+const JOB_CHECK_RE = /(?:^|[_:])(?:proc|job)_(?:wait|status)$/i
+const JOB_STOP_RE = /(?:^|[_:])(?:proc|job)_stop$/i
+const JOB_LIST_RE = /(?:^|[_:])(?:proc|job)_list$/i
+const JOB_ANY_RE = /(?:^|[_:])(?:proc|job)_(?:run|wait|status|stop|list)$/i
 const NOT_FOUND_RE = /job not found/i
 const GATE_FOLLOWUP_RE = /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i
-const BLOCK_REASON = "[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh! Hay dung MCP job-monitor (job_run / job_wait) de kiem tra theo chu ky ma khong kill tien trinh."
+const BLOCK_REASON = "[CHECK-IN REQUIRED] Khong dung lenh sleep de cho/poll tien trinh! Hay dung MCP process-tool (proc_run / proc_wait) de kiem tra theo chu ky ma khong kill tien trinh."
 
 function isDisabled(event) {
   if (process.env.REVIEW_GATE_READONLY === "1" || process.env.REVIEW_GATE_READONLY === "true") return true
@@ -186,7 +186,7 @@ export default Plugin.define({
         if (typeof ctx.session.synthetic === "function") {
           await ctx.session.synthetic({
             sessionID: sid,
-            text: `[CHECK-IN REQUIRED] Con job-monitor dang chay chua kiem tra (${unwarned.join(", ")}). Khong kill tien trinh, nhung hay goi job_wait / job_status de kiem tra truoc khi ket thuc turn.`
+            text: `[CHECK-IN REQUIRED] Con process-tool dang chay chua kiem tra (${unwarned.join(", ")}). Khong kill tien trinh, nhung hay goi proc_wait / proc_status de kiem tra truoc khi ket thuc turn.`
           })
         }
       })
