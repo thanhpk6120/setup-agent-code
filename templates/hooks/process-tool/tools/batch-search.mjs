@@ -1,5 +1,5 @@
-// Concurrent batched code, glob & read-only git search (proc_search) for process-tool MCP:
-// - Up to 20 mixed queries (text | regex | glob | git) in one call
+// Concurrent batched code, glob, fuzzy & read-only git search (proc_search) for process-tool MCP:
+// - Up to 20 mixed queries (text | regex | glob | fuzzy | git) in one call
 // - Uses ripgrep (rg) when available, automatic zero-dependency Node.js fallback
 // - Strict read-only git allowlist (blocks -c, --config, --exec, --ext-diff, write subcommands)
 // - Bounded inline output (<=8.8 KB UTF-8) with spill file on overflow
@@ -265,6 +265,88 @@ function runGlobQuery(q, searchRoot, remainMs = DEFAULT_WALK_TIMEOUT_MS) {
   return (sliced.length ? sliced.join('\n') : '(no matches)') + suffix;
 }
 
+function scoreSingleFuzzyToken(token, text, baseStart) {
+  if (!token) return 0;
+  const tLen = token.length;
+  const nLen = text.length;
+  if (tLen > nLen) return -1;
+
+  // Fast exact substring bonus (prefer basename match)
+  const baseIdx = text.indexOf(token, baseStart);
+  if (baseIdx !== -1) {
+    let bonus = 120 + tLen * 6;
+    if (baseIdx === baseStart) bonus += 40;
+    if (baseIdx === baseStart && tLen === nLen - baseStart) bonus += 60;
+    return Math.max(1, bonus - Math.min(40, baseIdx - baseStart));
+  }
+  const fullIdx = text.indexOf(token);
+  if (fullIdx !== -1) {
+    const boundary = fullIdx === 0 || '/\\-_ .'.includes(text[fullIdx - 1]);
+    return 70 + tLen * 4 + (boundary ? 20 : 0) - Math.min(30, fullIdx);
+  }
+
+  // Greedy subsequence scoring with boundary & consecutive-run bonuses
+  let score = 0;
+  let ti = 0;
+  let prevMatch = -2;
+  for (let i = 0; i < nLen && ti < tLen; i += 1) {
+    if (text[i] === token[ti]) {
+      score += 4;
+      if (i >= baseStart) score += 3;
+      if (i === prevMatch + 1) score += 8;
+      if (i === 0 || i === baseStart || '/\\-_ .'.includes(text[i - 1])) score += 10;
+      prevMatch = i;
+      ti += 1;
+    }
+  }
+  if (ti < tLen) return -1;
+  return Math.max(1, score - Math.floor((nLen - tLen) * 0.25));
+}
+
+export function scoreFuzzyPath(pattern, relPath, caseSensitive = false) {
+  const rawTokens = String(pattern || '').replace(/\\/g, '/').trim().split(/\s+/).filter(Boolean);
+  if (rawTokens.length === 0) return -1;
+  const normPath = String(relPath || '').replace(/\\/g, '/');
+  const target = caseSensitive ? normPath : normPath.toLowerCase();
+  const lastSlash = target.lastIndexOf('/');
+  const baseStart = lastSlash === -1 ? 0 : lastSlash + 1;
+
+  let total = 0;
+  for (const rawTok of rawTokens) {
+    const tok = caseSensitive ? rawTok : rawTok.toLowerCase();
+    const s = scoreSingleFuzzyToken(tok, target, baseStart);
+    if (s < 0) return -1;
+    total += s;
+  }
+  return total;
+}
+
+function runFuzzyQuery(q, searchRoot, remainMs = DEFAULT_WALK_TIMEOUT_MS) {
+  const maxResults = Math.max(1, Math.min(MAX_RESULTS_CAP, Math.round(Number(q.maxResults) || DEFAULT_MAX_RESULTS)));
+  const caseSensitive = q.caseSensitive === true;
+  const globFilter = q.glob ? String(q.glob).trim() : '';
+  const globRe = globFilter ? globToRegExp(globFilter) : null;
+  const { files, truncated } = walkFiles(searchRoot, { timeoutMs: Math.min(DEFAULT_WALK_TIMEOUT_MS, remainMs) });
+
+  const scored = [];
+  for (const f of files) {
+    if (globRe && !globRe.test(f.rel) && !globRe.test(path.basename(f.rel))) continue;
+    const score = scoreFuzzyPath(q.pattern, f.rel, caseSensitive);
+    if (score >= 0) {
+      scored.push({ rel: f.rel, score });
+    }
+  }
+
+  scored.sort((a, b) => (b.score - a.score) || (a.rel.length - b.rel.length) || a.rel.localeCompare(b.rel));
+  const total = scored.length;
+  const sliced = scored.slice(0, maxResults).map((s) => s.rel);
+  const notes = [];
+  if (total > maxResults) notes.push(`showing ${maxResults}/${total}`);
+  if (truncated) notes.push('walk budget reached');
+  const suffix = notes.length ? `\n(${notes.join('; ')})` : '';
+  return (sliced.length ? sliced.join('\n') : '(no matches)') + suffix;
+}
+
 async function runTextOrRegexQuery(q, searchRoot, remainMs, forceNodeFallback = false) {
   const isRegex = String(q.type || '').toLowerCase() === 'regex';
   const caseSensitive = q.caseSensitive === true;
@@ -406,10 +488,12 @@ export async function handleProcSearch(args = {}, runtimeOpts = {}) {
         body = await runGitQuery(q, searchRoot, remainMs);
       } else if (type === 'glob') {
         body = runGlobQuery(q, searchRoot, remainMs);
+      } else if (type === 'fuzzy') {
+        body = runFuzzyQuery(q, searchRoot, remainMs);
       } else if (type === 'text' || type === 'regex') {
         body = await runTextOrRegexQuery(q, searchRoot, remainMs, Boolean(runtimeOpts.forceNodeFallback));
       } else {
-        throw new Error(`Unsupported query type: ${type} (use text | regex | glob | git)`);
+        throw new Error(`Unsupported query type: ${type} (use text | regex | glob | fuzzy | git)`);
       }
       return `${label}\n${body}`;
     } catch (err) {

@@ -67,7 +67,7 @@ const READONLY_MCP_EXACT_TOOLS_BY_SERVER = Object.freeze({
     'memorix_session_context'
   ]),
   exa: new Set(['web_search_exa', 'get_code_context_exa']),
-  'process-tool': new Set(['proc_search', 'proc_outline'])
+  'process-tool': new Set(['proc_search', 'proc_outline', 'proc_slice'])
 });
 
 const MEMORIX_KNOWLEDGE_READONLY_ACTIONS = new Set([

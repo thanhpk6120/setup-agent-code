@@ -1,6 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import * as U from '../core/lib/util.mjs';
 import * as V from '../core/lib/verify.mjs';
 import { isReadOnlyMcpTool } from '../templates/hooks/common/review-gate-accel.mjs';
 import { tokenizeSimpleArgs } from '../templates/hooks/process-tool/lib/exec-utils.mjs';
-import { handleProcSearch } from '../templates/hooks/process-tool/tools/batch-search.mjs';
+import { handleProcSearch, scoreFuzzyPath } from '../templates/hooks/process-tool/tools/batch-search.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SERVER_PATH = path.join(ROOT, 'templates', 'hooks', 'process-tool', 'mcp-server.mjs');
@@ -142,7 +142,7 @@ test('process-tool passes verify.handshake, manifest resolution, and retires job
   assert.equal(hs.status, 'PASS', `Handshake failed: ${hs.detail}`);
 });
 
-test('process-tool supports Content-Length framing and lists all 8 proc_* tools', async () => {
+test('process-tool supports Content-Length framing and lists all 9 proc_* tools', async () => {
   const tmpDir = makeCaseDir('cl');
   const client = new McpClient(tmpDir, { contentLength: true });
   try {
@@ -156,6 +156,7 @@ test('process-tool supports Content-Length framing and lists all 8 proc_* tools'
       'proc_outline',
       'proc_run',
       'proc_search',
+      'proc_slice',
       'proc_status',
       'proc_stop',
       'proc_wait'
@@ -402,17 +403,22 @@ test('proc_outline extracts symbols across TS, Python, and Markdown and blocks c
   }
 });
 
-test('review-gate-accel allows only proc_search and proc_outline in readonly mode (fail-closed)', () => {
+test('review-gate-accel allows only proc_search, proc_outline, and proc_slice in readonly mode (fail-closed)', () => {
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_search', {}), true);
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_outline', {}), true);
+  assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_slice', {}), true);
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_run', {}), false);
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_checks', {}), false);
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_stop', {}), false);
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_list', {}), false);
   assert.equal(isReadOnlyMcpTool('mcp_process-tool_proc_status', {}), false);
   assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'process-tool', ToolName: 'proc_search' }), true);
+  assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'process-tool', ToolName: 'proc_slice' }), true);
   assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'process-tool', ToolName: 'proc_checks' }), false);
   assert.equal(isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'process-tool', ToolName: 'proc_list' }), false);
+  // Parity check: OMP review-gate.ts maintains its own copy of READONLY_MCP_EXACT_TOOLS_BY_SERVER
+  const ompGateSrc = fs.readFileSync(path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts'), 'utf8');
+  assert.match(ompGateSrc, /'process-tool':\s*new Set\(\['proc_search',\s*'proc_outline',\s*'proc_slice'\]\)/);
   assert.deepEqual(
     tokenizeSimpleArgs('git -C "C:\\Program Files\\repo" status'),
     ['git', '-C', 'C:\\Program Files\\repo', 'status']
@@ -439,4 +445,158 @@ test('proc_search Node.js fallback handles text, single-file, regex/glob, and ou
   assert.match((fbSections.get('Q1') || '').split('\n').slice(1).join('\n'), /alpha\.ts/);
   assert.match((fbSections.get('Q2') || '').split('\n').slice(1).join('\n'), /export function helloWorld/);
   assert.match((fbSections.get('Q3') || '').split('\n').slice(1).join('\n'), /beta\.py:1/);
+});
+
+test('proc_search fuzzy query ranks basename matches, supports multi-token, subsequence, and glob filter', async () => {
+  const tmpDir = makeCaseDir('fuzzy');
+  fs.mkdirSync(path.join(tmpDir, 'src', 'tools'), { recursive: true });
+  fs.mkdirSync(path.join(tmpDir, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'src', 'mcp-server.mjs'), '// server\n');
+  fs.writeFileSync(path.join(tmpDir, 'src', 'tools', 'read-slices.mjs'), '// slices\n');
+  fs.writeFileSync(path.join(tmpDir, 'docs', 'mcp-notes.md'), '# notes\n');
+
+  const baseScore = scoreFuzzyPath('mcp-server', 'docs/mcp-server.mjs');
+  const dirScore = scoreFuzzyPath('mcp-server', 'mcp-server/notes.md');
+  assert.ok(baseScore > 0 && dirScore > 0, 'both paths must match mcp-server');
+  assert.ok(baseScore > dirScore, 'basename match must rank above directory-only match');
+  const longFilename = `src/${'a'.repeat(150)}-spec.ts`;
+  assert.ok(scoreFuzzyPath('spec', longFilename) > 0, 'long filename basename match must stay positive');
+  assert.ok(scoreFuzzyPath('tools\\read-slices', 'src/tools/read-slices.mjs') > 0, 'Windows backslash pattern must normalize');
+  assert.equal(scoreFuzzyPath('nonexistent-xyz', 'src/mcp-server.mjs'), -1);
+
+  const client = new McpClient(tmpDir);
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    const res = await client.callToolText('proc_search', {
+      cwd: tmpDir,
+      queries: [
+        { type: 'fuzzy', pattern: 'mcp server' },
+        { type: 'fuzzy', pattern: 'rdsl' },
+        { type: 'fuzzy', pattern: 'mcp', glob: '*.md' }
+      ]
+    });
+    assert.equal(res.isError, false);
+    const sections = new Map(
+      res.text.split(/\n\n(?=\[Q\d+ )/).map((blk) => [blk.match(/^\[(Q\d+)\b/)?.[1] || '', blk])
+    );
+    assert.match(sections.get('Q1') || '', /src\/mcp-server\.mjs/);
+    assert.match(sections.get('Q2') || '', /src\/tools\/read-slices\.mjs/);
+    const q3Body = (sections.get('Q3') || '').split('\n').slice(1).join('\n');
+    assert.match(q3Body, /docs\/mcp-notes\.md/);
+    assert.doesNotMatch(q3Body, /mcp-server\.mjs/);
+  } finally {
+    client.close();
+  }
+});
+
+test('proc_slice reads batched line ranges, blocks cwd escape/binary, and enforces maxChars budget', async () => {
+  const tmpDir = makeCaseDir('slice');
+  const linesA = Array.from({ length: 30 }, (_, i) => `alpha-line-${i + 1}`).join('\n') + '\n';
+  const linesB = Array.from({ length: 250 }, (_, i) => `beta-line-${i + 1}`).join('\n') + '\n';
+  fs.writeFileSync(path.join(tmpDir, 'a.txt'), linesA);
+  fs.writeFileSync(path.join(tmpDir, 'b.txt'), linesB);
+  fs.writeFileSync(path.join(tmpDir, 'bin.dat'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+
+  const client = new McpClient(tmpDir);
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    const res = await client.callToolText('proc_slice', {
+      cwd: tmpDir,
+      slices: [
+        { path: 'a.txt', startLine: 2, endLine: 4 },
+        { path: 'a.txt', startLine: 28, endLine: 30 },
+        { path: 'a.txt', startLine: 10, endLine: 5 },
+        { path: 'a.txt', startLine: 1, endLine: 'abc' },
+        { path: 'a.txt', startLine: 99 },
+        { path: 'bin.dat', startLine: 1, endLine: 5 },
+        { path: '../outside.txt', startLine: 1, endLine: 5 }
+      ]
+    });
+    assert.equal(res.isError, false);
+    assert.match(res.text, /=== a\.txt:L2-4 \(of 31\) ===/);
+    assert.match(res.text, /2 \| alpha-line-2/);
+    assert.match(res.text, /4 \| alpha-line-4/);
+    assert.match(res.text, /28 \| alpha-line-28/);
+    assert.match(res.text, /invalid endLine \(5\) for startLine 10/);
+    assert.match(res.text, /invalid endLine \(abc\) for startLine 1/);
+    assert.match(res.text, /startLine 99 exceeds file length/);
+    assert.match(res.text, /Binary file skipped/);
+    assert.match(res.text, /Path escapes cwd/);
+
+    // Verify 200-line per-slice cap & maxChars truncation + spill
+    const big = await client.callToolText('proc_slice', {
+      cwd: tmpDir,
+      slices: [{ path: 'b.txt', startLine: 1, endLine: 250 }],
+      maxChars: 900
+    });
+    assert.equal(big.isError, false);
+    assert.match(big.text, /capped to 200 lines/);
+    assert.match(big.text, /truncated \d+ bytes/);
+    assert.ok(Buffer.byteLength(big.text, 'utf8') <= 1000);
+  } finally {
+    client.close();
+  }
+});
+
+test('Direct CLI mode (--cli) supports search, outline, slice, check, and --stdin', () => {
+  const tmpDir = makeCaseDir('cli');
+  fs.writeFileSync(path.join(tmpDir, 'demo.js'), 'export function greet() {\n  return "hi";\n}\n');
+  const env = { ...process.env, PROCESS_TOOL_DIR: tmpDir };
+
+  const runCli = (args, input) => spawnSync(process.execPath, [SERVER_PATH, '--cli', ...args], {
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+    ...(input !== undefined ? { input } : {})
+  });
+
+  const fuzzyRes = runCli(['search', '--cwd', tmpDir, '--type', 'fuzzy', '--pattern', 'demo']);
+  assert.equal(fuzzyRes.status, 0, fuzzyRes.stderr);
+  assert.match(fuzzyRes.stdout, /demo\.js/);
+
+  const outlineRes = runCli(['outline', '--cwd', tmpDir, 'demo.js']);
+  assert.equal(outlineRes.status, 0, outlineRes.stderr);
+  assert.match(outlineRes.stdout, /L1-3: fn greet/);
+
+  const sliceRes = runCli(['slice', '--cwd', tmpDir, 'demo.js:1-2']);
+  assert.equal(sliceRes.status, 0, sliceRes.stderr);
+  assert.match(sliceRes.stdout, /1 \| export function greet/);
+  assert.match(sliceRes.stdout, /2 \|   return "hi";/);
+
+  const checkOk = runCli(['check', '--cwd', tmpDir, 'node -e "console.log(\'3 passed\')"']);
+  assert.equal(checkOk.status, 0, checkOk.stderr);
+  assert.match(checkOk.stdout, /\[PASS\].*3 passed/);
+
+  const checkBad = runCli(['check', '--cwd', tmpDir, 'rm -rf ./nope']);
+  assert.equal(checkBad.status, 1);
+  assert.match(checkBad.stdout + checkBad.stderr, /xoa cung/i);
+
+  const stdinRes = runCli(['search', '--stdin'], JSON.stringify({
+    cwd: tmpDir,
+    queries: [{ type: 'text', pattern: 'greet' }]
+  }));
+  assert.equal(stdinRes.status, 0, stdinRes.stderr);
+  assert.match(stdinRes.stdout, /demo\.js/);
+
+  // Positional brace-glob must NOT be mistakenly parsed as JSON
+  const braceGlobRes = runCli(['search', '--cwd', tmpDir, '--type', 'glob', '{*.js,*.ts}']);
+  assert.equal(braceGlobRes.status, 0, braceGlobRes.stderr);
+  assert.match(braceGlobRes.stdout, /demo\.js/);
+
+  // Valid --json object works; non-object JSON or missing flag value fails with exit 2
+  const jsonFlagRes = runCli(['search', '--json', JSON.stringify({ cwd: tmpDir, queries: [{ type: 'text', pattern: 'greet' }] })]);
+  assert.equal(jsonFlagRes.status, 0, jsonFlagRes.stderr);
+  assert.match(jsonFlagRes.stdout, /demo\.js/);
+
+  const nonObjJson = runCli(['search', '--json', '[]']);
+  assert.equal(nonObjJson.status, 2);
+  assert.match(nonObjJson.stderr, /plain object/i);
+
+  const missingVal = runCli(['search', '--cwd', tmpDir, '--pattern']);
+  assert.equal(missingVal.status, 2);
+  assert.match(missingVal.stderr, /Missing value for --pattern/i);
+
+  const unknownRes = runCli(['does-not-exist']);
+  assert.equal(unknownRes.status, 2);
 });

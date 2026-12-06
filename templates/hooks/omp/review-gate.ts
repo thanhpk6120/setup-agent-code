@@ -66,7 +66,7 @@ const READONLY_MCP_EXACT_TOOLS_BY_SERVER: Record<string, Set<string>> = {
     'memorix_session_context'
   ]),
   exa: new Set(['web_search_exa', 'get_code_context_exa']),
-  'process-tool': new Set(['proc_search', 'proc_outline'])
+  'process-tool': new Set(['proc_search', 'proc_outline', 'proc_slice'])
 };
 const MEMORIX_KNOWLEDGE_READONLY_ACTIONS = new Set([
   'status', 'claim_list', 'lint', 'workflow_list', 'workflow_select', 'workflow_preview'

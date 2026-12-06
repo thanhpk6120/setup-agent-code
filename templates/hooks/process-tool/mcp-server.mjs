@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Zero-dependency MCP server: process-tool
+// Zero-dependency MCP server & direct CLI: process-tool
 // Combines Yield-on-Tick background job monitoring (proc_run/wait/status/list/stop),
 // concurrent short check execution (proc_checks), batched read-only search (proc_search),
-// and fast multi-language symbol outlines (proc_outline) with <=8.8 KB UTF-8 output hygiene.
+// multi-language symbol outlines (proc_outline), and batched line-range reader (proc_slice)
+// with <=8.8 KB UTF-8 output hygiene. Direct CLI mode: `--cli <search|outline|slice|check>`.
 
 import process from 'node:process';
 import {
@@ -20,6 +21,7 @@ import {
 import { handleProcChecks } from './tools/run-checks.mjs';
 import { handleProcSearch } from './tools/batch-search.mjs';
 import { handleProcOutline } from './tools/quick-outline.mjs';
+import { handleProcSlice } from './tools/read-slices.mjs';
 
 const SERVER_NAME = 'process-tool';
 const SERVER_VERSION = '2.0.0';
@@ -130,7 +132,7 @@ const TOOLS = [
   {
     name: 'proc_search',
     description:
-      'Run 1-20 mixed read-only queries (text, regex, glob, read-only git) concurrently in one call. Uses ripgrep (rg) with automatic Node.js fallback and enforces <=8.8 KB UTF-8 inline cap.',
+      'Run 1-20 mixed read-only queries (text, regex, glob, fuzzy, read-only git) concurrently in one call. Uses ripgrep (rg) with automatic Node.js fallback and enforces <=8.8 KB UTF-8 inline cap.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -141,8 +143,8 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
-              type: { type: 'string', enum: ['text', 'regex', 'glob', 'git'], description: 'Query type.' },
-              pattern: { type: 'string', description: 'Search text/regex, glob pattern, or read-only git subcommand + args.' },
+              type: { type: 'string', enum: ['text', 'regex', 'glob', 'fuzzy', 'git'], description: 'Query type.' },
+              pattern: { type: 'string', description: 'Search text/regex, glob/fuzzy path query, or read-only git subcommand + args.' },
               path: { type: 'string', description: 'Optional subdirectory relative to cwd.' },
               glob: { type: 'string', description: 'Optional file glob filter for text/regex queries.' },
               outputMode: { type: 'string', enum: ['content', 'files_with_matches', 'count'], description: 'Output mode for text/regex queries.' },
@@ -171,6 +173,32 @@ const TOOLS = [
       },
       required: ['paths']
     }
+  },
+  {
+    name: 'proc_slice',
+    description:
+      'Read 1-20 targeted [startLine, endLine] line ranges across one or more files in a single call with line numbers, strict cwd containment, and <=8.8 KB UTF-8 Water-Fill budgeting.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Base working directory.' },
+        slices: {
+          type: 'array',
+          description: 'Array of 1-20 slice requests ({ path, startLine?, endLine? }).',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'File path relative to cwd.' },
+              startLine: { type: 'number', description: '1-based start line (default 1).' },
+              endLine: { type: 'number', description: '1-based inclusive end line (default startLine + 79, max 200 lines per slice).' }
+            },
+            required: ['path']
+          }
+        },
+        maxChars: { type: 'number', description: 'Max inline UTF-8 bytes (500-8800, default 8800).' }
+      },
+      required: ['slices']
+    }
   }
 ];
 
@@ -184,6 +212,7 @@ async function dispatchTool(name, args) {
     case 'proc_checks': return await handleProcChecks(args);
     case 'proc_search': return await handleProcSearch(args);
     case 'proc_outline': return handleProcOutline(args);
+    case 'proc_slice': return handleProcSlice(args);
     default: throw new Error(`Unknown tool: ${name}`);
   }
 }
@@ -306,11 +335,215 @@ function drainBuffer() {
   }
 }
 
-process.stdin.on('data', (chunk) => {
-  rawBuffer = Buffer.concat([rawBuffer, chunk]);
-  drainBuffer();
-});
+// ---------- Direct CLI Mode (--cli <search|outline|slice|check>) ----------
 
-process.stdin.on('end', () => {
-  process.exit(0);
-});
+const CLI_TOOL_MAP = {
+  search: 'proc_search',
+  outline: 'proc_outline',
+  slice: 'proc_slice',
+  check: 'proc_checks',
+  checks: 'proc_checks'
+};
+
+const CLI_USAGE_TEXT = [
+  'Usage: node mcp-server.mjs --cli <search|outline|slice|check> [options | json]',
+  '',
+  'Examples:',
+  '  --cli search --cwd . --type fuzzy --pattern "mcp server"',
+  '  --cli search --json \'{"queries":[{"type":"text","pattern":"TODO"}]}\'',
+  '  --cli outline --cwd . src/a.ts src/b.py',
+  '  --cli slice --cwd . src/a.ts:1-40 src/b.py:10-30',
+  '  --cli check --cwd . "npm run validate" "npm test"',
+  '  --cli search --stdin   (read JSON arguments from stdin)',
+  ''
+].join('\n');
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+function writeAndExit(stream, text, code) {
+  const payload = String(text ?? '');
+  stream.write(payload, () => {
+    process.exit(code);
+  });
+}
+
+function readStdinAll() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on('data', (c) => chunks.push(c));
+    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', reject);
+  });
+}
+
+function parseSliceSpec(spec) {
+  const s = String(spec || '').trim();
+  const m = s.match(/^(.*):(\d+)(?:-(\d+))?$/);
+  if (m && m[1]) {
+    const startLine = Number(m[2]);
+    const endLine = m[3] ? Number(m[3]) : undefined;
+    return { path: m[1], startLine, ...(endLine !== undefined ? { endLine } : {}) };
+  }
+  return { path: s };
+}
+
+const CLI_VALUE_FLAGS = new Set([
+  '--cwd', '--max-chars', '--json', '--type', '--pattern',
+  '--path', '--glob', '--output-mode', '--max-results'
+]);
+
+async function runCliMode(argv) {
+  const cliIdx = argv.indexOf('--cli');
+  const rest = argv.slice(cliIdx + 1);
+  const sub = rest[0];
+  if (!sub || sub === '--help' || sub === '-h') {
+    return writeAndExit(process.stdout, CLI_USAGE_TEXT, 0);
+  }
+  const toolName = CLI_TOOL_MAP[sub.toLowerCase()];
+  if (!toolName) {
+    return writeAndExit(process.stderr, `Unknown --cli subcommand: ${sub}\n${CLI_USAGE_TEXT}`, 2);
+  }
+
+  let cwd;
+  let maxChars;
+  let jsonArg = null;
+  let useStdin = false;
+  let hasSearchFlags = false;
+  let qType = 'text';
+  let qPattern = '';
+  let qPath = '';
+  let qGlob = '';
+  let qOutputMode = '';
+  let qMaxResults;
+  let qCaseSensitive = false;
+  let afterDoubleDash = false;
+  const positional = [];
+
+  for (let i = 1; i < rest.length; i += 1) {
+    const a = rest[i];
+    if (afterDoubleDash) {
+      positional.push(a);
+      continue;
+    }
+    if (a === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (a === '--help' || a === '-h') {
+      return writeAndExit(process.stdout, CLI_USAGE_TEXT, 0);
+    }
+    if (CLI_VALUE_FLAGS.has(a)) {
+      if (i + 1 >= rest.length) {
+        return writeAndExit(process.stderr, `Missing value for ${a}\n`, 2);
+      }
+      const val = rest[++i];
+      if (a === '--cwd') cwd = val;
+      else if (a === '--max-chars') maxChars = Number(val);
+      else if (a === '--json') jsonArg = val;
+      else if (a === '--type') { qType = val; hasSearchFlags = true; }
+      else if (a === '--pattern') { qPattern = val; hasSearchFlags = true; }
+      else if (a === '--path') { qPath = val; hasSearchFlags = true; }
+      else if (a === '--glob') { qGlob = val; hasSearchFlags = true; }
+      else if (a === '--output-mode') { qOutputMode = val; hasSearchFlags = true; }
+      else if (a === '--max-results') { qMaxResults = Number(val); hasSearchFlags = true; }
+      continue;
+    }
+    if (a === '--stdin') {
+      useStdin = true;
+    } else if (a === '--case-sensitive') {
+      qCaseSensitive = true;
+      hasSearchFlags = true;
+    } else {
+      positional.push(a);
+    }
+  }
+
+  let args = null;
+  if (useStdin) {
+    const raw = (await readStdinAll()).trim();
+    if (!raw) {
+      args = {};
+    } else {
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        return writeAndExit(process.stderr, `Invalid JSON on stdin: ${err.message}\n`, 2);
+      }
+      if (!isPlainObject(parsed)) {
+        return writeAndExit(process.stderr, 'CLI --stdin JSON must be a plain object\n', 2);
+      }
+      args = parsed;
+    }
+  } else if (jsonArg !== null) {
+    let parsed;
+    try {
+      parsed = JSON.parse(jsonArg);
+    } catch (err) {
+      return writeAndExit(process.stderr, `Invalid JSON for --json: ${err.message}\n`, 2);
+    }
+    if (!isPlainObject(parsed)) {
+      return writeAndExit(process.stderr, 'CLI --json must be a plain object\n', 2);
+    }
+    args = parsed;
+  } else if (!hasSearchFlags && positional.length === 1 && positional[0].trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(positional[0]);
+      if (isPlainObject(parsed)) args = parsed;
+    } catch {
+      // Not valid JSON (e.g. glob "{*.ts,*.py}" or shell block): fall through to positional handling
+    }
+  }
+
+  if (args === null) {
+    if (toolName === 'proc_search') {
+      const pat = qPattern || positional.join(' ');
+      const query = {
+        type: qType,
+        pattern: pat,
+        ...(qPath ? { path: qPath } : {}),
+        ...(qGlob ? { glob: qGlob } : {}),
+        ...(qOutputMode ? { outputMode: qOutputMode } : {}),
+        ...(qMaxResults !== undefined ? { maxResults: qMaxResults } : {}),
+        ...(qCaseSensitive ? { caseSensitive: true } : {})
+      };
+      args = { queries: [query] };
+    } else if (toolName === 'proc_outline') {
+      args = { paths: positional };
+    } else if (toolName === 'proc_slice') {
+      args = { slices: positional.map(parseSliceSpec) };
+    } else if (toolName === 'proc_checks') {
+      args = { commands: positional };
+    }
+  }
+
+  if (cwd && !args.cwd) args.cwd = cwd;
+  if (maxChars !== undefined && Number.isFinite(maxChars) && args.maxChars === undefined) {
+    args.maxChars = maxChars;
+  }
+
+  try {
+    const out = await dispatchTool(toolName, args);
+    const text = out.text !== undefined ? out.text : JSON.stringify(out.json, null, 2);
+    return writeAndExit(process.stdout, text.endsWith('\n') ? text : `${text}\n`, out.isError ? 1 : 0);
+  } catch (err) {
+    return writeAndExit(process.stderr, `Error: ${err?.message || String(err)}\n`, 1);
+  }
+}
+
+if (process.argv.includes('--cli')) {
+  runCliMode(process.argv).catch((err) => {
+    writeAndExit(process.stderr, `Error: ${err?.message || String(err)}\n`, 1);
+  });
+} else {
+  process.stdin.on('data', (chunk) => {
+    rawBuffer = Buffer.concat([rawBuffer, chunk]);
+    drainBuffer();
+  });
+
+  process.stdin.on('end', () => {
+    process.exit(0);
+  });
+}
