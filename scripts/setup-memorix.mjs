@@ -13,10 +13,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnAdapter, trash } from '../core/lib/util.mjs';
+import { autostartNodeExe, spawnAdapter, trash } from '../core/lib/util.mjs';
 import { patchFastembedMemory, patchMemorixHybridSupport } from '../templates/memorix/patch-memorix.mjs';
 
-export { patchFastembedMemory, patchMemorixHybridSupport };
+export { autostartNodeExe, patchFastembedMemory, patchMemorixHybridSupport };
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -501,7 +501,7 @@ function main() {
   };
 
   if (!opts.noAutostart) {
-    installAutostart(opts.home, nodeExe, ensureDest, opts.dryRun);
+    installAutostart(opts.home, autostartNodeExe(), ensureDest, opts.dryRun);
     if (!opts.dryRun) {
       const res = spawnSync(nodeExe, [ensureDest], { stdio: 'inherit', env: childEnv });
       if (res.error || res.status !== 0) {

@@ -121,6 +121,60 @@ async function autoHealRuntimePatches(memorixPkgDir, fastembedPkgDir) {
   }
 }
 
+function pathKeyOf(p) {
+  const norm = normalizeRootDir(p);
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function isSystemDir(dir) {
+  const norm = normalizeRootDir(dir);
+  if (!norm) return true;
+  if (norm === path.parse(norm).root) return true;
+  if (process.platform === 'win32') {
+    const winRoot = normalizeRootDir(process.env.SystemRoot || 'C:\\Windows').toLowerCase();
+    const low = norm.toLowerCase();
+    if (low === winRoot || low.startsWith(`${winRoot}${path.sep}`)) return true;
+  }
+  return false;
+}
+
+function isUsableWorkDir(dir, homeKeys) {
+  if (!dir) return false;
+  try {
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const key = pathKeyOf(dir);
+  if (!key || homeKeys.has(key) || isSystemDir(dir)) return false;
+  return true;
+}
+
+function resolveStartWorkDir(homeDir) {
+  const homeKeys = new Set([homeDir, os.homedir()].map(pathKeyOf).filter(Boolean));
+
+  const envRoot = (process.env.MEMORIX_PROJECT_ROOT || '').trim();
+  if (isUsableWorkDir(envRoot, homeKeys)) return envRoot;
+
+  try {
+    const lastRootFile = path.join(homeDir, '.memorix', 'last-project-root');
+    if (fs.existsSync(lastRootFile)) {
+      const lastRoot = fs.readFileSync(lastRootFile, 'utf8').trim();
+      if (isUsableWorkDir(lastRoot, homeKeys)) return lastRoot;
+    }
+  } catch {}
+
+  try {
+    const cur = process.cwd();
+    if (isUsableWorkDir(cur, homeKeys)) return cur;
+  } catch {}
+
+  // Never pass $HOME itself (`memorix background start` rejects binding $HOME as project root).
+  const memorixDir = path.join(homeDir, '.memorix');
+  try { fs.mkdirSync(memorixDir, { recursive: true }); } catch {}
+  return memorixDir;
+}
+
 async function main() {
   if (await isPortListening(PORT, HOST)) return;
 
@@ -144,15 +198,36 @@ async function main() {
     ? (process.env.USERPROFILE || process.env.HOME || os.homedir())
     : (process.env.HOME || os.homedir());
   const childEnv = {
-    ...process.env,
+    ...envWithNodeBinFirst(nodeBin),
     MEMORIX_ORAMA_HYDRATION_THRESHOLD: process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD || '1',
     MEMORIX_FASTEMBED_CACHE_DIR: process.env.MEMORIX_FASTEMBED_CACHE_DIR || path.join(homeDir, '.memorix', 'models')
   };
+  const workDir = resolveStartWorkDir(homeDir);
+
+  // Prefer managed `memorix background start` so background.json + background.log stay in sync
+  // with `memorix background status|stop|restart`. Never spawn a duplicate serve-http when timed
+  // out or when another start holds the lock; fall back to `serve-http` only for legacy CLIs.
+  const bgRes = spawnSync(nodeBin, [cliJs, 'background', 'start', '--port', String(PORT)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+    windowsHide: true,
+    cwd: workDir,
+    env: childEnv,
+    timeout: 65_000
+  });
+  if (!bgRes.error && bgRes.status === 0) return;
+  if (await isPortListening(PORT, HOST)) return;
+  if (bgRes.error?.code === 'ETIMEDOUT' || bgRes.signal) return;
+  const bgOutput = `${bgRes.stdout || ''}\n${bgRes.stderr || ''}`;
+  if (/still in progress|already running|already serving|background\.lock|EADDRINUSE/i.test(bgOutput)) {
+    return;
+  }
+
   const child = spawn(nodeBin, [cliJs, 'serve-http', '--port', String(PORT)], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    cwd: homeDir || path.dirname(nodeBin),
+    cwd: workDir,
     env: childEnv
   });
   child.unref();

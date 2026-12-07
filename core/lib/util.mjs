@@ -189,6 +189,24 @@ export function preferFnmDefaultAlias(resolvedPath) {
   }
 }
 
+export function autostartNodeExe(
+  execPath = process.execPath,
+  { existsFn = fs.existsSync, realpathFn = fs.realpathSync, preferFnmFn = preferFnmDefaultAlias } = {}
+) {
+  // Preserve stable version-manager symlinks (e.g. C:\nvm4w\nodejs\node.exe, fnm/aliases/default)
+  // so OS autostart survives future Node upgrades; never persist ephemeral fnm_multishells paths.
+  const candidate = execPath || process.execPath;
+  const isEphemeral = /[\\/]fnm_multishells[\\/]/i.test(String(candidate || ''));
+  if (candidate && !isEphemeral && existsFn(candidate)) {
+    return preferFnmFn(candidate);
+  }
+  try {
+    return preferFnmFn(realpathFn(candidate));
+  } catch {
+    return preferFnmFn(candidate);
+  }
+}
+
 export function resolveStableBin(cmd) {
   const found = which(cmd);
   if (found && /[/\\]fnm_multishells[/\\]/i.test(found)) {

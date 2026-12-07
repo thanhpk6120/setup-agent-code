@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 import {
   applyPatchSafely,
+  autostartNodeExe,
   findGlobalModuleDir,
   findPackageInRoots,
   getEsmNodeModulesRoots,
@@ -411,7 +412,7 @@ test('ensure-serve-http.mjs skips broken roots, prioritizes fastembed beside mem
       'const selfText = fs.readFileSync(__filename, "utf8");',
       'const expectedTarget = "pragma(\\"busy_timeout = " + "15000\\")";',
       'const legacyTarget = "pragma(\\"busy_timeout = " + "5000\\")";',
-      `fs.writeFileSync(${JSON.stringify(markerTmp)}, JSON.stringify({ pid: process.pid, patchedBeforeSpawn: selfText.includes(expectedTarget) && !selfText.includes(legacyTarget), cacheDir: process.env.MEMORIX_FASTEMBED_CACHE_DIR || "" }));`,
+      `fs.writeFileSync(${JSON.stringify(markerTmp)}, JSON.stringify({ pid: process.pid, cwd: process.cwd(), argv: process.argv.slice(2), patchedBeforeSpawn: selfText.includes(expectedTarget) && !selfText.includes(legacyTarget), cacheDir: process.env.MEMORIX_FASTEMBED_CACHE_DIR || "" }));`,
       `fs.renameSync(${JSON.stringify(markerTmp)}, ${JSON.stringify(markerPath)});`,
       'process.exit(0);'
     ].join('\n') + '\n',
@@ -445,7 +446,21 @@ test('ensure-serve-http.mjs skips broken roots, prioritizes fastembed beside mem
     if (k.startsWith('MEMORIX_')) delete cleanEnv[k];
   }
 
+  const waitForPidExit = async (pid, timeoutMs = 2000) => {
+    if (!Number.isInteger(pid) || pid <= 0) return;
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      try {
+        process.kill(pid, 0);
+        await new Promise((r) => setTimeout(r, 25));
+      } catch {
+        break;
+      }
+    }
+  };
+
   const res = spawnSync(process.execPath, [ensureCopy], {
+    cwd: sandbox,
     env: {
       ...cleanEnv,
       HOME: sandbox,
@@ -457,26 +472,21 @@ test('ensure-serve-http.mjs skips broken roots, prioritizes fastembed beside mem
   });
   assert.equal(res.status, 0, res.stderr || res.stdout);
 
-  // Wait for atomic marker file, then wait for detached child PID to exit cleanly before teardown
+  // Wait for atomic marker file, then wait for child PID to exit cleanly before teardown
   const deadline = Date.now() + 5000;
   while (!fs.existsSync(markerPath) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 30));
   }
   assert.ok(fs.existsSync(markerPath), 'Mock serve-http child must spawn and write atomic marker');
   const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-  if (Number.isInteger(marker.pid) && marker.pid > 0) {
-    const exitDeadline = Date.now() + 2000;
-    while (Date.now() < exitDeadline) {
-      try {
-        process.kill(marker.pid, 0);
-        await new Promise((r) => setTimeout(r, 25));
-      } catch (err) {
-        if (err && err.code === 'ESRCH') break;
-        break;
-      }
-    }
-  }
+  await waitForPidExit(marker.pid);
   assert.equal(marker.patchedBeforeSpawn, true, 'memorix CLI must be patched BEFORE serve-http is spawned');
+  assert.deepEqual(marker.argv, ['background', 'start', '--port', String(freePort)], 'ensure-serve-http must prefer managed `background start --port <PORT>`');
+  assert.equal(
+    fs.realpathSync(marker.cwd).toLowerCase(),
+    fs.realpathSync(path.join(sandbox, '.memorix')).toLowerCase(),
+    'ensure-serve-http must NOT bind $HOME directly as cwd for memorix background start'
+  );
   assert.equal(marker.cacheDir, path.join(sandbox, '.memorix', 'models'));
 
   const patchedCliText = fs.readFileSync(fakeMemorixCli, 'utf8');
@@ -500,13 +510,89 @@ test('ensure-serve-http.mjs skips broken roots, prioritizes fastembed beside mem
   }
   assert.ok(fs.existsSync(markerPath));
   const marker2 = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-  if (Number.isInteger(marker2.pid) && marker2.pid > 0) {
-    const exitDeadline2 = Date.now() + 2000;
-    while (Date.now() < exitDeadline2) {
-      try { process.kill(marker2.pid, 0); await new Promise((r) => setTimeout(r, 25)); } catch { break; }
-    }
-  }
+  await waitForPidExit(marker2.pid);
   assert.equal(fs.readFileSync(staleFastembedA, 'utf8'), unpatchedFe, 'Must NOT leak across prefixes to rootA/fastembed when rootB has no fastembed');
+
+  // Verify NO duplicate fallback when `background start` reports lock contention ("still in progress")
+  const lockFallbackMarker = path.join(sandbox, 'lock-fallback-marker.json');
+  fs.writeFileSync(
+    fakeMemorixCli,
+    [
+      'const fs = require("node:fs");',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "background") { console.error("Another Memorix background start is still in progress"); process.exit(1); }',
+      `fs.writeFileSync(${JSON.stringify(lockFallbackMarker)}, "should-not-run");`,
+      'process.exit(0);'
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  const resLock = spawnSync(process.execPath, [ensureCopy], {
+    cwd: sandbox,
+    env: { ...cleanEnv, HOME: sandbox, USERPROFILE: sandbox, MEMORIX_HTTP_PORT: String(freePort) },
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.equal(resLock.status, 0, resLock.stderr || resLock.stdout);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(fs.existsSync(lockFallbackMarker), false, 'Must NOT spawn duplicate serve-http when background lock is held');
+
+  // Verify fallback to direct `serve-http --port <PORT>` when `background start` fails (e.g. legacy memorix CLI)
+  const fallbackMarker = path.join(sandbox, 'fallback-marker.json');
+  const fallbackMarkerTmp = `${fallbackMarker}.tmp`;
+  fs.writeFileSync(
+    fakeMemorixCli,
+    [
+      'const fs = require("node:fs");',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "background") { console.error("Unknown command: background"); process.exit(1); }',
+      `fs.writeFileSync(${JSON.stringify(fallbackMarkerTmp)}, JSON.stringify({ pid: process.pid, argv: args }));`,
+      `fs.renameSync(${JSON.stringify(fallbackMarkerTmp)}, ${JSON.stringify(fallbackMarker)});`,
+      'process.exit(0);'
+    ].join('\n') + '\n',
+    'utf8'
+  );
+  const resFallback = spawnSync(process.execPath, [ensureCopy], {
+    cwd: sandbox,
+    env: { ...cleanEnv, HOME: sandbox, USERPROFILE: sandbox, MEMORIX_HTTP_PORT: String(freePort) },
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  assert.equal(resFallback.status, 0, resFallback.stderr || resFallback.stdout);
+  const fbDeadline = Date.now() + 5000;
+  while (!fs.existsSync(fallbackMarker) && Date.now() < fbDeadline) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.ok(fs.existsSync(fallbackMarker), 'ensure-serve-http must fall back to serve-http when background start fails');
+  const fb = JSON.parse(fs.readFileSync(fallbackMarker, 'utf8'));
+  await waitForPidExit(fb.pid);
+  assert.deepEqual(fb.argv, ['serve-http', '--port', String(freePort)]);
+});
+
+test('autostartNodeExe preserves stable symlinks, resolves fnm_multishells, and rewrites fnm to aliases/default', () => {
+  assert.equal(
+    autostartNodeExe('C:\\nvm4w\\nodejs\\node.exe', {
+      existsFn: () => true,
+      realpathFn: () => 'C:\\Users\\Thanh\\AppData\\Local\\nvm\\v24.18.0\\node.exe',
+      preferFnmFn: (p) => p
+    }),
+    'C:\\nvm4w\\nodejs\\node.exe'
+  );
+  assert.equal(
+    autostartNodeExe('C:\\Users\\Thanh\\AppData\\Local\\fnm_multishells\\12345_6789\\node.exe', {
+      existsFn: () => true,
+      realpathFn: () => 'C:\\Users\\Thanh\\AppData\\Roaming\\fnm\\node-versions\\v24.18.0\\installation\\node.exe',
+      preferFnmFn: (p) => p.replace(/node-versions\\[^\\]+\\installation/i, 'aliases\\default')
+    }),
+    'C:\\Users\\Thanh\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe'
+  );
+  assert.equal(
+    autostartNodeExe('C:\\Users\\Thanh\\AppData\\Roaming\\fnm\\node-versions\\v24.18.0\\installation\\node.exe', {
+      existsFn: () => true,
+      realpathFn: (p) => p,
+      preferFnmFn: (p) => p.replace(/node-versions\\[^\\]+\\installation/i, 'aliases\\default')
+    }),
+    'C:\\Users\\Thanh\\AppData\\Roaming\\fnm\\aliases\\default\\node.exe'
+  );
 });
 
 test('setup-memorix ESM fastembed resolution never leaks cross-prefix and handles nested shadows, dryRun, and EACCES safely', () => {

@@ -1432,17 +1432,20 @@ function installMemorixWrapper() {
   if (U.isWin && ctx.mode === 'install' && ctx.home === os.homedir()) {
     const startupDir = path.join(ctx.home, 'AppData', 'Roaming', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
     const vbsPath = path.join(startupDir, 'memorix-serve-http.vbs');
-    if (!U.exists(vbsPath)) {
-      let nodeExe = process.execPath;
-      try { nodeExe = fs.realpathSync(process.execPath); } catch {}
-      const vbs = [
-        'Set FSO = CreateObject("Scripting.FileSystemObject")',
-        'Set WshShell = CreateObject("WScript.Shell")',
-        `nodeExe = "${nodeExe.replace(/"/g, '""')}"`,
-        'If Not FSO.FileExists(nodeExe) Then nodeExe = "node"',
-        `WshShell.Run """" & nodeExe & """ ""${ensureDest.replace(/"/g, '""')}""", 0, False`,
-        ''
-      ].join('\r\n');
+    const nodeExe = U.autostartNodeExe();
+    const vbs = [
+      'Set FSO = CreateObject("Scripting.FileSystemObject")',
+      'Set WshShell = CreateObject("WScript.Shell")',
+      `nodeExe = "${nodeExe.replace(/"/g, '""')}"`,
+      'If Not FSO.FileExists(nodeExe) Then nodeExe = "node"',
+      `WshShell.Run """" & nodeExe & """ ""${ensureDest.replace(/"/g, '""')}""", 0, False`,
+      ''
+    ].join('\r\n');
+    const existingVbs = U.exists(vbsPath) ? U.readText(vbsPath) : null;
+    const isManagedVbs = existingVbs === null
+      || /ensure-serve-http\.mjs/i.test(existingVbs)
+      || Boolean(ctx.opts?.force || ctx.opts?.['overwrite-all']);
+    if (isManagedVbs && existingVbs !== vbs) {
       U.ensureDir(startupDir);
       U.writeFileAtomic(vbsPath, vbs);
     }
