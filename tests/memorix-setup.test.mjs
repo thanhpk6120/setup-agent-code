@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 import {
   applyPatchSafely,
@@ -13,10 +13,21 @@ import {
   findGlobalModuleDir,
   findPackageInRoots,
   getEsmNodeModulesRoots,
+  installMaintenanceSchedule,
   patchFastembedMemory,
   patchMemorixHybridSupport,
   resolvePostUpgradeFastembed
 } from '../scripts/setup-memorix.mjs';
+import {
+  collectPrunableHookObservations,
+  extractObsIdsFromRef,
+  findStaleDataFiles,
+  getEmbeddingProviderInConfig,
+  parseConceptTags,
+  parseTimestampMs,
+  resolveEffectiveOptions,
+  restartServiceViaEnsure
+} from '../templates/memorix/prune-snapshots.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-setup-suite-'));
@@ -151,7 +162,7 @@ test('setup-memorix.mjs --skip-fastembed sets embedding provider = "off" in newl
   assert.match(cfg, /^provider\s*=\s*"off"/m);
 });
 
-test('patchMemorixHybridSupport applies all 7 hybrid/stability patches cleanly, produces valid JS, and is idempotent', () => {
+test('patchMemorixHybridSupport applies all 11 hybrid/stability patches cleanly, produces valid JS, and is idempotent', async () => {
   const fakePkg = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-patch-'));
   fs.mkdirSync(path.join(fakePkg, 'dist', 'cli'), { recursive: true });
   const sampleDist = `
@@ -195,6 +206,77 @@ async function prepareSearchIndex(store2, projectId, persistedIds) {
     queueVectorBackfill(projectId);
   }
 }
+async function queueMissingVectorsNonLazy(persistedSemanticIds) {
+  const projectsWithMissingVectors = new Set();
+  for (const obs of observations) {
+    if (!hasObservationVector(obs.projectId, obs.id) && !persistedSemanticIds?.has(semanticVectorKey(obs.projectId, obs.id))) {
+      markVectorMissing(obs.id, obs.projectId);
+      projectsWithMissingVectors.add(obs.projectId);
+    }
+  }
+  return [...projectsWithMissingVectors];
+}
+async function ensureFreshObservations(options = {}) {
+  if (!projectDir) return false;
+  const loadCorpus = options.loadCorpus !== false;
+  try {
+    const store2 = getObservationStore();
+    const wasStale = await store2.ensureFresh();
+    if (!corpusLoaded && loadCorpus) {
+      observations = await store2.loadAll();
+      nextId = await store2.loadIdCounter();
+      corpusLoaded = true;
+      largeCorpusLazyMode = false;
+      searchIndexPrepared = false;
+      return true;
+    }
+    if (wasStale) {
+      nextId = await store2.loadIdCounter();
+      if (corpusLoaded) {
+        observations = await store2.loadAll();
+        await reindexObservations();
+        searchIndexPrepared = true;
+      }
+      return true;
+    }
+  } catch {
+  }
+  return false;
+}
+async function reindexObservations() {
+  if (observations.length === 0) return 0;
+  await resetDb();
+  const provider2 = await getEmbeddingProvider();
+  const canBatchEmbedAtStartup = provider2 !== null && !provider2.name.startsWith("api-");
+  return canBatchEmbedAtStartup ? 1 : 0;
+}
+async function backfillVectorEmbeddings(options = {}, observationById = new Map()) {
+  const limit2 = Number.isFinite(options.limit) ? Math.max(1, Math.floor(options.limit)) : Number.POSITIVE_INFINITY;
+  const ids = [...vectorMissingIds].filter((id) => !options.projectId || observationById.get(id)?.projectId === options.projectId).slice(0, limit2);
+  const candidates = [];
+  for (const id of ids) {
+    const observation = observationById.get(id);
+    if (!observation) {
+      clearVectorMissing(id);
+      continue;
+    }
+    candidates.push(observation);
+  }
+  return { attempted: ids.length, candidates };
+}
+class MockCodeGraphStore {
+  constructor(db) { this.db = db; }
+  compactStorage() {
+    try {
+      this.db.pragma("wal_checkpoint(TRUNCATE)");
+    } catch {
+    }
+    try {
+      this.db.exec("VACUUM");
+    } catch {
+    }
+  }
+}
 `;
   const targetFile = path.join(fakePkg, 'dist', 'cli', 'index.js');
   fs.writeFileSync(targetFile, sampleDist, 'utf8');
@@ -223,7 +305,15 @@ async function prepareSearchIndex(store2, projectId, persistedIds) {
   assert.match(patched, /busy_timeout = 15000/);
   assert.match(patched, /delayMs: result\.attempted === 0 \? VECTOR_RETRY_DELAY_MS : 2000/);
   assert.match(patched, /loadByProject\(projectId, \{ status: "active" \}\)/);
+  assert.match(patched, /_backfillEligibleNonLazy\(obs\)/);
   assert.match(patched, /sourceDetail !== "hook"/);
+  assert.match(patched, /largeCorpusLazyMode = Boolean\(observations\.length >= resolveOramaHydrationThreshold\(\) && store2\.hasLexicalIndex\?\.\(\)\);/);
+  assert.match(patched, /if \(!largeCorpusLazyMode\) \{\s*largeCorpusLazyMode = true;\s*await resetDb\(\);/);
+  assert.match(patched, /if \(projectDir && observations\.length >= resolveOramaHydrationThreshold\(\) && getObservationStore\(\)\.hasLexicalIndex\?\.\(\)\)/);
+  assert.match(patched, /canBatchEmbedAtStartup = provider2 !== null && !provider2\.name\.startsWith\("api-"\) && observations\.length <= 64;/);
+  assert.match(patched, /const _eligibleIds = \[\];/);
+  assert.match(patched, /if \(!observation \|\| \(observation\.status \?\? "active"\) !== "active"/);
+  assert.match(patched, /_pc \* _ps <= 32 \* 1024 \* 1024/);
 
   // Must remain syntactically valid JavaScript
   const syntaxCheck = spawnSync(process.execPath, ['--check', targetFile], { encoding: 'utf8' });
@@ -232,6 +322,225 @@ async function prepareSearchIndex(store2, projectId, persistedIds) {
   // Idempotent on second run
   const res2 = patchMemorixHybridSupport(fakePkg);
   assert.equal(res2.patched, 0);
+
+  // Runtime behavioral check on the patched non-lazy prepareSearchIndex, ensureFreshObservations, reindexObservations, backfillVectorEmbeddings, and compactStorage
+  const runtimeHarness = path.join(fakePkg, 'runtime-check.mjs');
+  const runtimeBlock = patched.slice(patched.indexOf('async function queueMissingVectorsNonLazy'));
+  fs.writeFileSync(runtimeHarness, `
+let projectDir = '/tmp/data';
+let observations = [];
+let nextId = 1;
+let corpusLoaded = false;
+let largeCorpusLazyMode = true;
+let searchIndexPrepared = true;
+let resetDbCalls = 0;
+let getDbCalls = 0;
+let staleFlag = false;
+let threshold = 1;
+const vectorMissingIds = new Set();
+const vectorMissingProjectIds = new Map();
+let cleared = [];
+const rows = [
+  { id: 1, projectId: 'pA', status: 'active', source: 'agent', sourceDetail: 'explicit' },
+  { id: 2, projectId: 'pA', status: 'active', source: 'agent', sourceDetail: 'hook' },
+  { id: 3, projectId: 'pA', status: 'resolved', source: 'agent', sourceDetail: 'explicit' },
+  { id: 4, projectId: 'pA', status: 'archived', source: 'git', sourceDetail: 'git-ingest' }
+];
+const store = {
+  hasLexicalIndex: () => true,
+  ensureFresh: async () => staleFlag,
+  loadAll: async () => rows.slice(),
+  loadIdCounter: async () => rows.length + 1
+};
+const getObservationStore = () => store;
+const resolveOramaHydrationThreshold = () => threshold;
+const resetDb = async () => { resetDbCalls++; };
+const getDb = async () => { getDbCalls++; return {}; };
+const getEmbeddingProvider = async () => ({ name: 'fastembed-bge-small' });
+const hasObservationVector = () => false;
+const semanticVectorKey = (p, id) => p + ':' + id;
+const markVectorMissing = (id, proj) => { vectorMissingIds.add(id); vectorMissingProjectIds.set(id, proj); };
+const clearVectorMissing = (id) => { vectorMissingIds.delete(id); vectorMissingProjectIds.delete(id); cleared.push(id); };
+${runtimeBlock}
+export async function runCheck() {
+  // 1) Initial loadCorpus=true on large corpus must preserve largeCorpusLazyMode and keep searchIndexPrepared=true
+  await ensureFreshObservations({ loadCorpus: true });
+  const afterLoad = { corpusLoaded, largeCorpusLazyMode, searchIndexPrepared, obsLen: observations.length };
+
+  // 2) Stale reload while already in largeCorpusLazyMode must NOT call resetDb/reindexObservations
+  staleFlag = true;
+  await ensureFreshObservations({ loadCorpus: true });
+  const afterStaleAlreadyLazy = { largeCorpusLazyMode, resetDbCalls, getDbCalls };
+
+  // 2b) Stale reload transitioning false -> true (crossed threshold from hydrated Orama) MUST release Orama via resetDb()
+  largeCorpusLazyMode = false;
+  await ensureFreshObservations({ loadCorpus: true });
+  const afterStaleTransition = { largeCorpusLazyMode, resetDbCalls, getDbCalls };
+
+  // 3) Direct reindexObservations on large corpus must short-circuit with return 0
+  const directLarge = await reindexObservations();
+  const afterDirectLarge = { directLarge, resetDbCalls, getDbCalls };
+
+  // 4) Non-lazy prepareSearchIndex path (forceCorpusLoad) must only queue active non-hook observations
+  vectorMissingIds.clear();
+  vectorMissingProjectIds.clear();
+  observations = rows.slice();
+  const nonLazyProjects = await queueMissingVectorsNonLazy(new Set());
+  const nonLazyMissing = [...vectorMissingIds];
+
+  // 5) Small corpus (>64 items without persistent threshold) must disable synchronous local ONNX batch embed
+  threshold = 10000;
+  observations = Array.from({ length: 65 }, (_, i) => ({ id: i + 1, status: 'active' }));
+  const overCap = await reindexObservations();
+  observations = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, status: 'active' }));
+  const underCap = await reindexObservations();
+
+  // 6) backfillVectorEmbeddings must clear >limit ineligible/orphan IDs BEFORE .slice(0, limit) and keep other projects intact
+  vectorMissingIds.clear();
+  vectorMissingProjectIds.clear();
+  cleared = [];
+  const byId = new Map();
+  // 15 hook/resolved/archived IDs in pA + 1 resolved ID missing from observationById (active-only load) + 1 ID in pB
+  for (let i = 100; i < 115; i++) {
+    const item = { id: i, projectId: 'pA', status: i % 3 === 0 ? 'resolved' : 'active', source: 'agent', sourceDetail: i % 3 === 0 ? 'explicit' : 'hook' };
+    byId.set(i, item);
+    markVectorMissing(i, 'pA');
+  }
+  markVectorMissing(200, 'pA'); // stale resolved ID absent from active-only observationById
+  markVectorMissing(300, 'pB'); // different project ID present in byId; must NOT be cleared during pA run
+  byId.set(300, { id: 300, projectId: 'pB', status: 'resolved', source: 'agent', sourceDetail: 'explicit' });
+  markVectorMissing(301, 'pB'); // different project ID ABSENT from byId; exercises vectorMissingProjectIds fallback
+  const activeA1 = { id: 401, projectId: 'pA', status: 'active', source: 'agent', sourceDetail: 'explicit' };
+  const activeA2 = { id: 402, projectId: 'pA', status: 'active', source: 'git', sourceDetail: 'git-ingest' };
+  byId.set(401, activeA1);
+  byId.set(402, activeA2);
+  markVectorMissing(401, 'pA');
+  markVectorMissing(402, 'pA');
+
+  const backfillDefault = await backfillVectorEmbeddings({ projectId: 'pA', limit: 12 }, byId);
+  const remainingAfterDefault = [...vectorMissingIds];
+
+  // 6b) Opt-in MEMORIX_BACKFILL_HOOK_TRACES=1 keeps active hook observations eligible
+  vectorMissingIds.clear();
+  vectorMissingProjectIds.clear();
+  const prevOptIn = process.env.MEMORIX_BACKFILL_HOOK_TRACES;
+  let backfillOptIn;
+  try {
+    process.env.MEMORIX_BACKFILL_HOOK_TRACES = '1';
+    const hookActive = { id: 501, projectId: 'pA', status: 'active', source: 'agent', sourceDetail: 'hook' };
+    const hookResolved = { id: 502, projectId: 'pA', status: 'resolved', source: 'agent', sourceDetail: 'hook' };
+    const optMap = new Map([[501, hookActive], [502, hookResolved]]);
+    markVectorMissing(501, 'pA');
+    markVectorMissing(502, 'pA');
+    backfillOptIn = await backfillVectorEmbeddings({ projectId: 'pA', limit: 12 }, optMap);
+  } finally {
+    if (prevOptIn === undefined) delete process.env.MEMORIX_BACKFILL_HOOK_TRACES;
+    else process.env.MEMORIX_BACKFILL_HOOK_TRACES = prevOptIn;
+  }
+
+  // 7) compactStorage runs VACUUM before wal_checkpoint for small DBs (<=32MB) and skips VACUUM for large DBs (>32MB)
+  const makeMockDb = (pages) => {
+    const ops = [];
+    return {
+      ops,
+      prepare: (sql) => ({ get: () => (sql.includes('page_count') ? { page_count: pages } : { page_size: 4096 }) }),
+      exec: (sql) => ops.push(sql),
+      pragma: (p) => ops.push(p)
+    };
+  };
+  const smallDb = makeMockDb(100);
+  new MockCodeGraphStore(smallDb).compactStorage();
+  const largeDb = makeMockDb(150000);
+  new MockCodeGraphStore(largeDb).compactStorage();
+  return {
+    afterLoad,
+    afterStaleAlreadyLazy,
+    afterStaleTransition,
+    afterDirectLarge,
+    nonLazyProjects,
+    nonLazyMissing,
+    overCap,
+    underCap,
+    backfillDefaultIds: backfillDefault.candidates.map((r) => r.id),
+    backfillDefaultAttempted: backfillDefault.attempted,
+    remainingAfterDefault,
+    backfillOptInIds: backfillOptIn.candidates.map((r) => r.id),
+    smallOps: smallDb.ops,
+    largeOps: largeDb.ops
+  };
+}
+`, 'utf8');
+  const prevHookEnv = process.env.MEMORIX_BACKFILL_HOOK_TRACES;
+  delete process.env.MEMORIX_BACKFILL_HOOK_TRACES;
+  let out;
+  try {
+    const { runCheck } = await import(pathToFileURL(runtimeHarness).href);
+    out = await runCheck();
+  } finally {
+    if (prevHookEnv === undefined) delete process.env.MEMORIX_BACKFILL_HOOK_TRACES;
+    else process.env.MEMORIX_BACKFILL_HOOK_TRACES = prevHookEnv;
+  }
+  assert.deepEqual(out.afterLoad, { corpusLoaded: true, largeCorpusLazyMode: true, searchIndexPrepared: true, obsLen: 4 });
+  assert.deepEqual(out.afterStaleAlreadyLazy, { largeCorpusLazyMode: true, resetDbCalls: 0, getDbCalls: 0 });
+  assert.deepEqual(out.afterStaleTransition, { largeCorpusLazyMode: true, resetDbCalls: 1, getDbCalls: 1 });
+  assert.deepEqual(out.afterDirectLarge, { directLarge: 0, resetDbCalls: 2, getDbCalls: 2 });
+  assert.deepEqual(out.nonLazyProjects, ['pA']);
+  assert.deepEqual(out.nonLazyMissing, [1]);
+  assert.equal(out.overCap, 0, 'Local ONNX startup batch embed must be disabled when observations.length > 64');
+  assert.equal(out.underCap, 1, 'Small local corpus <= 64 may still startup batch embed');
+  assert.deepEqual(out.backfillDefaultIds, [401, 402], 'Active IDs behind >limit ineligible IDs must still be selected in one pass');
+  assert.equal(out.backfillDefaultAttempted, 2);
+  assert.deepEqual(out.remainingAfterDefault, [300, 301, 401, 402], 'Must clear all ineligible/orphan pA IDs while preserving other project pB IDs (both in and absent from byId)');
+  assert.deepEqual(out.backfillOptInIds, [501], 'Opt-in MEMORIX_BACKFILL_HOOK_TRACES=1 keeps active hook obs but still filters resolved');
+  assert.deepEqual(out.smallOps, ['VACUUM', 'wal_checkpoint(TRUNCATE)']);
+  assert.deepEqual(out.largeOps, ['wal_checkpoint(TRUNCATE)']);
+
+  // 8) Migration regression: older patch #8 output (without resetDb() on false->true transition) upgrades cleanly & stays idempotent
+  const legacyPkg = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-patch8-upgrade-'));
+  fs.mkdirSync(path.join(legacyPkg, 'dist', 'cli'), { recursive: true });
+  const legacyFile = path.join(legacyPkg, 'dist', 'cli', 'index.js');
+  const legacyPatch8Dist = `
+async function ensureFreshObservations(options = {}) {
+  if (!projectDir) return false;
+  const loadCorpus = options.loadCorpus !== false;
+  try {
+    const store2 = getObservationStore();
+    const wasStale = await store2.ensureFresh();
+    if (!corpusLoaded && loadCorpus) {
+      observations = await store2.loadAll();
+      nextId = await store2.loadIdCounter();
+      corpusLoaded = true;
+      largeCorpusLazyMode = Boolean(observations.length >= resolveOramaHydrationThreshold() && store2.hasLexicalIndex?.());
+      if (!largeCorpusLazyMode) searchIndexPrepared = false;
+      return true;
+    }
+    if (wasStale) {
+      nextId = await store2.loadIdCounter();
+      if (corpusLoaded) {
+        observations = await store2.loadAll();
+        if (observations.length >= resolveOramaHydrationThreshold() && store2.hasLexicalIndex?.()) {
+          largeCorpusLazyMode = true;
+        } else {
+          await reindexObservations();
+        }
+        searchIndexPrepared = true;
+      }
+      return true;
+    }
+  } catch {
+  }
+  return false;
+}
+`;
+  fs.writeFileSync(legacyFile, legacyPatch8Dist, 'utf8');
+  const upgradeRes1 = patchMemorixHybridSupport(legacyPkg);
+  assert.equal(upgradeRes1.patched, 1);
+  const upgradedSrc = fs.readFileSync(legacyFile, 'utf8');
+  assert.match(upgradedSrc, /if \(!largeCorpusLazyMode\) \{\s*largeCorpusLazyMode = true;\s*await resetDb\(\);\s*await getDb\(\)\.catch\(\(\) => void 0\);\s*\}/);
+  const upgradeSyntax = spawnSync(process.execPath, ['--check', legacyFile], { encoding: 'utf8' });
+  assert.equal(upgradeSyntax.status, 0, upgradeSyntax.stderr);
+  const upgradeRes2 = patchMemorixHybridSupport(legacyPkg);
+  assert.equal(upgradeRes2.patched, 0, 'Upgraded legacy patch #8 file must be idempotent on second run');
 });
 
 test('patchFastembedMemory disables ONNX CPU memory arena, deterministically disposes tensors before yield (even for single .next() queryEmbed), and is idempotent', async () => {
@@ -722,4 +1031,437 @@ test('setup-memorix ESM fastembed resolution never leaks cross-prefix and handle
   assert.equal(safeRes.error?.code, 'EACCES');
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /\[warn\] failed to patch memorix under \/usr\/local\/lib\/node_modules\/memorix:.*EACCES/);
+});
+
+test('prune-snapshots.mjs resolveEffectiveOptions & findStaleDataFiles classify modes and stale cache/bak files safely', () => {
+  const dailyAuto = resolveEffectiveOptions(['--mode', 'auto', '--day-of-week', '2'], { env: {} });
+  assert.equal(dailyAuto.effectiveMode, 'daily');
+  assert.equal(dailyAuto.pruneHooks, false);
+  assert.equal(dailyAuto.trashStaleFiles, false);
+  assert.equal(dailyAuto.vacuum, false);
+  assert.equal(dailyAuto.manageService, false);
+  assert.equal(dailyAuto.keepPerProject, 3);
+
+  const weeklyAuto = resolveEffectiveOptions(['--mode', 'auto', '--day-of-week', '0'], { env: {} });
+  assert.equal(weeklyAuto.effectiveMode, 'weekly');
+  assert.equal(weeklyAuto.pruneHooks, true);
+  assert.equal(weeklyAuto.trashStaleFiles, true);
+  assert.equal(weeklyAuto.vacuum, true);
+  assert.equal(weeklyAuto.manageService, true);
+  assert.equal(weeklyAuto.keepPerProject, 3);
+  assert.equal(weeklyAuto.hookMinAgeDays, 14);
+
+  assert.equal(resolveEffectiveOptions(['--mode', 'weekly', '--hook-min-age-days', '30'], { env: {} }).hookMinAgeDays, 30);
+  assert.equal(resolveEffectiveOptions(['--mode', 'weekly'], { env: { MEMORIX_HOOK_MIN_AGE_DAYS: '21' } }).hookMinAgeDays, 21);
+  assert.equal(resolveEffectiveOptions(['--mode', 'weekly'], { env: { MEMORIX_HOOK_MIN_AGE_DAYS: '' } }).hookMinAgeDays, 14);
+  assert.equal(resolveEffectiveOptions(['--mode', 'weekly'], { env: { MEMORIX_HOOK_MIN_AGE_DAYS: '   ' } }).hookMinAgeDays, 14);
+  assert.equal(resolveEffectiveOptions(['--mode', 'weekly', '--hook-min-age-days', '   '], { env: {} }).hookMinAgeDays, 14);
+  assert.equal(resolveEffectiveOptions(['--mode', 'weekly', '--hook-min-age-days', '-5'], { env: {} }).hookMinAgeDays, 14);
+
+  // Reference & concept tag parsing helpers
+  assert.deepEqual(parseConceptTags('["Memorix","Keep","KeepAliveThread"]'), ['memorix', 'keep', 'keepalivethread']);
+  assert.deepEqual(parseConceptTags('pinned, architecture'), ['pinned', 'architecture']);
+  assert.equal(parseTimestampMs('not-a-date'), null);
+  assert.ok(parseTimestampMs('2026-10-01T00:00:00Z') > 0);
+  const extracted = new Set();
+  extractObsIdsFromRef('["observation:101","obs:102","evidence:observation:owner/repo:103"]', extracted, { allowBareNumeric: false });
+  extractObsIdsFromRef('[{"kind":"observation","id":104,"note":"line:999"}]', extracted, { allowBareNumeric: false });
+  extractObsIdsFromRef('{"observationId":105,"savedObsIds":[106,107],"otherCount":999}', extracted, { allowBareNumeric: false });
+  extractObsIdsFromRef('evidence:observation:p1:108;evidence:observation:p2:109|evidence:observation:p3:110}', extracted, { allowBareNumeric: false });
+  assert.deepEqual([...extracted].sort((a, b) => a - b), [101, 102, 103, 104, 105, 106, 107, 108, 109, 110]);
+
+  assert.throws(() => resolveEffectiveOptions(['--mode', 'bogus'], { env: {} }), /Invalid --mode/);
+
+  const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'prune-stale-files-'));
+  const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  const freshTime = new Date(Date.now() - 1 * 24 * 60 * 60 * 1000);
+  const mkFile = (name, mtime) => {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, 'x', 'utf8');
+    fs.utimesSync(p, mtime, mtime);
+  };
+  mkFile('memorix.db', oldTime);
+  mkFile('memorix.db.bak', oldTime);
+  mkFile('.embedding-api-cache.json', oldTime);
+  mkFile('.embedding-api-cache-meta.json', oldTime);
+  mkFile('.embedding-cache.bge-small-384d-20260730.json', oldTime);
+  mkFile('.embedding-cache.json', oldTime); // active cache — must NEVER be selected
+  mkFile('.embedding-dims-cache.json', oldTime); // active dims — must NEVER be selected
+  mkFile('.embedding-cache.e5-large-20261206.json', freshTime); // newer than 7 days
+
+  const forFastembed = findStaleDataFiles(dir, { embeddingProvider: 'fastembed', minAgeDays: 7 }).map((f) => f.name).sort();
+  assert.deepEqual(forFastembed, [
+    '.embedding-api-cache-meta.json',
+    '.embedding-api-cache.json',
+    '.embedding-cache.bge-small-384d-20260730.json',
+    'memorix.db.bak'
+  ]);
+
+  const forApi = findStaleDataFiles(dir, { embeddingProvider: 'api', minAgeDays: 7 }).map((f) => f.name).sort();
+  assert.deepEqual(forApi, [
+    '.embedding-cache.bge-small-384d-20260730.json',
+    'memorix.db.bak'
+  ]);
+
+  // Fail-closed: provider = 'auto' or missing config ('') must NOT trash API embedding cache
+  for (const ambiguousProvider of ['auto', '']) {
+    const resAmbiguous = findStaleDataFiles(dir, { embeddingProvider: ambiguousProvider, minAgeDays: 7 }).map((f) => f.name).sort();
+    assert.deepEqual(resAmbiguous, [
+      '.embedding-cache.bge-small-384d-20260730.json',
+      'memorix.db.bak'
+    ], `provider="${ambiguousProvider}" must fail-closed and preserve API embedding cache`);
+  }
+
+  const cfgPath = path.join(dir, 'config.toml');
+  fs.writeFileSync(cfgPath, '[agent]\nprovider = "openai"\n[embedding]\n# provider = "off"\nprovider = "fastembed"\n', 'utf8');
+  assert.equal(getEmbeddingProviderInConfig(cfgPath), 'fastembed');
+});
+
+test('prune-snapshots.mjs --mode daily preserves all observations while --mode weekly protects important & in-use memories fail-closed', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const fakeHome = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-maint-modes-'));
+  const dataDir = path.join(fakeHome, '.memorix', 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const dbPath = path.join(dataDir, 'memorix.db');
+  const logPath = path.join(fakeHome, '.memorix', 'maintenance.log');
+
+  fs.writeFileSync(path.join(fakeHome, '.memorix', 'config.toml'), '[embedding]\nprovider = "fastembed"\n', 'utf8');
+
+  const db = new DatabaseSync(dbPath);
+  const now = Date.now();
+  const oldIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const recentIso = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString();
+  db.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE observations (
+      id INTEGER PRIMARY KEY,
+      entityName TEXT NOT NULL DEFAULT 'mod',
+      type TEXT NOT NULL DEFAULT 'what-changed',
+      title TEXT NOT NULL,
+      concepts TEXT NOT NULL DEFAULT '[]',
+      createdAt TEXT,
+      updatedAt TEXT,
+      topicKey TEXT,
+      revisionCount INTEGER DEFAULT 1,
+      sessionId TEXT,
+      status TEXT NOT NULL,
+      source TEXT DEFAULT 'agent',
+      sourceDetail TEXT,
+      valueCategory TEXT
+    );
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT);
+    CREATE TABLE knowledge_claim_evidence (id TEXT PRIMARY KEY, evidenceKind TEXT, evidenceId TEXT);
+    CREATE TABLE long_term_memory_evidence (id TEXT PRIMARY KEY, kind TEXT, referenceId TEXT);
+    CREATE TABLE evidence_cards (id TEXT PRIMARY KEY, candidate_kind TEXT, candidate_id TEXT, verification TEXT DEFAULT 'unverified');
+    CREATE TABLE memory_feedback_states (project_id TEXT, candidate_kind TEXT, candidate_id TEXT, weight REAL DEFAULT 1.0, lifecycle_status TEXT DEFAULT 'active');
+    CREATE TABLE mini_skills (id INTEGER PRIMARY KEY, sourceObservationIds TEXT);
+    CREATE TABLE media_asset_links (id TEXT PRIMARY KEY, observation_id INTEGER);
+    CREATE TABLE task_continuity_events (id TEXT PRIMARY KEY, source_ref TEXT, evidence_json TEXT);
+    CREATE TABLE compaction_checkpoints (id TEXT PRIMARY KEY, status TEXT, details_json TEXT, summary TEXT);
+    CREATE TABLE observation_code_refs (id TEXT PRIMARY KEY, observationId INTEGER);
+    CREATE TABLE code_state_snapshots (id TEXT PRIMARY KEY, projectId TEXT, indexedAt TEXT, previousSnapshotId TEXT);
+    CREATE TABLE code_state_snapshot_files (snapshotId TEXT, path TEXT);
+    CREATE TABLE knowledge_pages (id TEXT PRIMARY KEY, snapshotId TEXT, status TEXT);
+    CREATE TABLE code_files (id TEXT PRIMARY KEY, projectId TEXT, path TEXT, snapshotId TEXT);
+    CREATE TABLE code_symbols (id TEXT PRIMARY KEY, projectId TEXT, fileId TEXT REFERENCES code_files(id), snapshotId TEXT, stale INTEGER DEFAULT 0);
+    CREATE TABLE code_edges (
+      id TEXT PRIMARY KEY,
+      projectId TEXT,
+      fromFileId TEXT REFERENCES code_files(id),
+      toFileId TEXT REFERENCES code_files(id),
+      fromSymbolId TEXT REFERENCES code_symbols(id),
+      toSymbolId TEXT REFERENCES code_symbols(id),
+      snapshotId TEXT
+    );
+    CREATE TABLE maintenance_jobs (id TEXT PRIMARY KEY, kind TEXT, status TEXT, lease_expires_at INTEGER, updated_at INTEGER);
+  `);
+  db.prepare("INSERT INTO meta VALUES ('storage_generation', '10')").run();
+  const insObs = db.prepare(`
+    INSERT INTO observations (id, entityName, type, title, concepts, createdAt, updatedAt, topicKey, revisionCount, sessionId, status, source, sourceDetail, valueCategory)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  // Protected by status / source / sourceDetail
+  insObs.run(1, 'mod', 'what-changed', 'explicit active', '[]', oldIso, null, null, 1, null, 'active', 'agent', 'explicit', null);
+  insObs.run(2, 'mod', 'what-changed', 'explicit resolved', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'explicit', null);
+  insObs.run(3, 'mod', 'what-changed', 'git archived', '[]', oldIso, null, null, 1, null, 'archived', 'git', 'git-ingest', null);
+  insObs.run(4, 'mod', 'what-changed', 'hook active', '[]', oldIso, null, null, 1, null, 'active', 'agent', 'hook', null);
+  // Genuinely old, unreferenced, low-value resolved/archived hook traces -> ONLY these two (5, 6) should be pruned!
+  insObs.run(5, 'mod', 'what-changed', 'old hook resolved junk', '["KeepAliveThread"]', oldIso, oldIso, null, 1, 'sess-done', 'resolved', 'agent', 'hook', 'ephemeral');
+  insObs.run(6, 'mod', 'discovery', 'old hook archived junk', '[]', oldIso, null, null, 1, 'sess-done', 'archived', 'agent', 'hook', 'contextual');
+  // Protected by immunity / high-value / grace-period / fail-closed rules
+  insObs.run(7, 'mod', 'what-changed', 'hook core valueCategory', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', 'core');
+  insObs.run(8, 'mod', 'decision', 'hook decision', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', 'contextual');
+  insObs.run(9, 'mod', 'gotcha', 'hook gotcha', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', 'contextual');
+  insObs.run(10, 'user-profile', 'what-changed', 'hook user profile', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(11, 'mod', 'what-changed', 'hook with topicKey', '[]', oldIso, null, 'arch/auth', 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(12, 'mod', 'what-changed', 'hook revised', '[]', oldIso, null, null, 2, null, 'archived', 'agent', 'hook', null);
+  insObs.run(13, 'mod', 'what-changed', 'hook protected tag', '["security","Pinned"]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(14, 'mod', 'what-changed', 'hook within 14d grace period', '[]', oldIso, recentIso, null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(15, 'mod', 'what-changed', 'hook unparseable timestamp', '[]', 'invalid-ts', null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(16, 'mod', 'what-changed', 'hook non-agent source', '[]', oldIso, null, null, 1, null, 'resolved', 'manual', 'hook', null);
+  // Protected by active cross-table references (in-use memories!)
+  insObs.run(17, 'mod', 'what-changed', 'hook in active session', '[]', oldIso, null, null, 1, 'sess-live', 'resolved', 'agent', 'hook', null);
+  insObs.run(18, 'mod', 'what-changed', 'hook backing knowledge claim', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(19, 'mod', 'what-changed', 'hook backing long-term memory', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(20, 'mod', 'what-changed', 'hook with verified evidence card', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(21, 'mod', 'what-changed', 'hook boosted by feedback', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(22, 'mod', 'what-changed', 'hook promoted to mini_skill', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(23, 'mod', 'what-changed', 'hook linked to media asset', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(24, 'mod', 'what-changed', 'hook referenced by task continuity', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(25, 'mod', 'what-changed', 'hook with malformed updatedAt despite old createdAt', '[]', oldIso, 'bad-updated-at', null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(26, 'mod', 'what-changed', 'hook indirectly referenced via evidence_cards.id', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(27, 'mod', 'what-changed', 'hook saved in active compaction checkpoint', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', null);
+  insObs.run(28, 'mod', 'what-changed', 'hook referenced via kind=card prefix', '[]', oldIso, null, null, 1, null, 'archived', 'agent', 'hook', null);
+  insObs.run(29, 'mod', 'what-changed', 'hook referenced via custom kind obs prefix', '[]', oldIso, null, null, 1, null, 'resolved', 'agent', 'hook', null);
+
+  db.prepare("INSERT INTO sessions VALUES ('sess-live', 'active'), ('sess-done', 'completed')").run();
+  db.prepare("INSERT INTO knowledge_claim_evidence VALUES ('kce-18', 'observation', 'observation:18'), ('kce-26', 'evidence_card', 'ec-opaque-26'), ('kce-28', 'card', 'card:ec-card-28'), ('kce-29', 'custom', 'obs:29'), ('kce-bare-nonobs', 'code', '5')").run();
+  db.prepare("INSERT INTO long_term_memory_evidence VALUES ('ltm-19', 'observation', 'obs:19')").run();
+  db.prepare("INSERT INTO evidence_cards VALUES ('ec-1', 'observation', '1', 'unverified'), ('ec-5', 'observation', '5', 'unverified'), ('ec-6', 'observation', '6', 'unverified'), ('ec-20', 'observation', '20', 'verified'), ('ec-opaque-26', 'observation', '26', 'unverified'), ('ec-card-28', 'observation', '28', 'unverified'), ('ec-nonnum', 'observation', 'non-numeric', 'unverified')").run();
+  db.prepare("INSERT INTO memory_feedback_states VALUES ('p1', 'observation', '21', 1.35, 'active')").run();
+  db.prepare("INSERT INTO mini_skills VALUES (1, '[22]')").run();
+  db.prepare("INSERT INTO media_asset_links VALUES ('mal-23', 23)").run();
+  db.prepare("INSERT INTO task_continuity_events VALUES ('tce-24', NULL, '[\"observation:24\"]')").run();
+  db.prepare("INSERT INTO compaction_checkpoints VALUES ('cc-active', 'active', '{\"savedObsIds\":[27]}', 'resume')").run();
+  db.prepare("INSERT INTO observation_code_refs VALUES ('r-1', 1), ('r-5', 5), ('r-6', 6), ('r-18', 18)").run();
+
+  // Snapshots & cross-FK edges: s0 pinned by active knowledge_pages -> kept; s1 unpinned -> pruned alongside cross-snapshot/NULL-snapshot/cross-project FK edges
+  db.prepare("INSERT INTO code_state_snapshots VALUES ('s0', 'p1', '2026-11-30T00:00:00Z', NULL), ('s1', 'p1', '2026-12-01T00:00:00Z', 's0'), ('s2', 'p1', '2026-12-02T00:00:00Z', 's1'), ('s3', 'p1', '2026-12-03T00:00:00Z', 's2'), ('s4', 'p1', '2026-12-04T00:00:00Z', 's3'), ('su', '__unresolved__', '2026-12-04T00:00:00Z', NULL)").run();
+  db.prepare("INSERT INTO knowledge_pages VALUES ('kp-1', 's0', 'active')").run();
+  db.prepare("INSERT INTO code_files VALUES ('f-ok', 'p1', 'src/a.mjs', 's4'), ('f-old', 'p1', 'src/old.mjs', 's1'), ('f-tmp', 'p1', 'tests/.tmp-engine/t.mjs', 's4'), ('f-unres', '__unresolved__', 'x.mjs', 'su')").run();
+  db.prepare("INSERT INTO code_symbols VALUES ('sym-ok', 'p1', 'f-ok', 's4', 0), ('sym-old', 'p1', 'f-old', 's1', 0), ('sym-tmp', 'p1', 'f-tmp', 's4', 0), ('sym-unres', '__unresolved__', 'f-unres', 'su', 0), ('sym-stale', 'p1', 'f-ok', 's4', 1)").run();
+  db.prepare("INSERT INTO code_edges VALUES ('e-ok', 'p1', 'f-ok', 'f-ok', 'sym-ok', 'sym-ok', 's4'), ('e-old', 'p1', 'f-old', 'f-old', 'sym-old', 'sym-old', 's1'), ('e-old-nullsnap', 'p1', 'f-ok', 'f-ok', 'sym-old', 'sym-ok', NULL), ('e-tmp-cross', 'p1', 'f-ok', 'f-ok', 'sym-tmp', 'sym-ok', 's4'), ('e-unres-cross', 'p1', 'f-ok', 'f-ok', 'sym-ok', 'sym-unres', 's4'), ('e-unres', '__unresolved__', 'f-ok', 'f-ok', 'sym-ok', 'sym-ok', NULL), ('e-stale', 'p1', 'f-ok', 'f-ok', 'sym-stale', 'sym-ok', 's4')").run();
+  db.prepare('INSERT INTO maintenance_jobs VALUES (?, ?, ?, ?, ?)').run('j-fail', 'claim-derive', 'failed', null, now);
+  db.prepare('INSERT INTO maintenance_jobs VALUES (?, ?, ?, ?, ?)').run('j-pending', 'vector-backfill', 'pending', null, now);
+  db.close();
+
+  // Fail-closed unit checks:
+  // (a) schema missing timestamp columns refuses to prune when hookMinAgeDays > 0
+  const strippedDb = new DatabaseSync(':memory:');
+  strippedDb.exec("CREATE TABLE observations (id INTEGER PRIMARY KEY, status TEXT, sourceDetail TEXT); INSERT INTO observations VALUES (1, 'archived', 'hook');");
+  const strippedSel = collectPrunableHookObservations(strippedDb, { nowMs: now, hookMinAgeDays: 14 });
+  assert.deepEqual(strippedSel.prunableIds, []);
+  assert.equal(strippedSel.reasonCounts.missingTimestampSchema, 1);
+  strippedDb.close();
+
+  // (b) evidence_cards missing verification column fails closed and protects all observations in evidence_cards
+  const noVerifyDb = new DatabaseSync(':memory:');
+  noVerifyDb.exec(`
+    CREATE TABLE observations (id INTEGER PRIMARY KEY, status TEXT, sourceDetail TEXT, createdAt TEXT);
+    CREATE TABLE evidence_cards (id TEXT PRIMARY KEY, candidate_kind TEXT, candidate_id TEXT);
+    INSERT INTO observations VALUES (10, 'archived', 'hook', '${oldIso}');
+    INSERT INTO evidence_cards VALUES ('ec-10', 'observation', '10');
+  `);
+  const noVerifySel = collectPrunableHookObservations(noVerifyDb, { nowMs: now, hookMinAgeDays: 14 });
+  assert.deepEqual(noVerifySel.prunableIds, []);
+  assert.equal(noVerifySel.reasonCounts.referencedInUse, 1);
+  noVerifyDb.close();
+
+  const pruneScript = path.join(ROOT, 'templates', 'memorix', 'prune-snapshots.mjs');
+  const env = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('MEMORIX_')) delete env[key];
+  }
+
+  // 0) Missing DB error is logged to --log-file before exiting non-zero
+  const missingHome = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-missing-db-'));
+  const missingLog = path.join(missingHome, 'missing.log');
+  const resMissing = spawnSync(process.execPath, [pruneScript, '--mode', 'daily', '--log-file', missingLog], {
+    encoding: 'utf8',
+    env: { ...env, HOME: missingHome, USERPROFILE: missingHome },
+    timeout: 15000
+  });
+  assert.equal(resMissing.status, 1);
+  assert.ok(fs.existsSync(missingLog));
+  assert.match(fs.readFileSync(missingLog, 'utf8'), /\[error\] Database not found:/);
+
+  // 1) Daily mode: cleans codegraph garbage + failed jobs + unpinned old snapshots, keeps pinned s0 & ALL 24 observations untouched
+  const resDaily = spawnSync(process.execPath, [pruneScript, '--mode', 'daily', '--log-file', logPath], { encoding: 'utf8', env, timeout: 15000 });
+  assert.equal(resDaily.status, 0, resDaily.stderr || resDaily.stdout);
+  assert.ok(fs.existsSync(logPath));
+  assert.match(fs.readFileSync(logPath, 'utf8'), /Mode: daily/);
+
+  const dbAfterDaily = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(dbAfterDaily.prepare('SELECT COUNT(*) AS n FROM observations').get().n, 29, 'Daily mode must leave all observations untouched');
+    assert.deepEqual(dbAfterDaily.prepare('SELECT id FROM code_state_snapshots ORDER BY id').all().map((r) => r.id), ['s0', 's2', 's3', 's4']);
+    assert.deepEqual(dbAfterDaily.prepare('SELECT id FROM code_files ORDER BY id').all().map((r) => r.id), ['f-ok']);
+    assert.deepEqual(dbAfterDaily.prepare('SELECT id FROM code_symbols ORDER BY id').all().map((r) => r.id), ['sym-ok']);
+    assert.deepEqual(dbAfterDaily.prepare('SELECT id FROM code_edges ORDER BY id').all().map((r) => r.id), ['e-ok']);
+    assert.deepEqual(dbAfterDaily.prepare('SELECT id FROM maintenance_jobs ORDER BY id').all().map((r) => r.id), ['j-pending']);
+  } finally {
+    dbAfterDaily.close();
+  }
+
+  // 2) Weekly mode (--no-manage-service --no-trash-stale-files): prunes ONLY old, unreferenced, low-value hook obs (5, 6); preserves ALL 27 protected & in-use memories!
+  const resWeekly = spawnSync(
+    process.execPath,
+    [pruneScript, '--mode', 'weekly', '--no-manage-service', '--no-trash-stale-files', '--log-file', logPath],
+    { encoding: 'utf8', env, timeout: 15000 }
+  );
+  assert.equal(resWeekly.status, 0, resWeekly.stderr || resWeekly.stdout);
+  assert.match(resWeekly.stdout, /VACUUM: OK/);
+  assert.match(resWeekly.stdout, /eligible=2, protectedByGuards=23/);
+
+  const dbAfterWeekly = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const remainingIds = dbAfterWeekly.prepare('SELECT id FROM observations ORDER BY id').all().map((r) => r.id);
+    assert.deepEqual(
+      remainingIds,
+      [1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+      'Weekly mode must preserve every active, non-hook, immune, high-value, recent, and in-use observation'
+    );
+    assert.deepEqual(
+      dbAfterWeekly.prepare('SELECT id FROM evidence_cards ORDER BY id').all().map((r) => r.id),
+      ['ec-1', 'ec-20', 'ec-card-28', 'ec-nonnum', 'ec-opaque-26']
+    );
+    assert.deepEqual(
+      dbAfterWeekly.prepare('SELECT id FROM observation_code_refs ORDER BY id').all().map((r) => r.id),
+      ['r-1', 'r-18']
+    );
+    assert.equal(
+      dbAfterWeekly.prepare("SELECT value FROM meta WHERE key = 'storage_generation'").get().value,
+      '11',
+      'Weekly hook pruning must bump storage_generation'
+    );
+  } finally {
+    dbAfterWeekly.close();
+  }
+});
+
+test('installMaintenanceSchedule generates Windows VBS + Scheduled Task (with schtasks fallback), macOS plist, and Linux systemd timer', () => {
+  const box = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-sched-'));
+  const pruneScript = path.join(box, '.memorix', 'prune-snapshots.mjs');
+
+  // Windows: Register-ScheduledTask succeeds
+  const calls = [];
+  const winRes = installMaintenanceSchedule(box, 'C:\\nvm4w\\nodejs\\node.exe', pruneScript, false, {
+    platform: 'win32',
+    registerOsTask: true,
+    spawnFn: (cmd, args, opts) => {
+      calls.push({ cmd, args, vbsEnv: opts?.env?.MEMORIX_MAINT_VBS });
+      return { status: 0, stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(winRes.registered, true);
+  assert.ok(fs.existsSync(winRes.wrapperPath));
+  const vbs = fs.readFileSync(winRes.wrapperPath, 'utf8');
+  assert.match(vbs, /rc = WshShell\.Run\(.*--mode auto --log-file.*", 0, True\)/);
+  assert.match(vbs, /WScript\.Quit rc/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'powershell');
+  assert.equal(calls[0].vbsEnv, winRes.wrapperPath);
+  assert.match(calls[0].args.join(' '), /\/\/B \/\/Nologo/);
+
+  // Windows: Register-ScheduledTask fails -> falls back to schtasks
+  const fbCalls = [];
+  const fbRes = installMaintenanceSchedule(box, 'C:\\nvm4w\\nodejs\\node.exe', pruneScript, false, {
+    platform: 'win32',
+    registerOsTask: true,
+    spawnFn: (cmd, args) => {
+      fbCalls.push({ cmd, args });
+      if (cmd === 'powershell') return { status: 1, stderr: 'access denied' };
+      return { status: 0, stdout: 'SUCCESS', stderr: '' };
+    }
+  });
+  assert.equal(fbRes.registered, true);
+  assert.deepEqual(fbCalls.map((c) => c.cmd), ['powershell', 'schtasks']);
+  assert.match(fbCalls[1].args.join(' '), /wscript\.exe \/\/B \/\/Nologo/);
+
+  // restartServiceViaEnsure falls back to memorix background start when ensure-serve-http.mjs is absent
+  const restartBox = fs.mkdtempSync(path.join(TMP_ROOT, 'memorix-restart-fb-'));
+  const restartLogs = [];
+  const restartSpawns = [];
+  const prevHydrationThreshold = process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD;
+  const prevFastembedCacheDir = process.env.MEMORIX_FASTEMBED_CACHE_DIR;
+  let restarted;
+  try {
+    delete process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD;
+    delete process.env.MEMORIX_FASTEMBED_CACHE_DIR;
+    restarted = restartServiceViaEnsure(restartBox, 3219, (m) => restartLogs.push(m), {
+      locateCliFn: () => '/fake/memorix/dist/cli/index.js',
+      spawnFn: (cmd, args, opts) => {
+        restartSpawns.push({ cmd, args, cwd: opts?.cwd, env: opts?.env });
+        return { status: 0, stdout: '', stderr: '' };
+      }
+    });
+  } finally {
+    if (prevHydrationThreshold === undefined) delete process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD;
+    else process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD = prevHydrationThreshold;
+    if (prevFastembedCacheDir === undefined) delete process.env.MEMORIX_FASTEMBED_CACHE_DIR;
+    else process.env.MEMORIX_FASTEMBED_CACHE_DIR = prevFastembedCacheDir;
+  }
+  assert.equal(restarted, true);
+  assert.equal(restartSpawns.length, 1);
+  assert.deepEqual(restartSpawns[0].args, ['/fake/memorix/dist/cli/index.js', 'background', 'start', '--port', '3219']);
+  assert.equal(restartSpawns[0].env.MEMORIX_HTTP_PORT, '3219');
+  assert.equal(restartSpawns[0].env.MEMORIX_ORAMA_HYDRATION_THRESHOLD, '1');
+  assert.equal(restartSpawns[0].env.MEMORIX_FASTEMBED_CACHE_DIR, path.join(restartBox, '.memorix', 'models'));
+
+  const missingRestartLogs = [];
+  const restartMissing = restartServiceViaEnsure(restartBox, 3219, (m) => missingRestartLogs.push(m), {
+    locateCliFn: () => ''
+  });
+  assert.equal(restartMissing, false);
+  assert.ok(missingRestartLogs.some((l) => l.includes('[warn] Cannot restart serve-http')));
+
+  // macOS LaunchAgent: registerOsTask=false writes escaped XML plist without calling launchctl
+  const macCalls = [];
+  const macUnreg = installMaintenanceSchedule(box, '/opt/node&co/bin/node', pruneScript, false, {
+    platform: 'darwin',
+    registerOsTask: false,
+    spawnFn: (cmd, args) => { macCalls.push([cmd, ...args]); return { status: 0 }; }
+  });
+  assert.equal(macUnreg.registered, false);
+  assert.equal(macCalls.length, 0);
+  assert.ok(fs.existsSync(macUnreg.wrapperPath));
+  const macXml = fs.readFileSync(macUnreg.wrapperPath, 'utf8');
+  assert.match(macXml, /com\.memorix\.maintenance/);
+  assert.match(macXml, /\/opt\/node&amp;co\/bin\/node/);
+  assert.match(macXml, /<key>AbandonProcessGroup<\/key><true\/>/);
+
+  // macOS LaunchAgent: registerOsTask=true loads via launchctl bootout + bootstrap (with load -w fallback)
+  const macReg = installMaintenanceSchedule(box, '/usr/local/bin/node', pruneScript, false, {
+    platform: 'darwin',
+    registerOsTask: true,
+    uid: 501,
+    spawnFn: (cmd, args) => { macCalls.push([cmd, ...args]); return { status: 0, stdout: '', stderr: '' }; }
+  });
+  assert.equal(macReg.registered, true);
+  assert.deepEqual(macCalls.map((c) => c.slice(0, 2)), [['launchctl', 'bootout'], ['launchctl', 'bootstrap']]);
+
+  // Linux systemd user timer: registerOsTask=false writes escaped ExecStart without calling systemctl
+  const linCalls = [];
+  const linUnreg = installMaintenanceSchedule(box, '/opt/100%/bin/node', pruneScript, false, {
+    platform: 'linux',
+    registerOsTask: false,
+    spawnFn: (cmd, args) => { linCalls.push([cmd, ...args]); return { status: 0 }; }
+  });
+  assert.equal(linUnreg.registered, false);
+  assert.equal(linCalls.length, 0);
+  assert.ok(fs.existsSync(linUnreg.wrapperPath));
+  const linService = fs.readFileSync(path.join(box, '.config', 'systemd', 'user', 'memorix-maintenance.service'), 'utf8');
+  assert.match(linService, /\/opt\/100%%\/bin\/node/);
+  assert.match(linService, /KillMode=process/);
+  assert.match(fs.readFileSync(linUnreg.wrapperPath, 'utf8'), /OnCalendar=\*-\*-\* 03:00:00/);
+
+  // Linux systemd user timer: registerOsTask=true runs daemon-reload + enable --now
+  const linReg = installMaintenanceSchedule(box, '/usr/bin/node', pruneScript, false, {
+    platform: 'linux',
+    registerOsTask: true,
+    spawnFn: (cmd, args) => { linCalls.push([cmd, ...args]); return { status: 0, stdout: '', stderr: '' }; }
+  });
+  assert.equal(linReg.registered, true);
+  assert.deepEqual(linCalls, [
+    ['systemctl', '--user', 'daemon-reload'],
+    ['systemctl', '--user', 'enable', '--now', 'memorix-maintenance.timer']
+  ]);
+
+  // Linux systemd user timer: systemctl failure returns registered=false
+  const linFail = installMaintenanceSchedule(box, '/usr/bin/node', pruneScript, false, {
+    platform: 'linux',
+    registerOsTask: true,
+    spawnFn: () => ({ status: 1, stderr: 'Failed to connect to bus' })
+  });
+  assert.equal(linFail.registered, false);
 });

@@ -29,6 +29,7 @@ function parseArgs(argv) {
     skipFastembed: false,
     skipInstall: false,
     noAutostart: false,
+    noSchedule: false,
     forceConfig: false,
     prune: false,
     dryRun: false
@@ -42,6 +43,7 @@ function parseArgs(argv) {
     else if (a === '--skip-fastembed') { opts.withFastembed = false; opts.skipFastembed = true; }
     else if (a === '--skip-install') opts.skipInstall = true;
     else if (a === '--no-autostart') opts.noAutostart = true;
+    else if (a === '--no-schedule') opts.noSchedule = true;
     else if (a === '--force-config') opts.forceConfig = true;
     else if (a === '--prune') opts.prune = true;
     else if (a === '--dry-run') opts.dryRun = true;
@@ -60,7 +62,8 @@ Options:
   --with-fastembed    Install/upgrade fastembed@^3.0.0 for local hybrid vector + FTS5 search (default)
   --skip-fastembed    Skip installing fastembed@^3.0.0 (pure SQLite FTS5/BM25 only)
   --skip-install      Skip global npm package installation (memorix / fastembed)
-  --no-autostart      Skip OS auto-start registration and starting serve-http
+  --no-autostart      Skip OS auto-start & maintenance schedule registration and starting serve-http
+  --no-schedule       Skip registering the daily 03:00 DB maintenance scheduled job
   --force-config      Overwrite existing ~/.memorix/config.toml
   --prune             Run prune-snapshots.mjs after setup
   --dry-run           Show actions without writing files or running npm
@@ -348,6 +351,179 @@ X-GNOME-Autostart-enabled=true
   console.log(`[ok] autostart (Linux XDG): ${desktopPath}`);
 }
 
+function escapeXmlText(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function escapeSystemdExecArg(val) {
+  return String(val ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/%/g, '%%');
+}
+
+export function installMaintenanceSchedule(homeDir, nodeExe, pruneScript, dryRun, { platform = process.platform, registerOsTask = samePath(homeDir, os.homedir()), spawnFn = spawnSync, uid = (typeof process.getuid === 'function' ? process.getuid() : null) } = {}) {
+  const memorixDir = path.join(homeDir, '.memorix');
+  const logPath = path.join(memorixDir, 'maintenance.log');
+
+  if (platform === 'win32') {
+    const vbsPath = path.join(memorixDir, 'memorix-maintenance.vbs');
+    const vbs = [
+      'Set FSO = CreateObject("Scripting.FileSystemObject")',
+      'Set WshShell = CreateObject("WScript.Shell")',
+      `nodeExe = "${nodeExe.replace(/"/g, '""')}"`,
+      'If Not FSO.FileExists(nodeExe) Then nodeExe = "node"',
+      `rc = WshShell.Run("""" & nodeExe & """ ""${pruneScript.replace(/"/g, '""')}"" --mode auto --log-file ""${logPath.replace(/"/g, '""')}""", 0, True)`,
+      'WScript.Quit rc',
+      ''
+    ].join('\r\n');
+    if (dryRun) {
+      console.log(`[dry-run] write ${vbsPath}`);
+      if (registerOsTask) console.log('[dry-run] register Windows Scheduled Task "MemorixMaintenance" (daily 03:00)');
+      return { wrapperPath: vbsPath, registered: false };
+    }
+    fs.mkdirSync(memorixDir, { recursive: true });
+    fs.writeFileSync(vbsPath, vbs, 'utf8');
+    console.log(`[ok] maintenance launcher: ${vbsPath}`);
+    if (!registerOsTask) {
+      return { wrapperPath: vbsPath, registered: false };
+    }
+
+    const psScript = [
+      '$ErrorActionPreference = "Stop"',
+      '$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument ("//B //Nologo `"" + $env:MEMORIX_MAINT_VBS + "`"")',
+      '$trigger = New-ScheduledTaskTrigger -Daily -At "03:00"',
+      '$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew',
+      'Register-ScheduledTask -TaskName "MemorixMaintenance" -Action $action -Trigger $trigger -Settings $settings -Description "Memorix daily lightweight DB optimization (03:00) and weekly Sunday deep cleanup + VACUUM" -Force | Out-Null'
+    ].join('; ');
+    const r = spawnFn('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20000,
+      env: { ...process.env, MEMORIX_MAINT_VBS: vbsPath }
+    });
+    if (!r.error && r.status === 0) {
+      console.log('[ok] scheduled task (Windows): MemorixMaintenance (daily 03:00, deep VACUUM on Sundays)');
+      return { wrapperPath: vbsPath, registered: true };
+    }
+    const fallback = spawnFn('schtasks', ['/Create', '/F', '/SC', 'DAILY', '/ST', '03:00', '/TN', 'MemorixMaintenance', '/TR', `wscript.exe //B //Nologo "${vbsPath}"`], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20000
+    });
+    if (!fallback.error && fallback.status === 0) {
+      console.log('[ok] scheduled task (Windows schtasks): MemorixMaintenance (daily 03:00, deep VACUUM on Sundays)');
+      return { wrapperPath: vbsPath, registered: true };
+    }
+    console.warn(`[warn] Failed to register Windows Scheduled Task MemorixMaintenance: ${(r.stderr || fallback.stderr || r.error?.message || '').trim()}`);
+    return { wrapperPath: vbsPath, registered: false };
+  }
+
+  if (platform === 'darwin') {
+    const plistDir = path.join(homeDir, 'Library', 'LaunchAgents');
+    const plistPath = path.join(plistDir, 'com.memorix.maintenance.plist');
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.memorix.maintenance</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXmlText(nodeExe)}</string>
+    <string>${escapeXmlText(pruneScript)}</string>
+    <string>--mode</string>
+    <string>auto</string>
+    <string>--log-file</string>
+    <string>${escapeXmlText(logPath)}</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>3</integer>
+    <key>Minute</key><integer>0</integer>
+  </dict>
+  <key>AbandonProcessGroup</key><true/>
+</dict>
+</plist>
+`;
+    if (dryRun) {
+      console.log(`[dry-run] write ${plistPath}`);
+      if (registerOsTask) console.log(`[dry-run] load macOS LaunchAgent ${plistPath}`);
+      return { wrapperPath: plistPath, registered: false };
+    }
+    fs.mkdirSync(plistDir, { recursive: true });
+    fs.writeFileSync(plistPath, plist, 'utf8');
+    console.log(`[ok] maintenance schedule (macOS LaunchAgent): ${plistPath}`);
+    if (!registerOsTask) {
+      return { wrapperPath: plistPath, registered: false };
+    }
+    let loaded = false;
+    let lastErr = '';
+    if (Number.isInteger(uid)) {
+      spawnFn('launchctl', ['bootout', `gui/${uid}`, plistPath], { encoding: 'utf8', timeout: 10000 });
+      const bs = spawnFn('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { encoding: 'utf8', timeout: 10000 });
+      if (!bs.error && bs.status === 0) loaded = true;
+      else lastErr = (bs.stderr || bs.error?.message || '').trim();
+    }
+    if (!loaded) {
+      const ld = spawnFn('launchctl', ['load', '-w', plistPath], { encoding: 'utf8', timeout: 10000 });
+      if (!ld.error && ld.status === 0) loaded = true;
+      else lastErr = (ld.stderr || ld.error?.message || lastErr || '').trim();
+    }
+    if (!loaded) {
+      console.warn(`[warn] Wrote ${plistPath} but could not load LaunchAgent into launchd (${lastErr}). Run: launchctl load -w "${plistPath}"`);
+    }
+    return { wrapperPath: plistPath, registered: loaded };
+  }
+
+  const systemdDir = path.join(homeDir, '.config', 'systemd', 'user');
+  const servicePath = path.join(systemdDir, 'memorix-maintenance.service');
+  const timerPath = path.join(systemdDir, 'memorix-maintenance.timer');
+  const service = `[Unit]
+Description=Memorix DB Maintenance (daily light / Sunday deep VACUUM)
+
+[Service]
+Type=oneshot
+KillMode=process
+ExecStart="${escapeSystemdExecArg(nodeExe)}" "${escapeSystemdExecArg(pruneScript)}" --mode auto --log-file "${escapeSystemdExecArg(logPath)}"
+`;
+  const timer = `[Unit]
+Description=Run Memorix DB Maintenance daily at 03:00
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`;
+  if (dryRun) {
+    console.log(`[dry-run] write ${servicePath} & ${timerPath}`);
+    if (registerOsTask) console.log('[dry-run] enable systemd user timer memorix-maintenance.timer');
+    return { wrapperPath: timerPath, registered: false };
+  }
+  fs.mkdirSync(systemdDir, { recursive: true });
+  fs.writeFileSync(servicePath, service, 'utf8');
+  fs.writeFileSync(timerPath, timer, 'utf8');
+  console.log(`[ok] maintenance schedule (Linux systemd user timer): ${timerPath}`);
+  if (!registerOsTask) {
+    return { wrapperPath: timerPath, registered: false };
+  }
+  const reload = spawnFn('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8', timeout: 10000 });
+  const enable = (!reload.error && reload.status === 0)
+    ? spawnFn('systemctl', ['--user', 'enable', '--now', 'memorix-maintenance.timer'], { encoding: 'utf8', timeout: 10000 })
+    : reload;
+  const enabled = !reload.error && reload.status === 0 && !enable.error && enable.status === 0;
+  if (!enabled) {
+    console.warn(`[warn] Wrote systemd timer units but could not enable memorix-maintenance.timer (${(enable.stderr || enable.error?.message || '').trim()}). Run: systemctl --user daemon-reload && systemctl --user enable --now memorix-maintenance.timer`);
+  }
+  return { wrapperPath: timerPath, registered: enabled };
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -501,7 +677,11 @@ function main() {
   };
 
   if (!opts.noAutostart) {
-    installAutostart(opts.home, autostartNodeExe(), ensureDest, opts.dryRun);
+    const stableAutostartNode = autostartNodeExe();
+    installAutostart(opts.home, stableAutostartNode, ensureDest, opts.dryRun);
+    if (!opts.noSchedule) {
+      installMaintenanceSchedule(opts.home, stableAutostartNode, pruneDest, opts.dryRun);
+    }
     if (!opts.dryRun) {
       const res = spawnSync(nodeExe, [ensureDest], { stdio: 'inherit', env: childEnv });
       if (res.error || res.status !== 0) {

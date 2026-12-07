@@ -50,8 +50,18 @@ function writeFileAtomic(targetPath, content) {
  *     observations persist 384d vectors into LanceDB.
  *  5. Raises SQLite busy_timeout from 5000ms -> 15000ms to prevent write-lock timeouts during concurrent git post-commit.
  *  6. Paces in-process vector-backfill batches (delayMs: 2000 instead of 0) to prevent HTTP event-loop stalls.
- *  7. Limits prepareSearchIndex missing-vector scanning to active, non-hook observations (opt-in hook traces via
- *     MEMORIX_BACKFILL_HOOK_TRACES=1) so resolved/archived observations cannot trap vector-backfill in an infinite loop.
+ *  7. Limits prepareSearchIndex missing-vector scanning (both lazy and non-lazy/forceCorpusLoad paths) to active,
+ *     non-hook observations (opt-in hook traces via MEMORIX_BACKFILL_HOOK_TRACES=1) so resolved/archived/hook
+ *     observations cannot trap vector-backfill in an infinite loop.
+ *  8. Preserves largeCorpusLazyMode in ensureFreshObservations() (releasing stale Orama DB via resetDb() when
+ *     transitioning false -> true) and skips full Orama reindexObservations() on stale reloads when SQLite
+ *     lexical/persistent search is active.
+ *  9. Guards reindexObservations() to return early under persistent large-corpus mode and caps local startup
+ *     batch-embedding to <= 64 observations so local ONNX providers never stall serve-http event loops.
+ * 10. Filters and clears orphan/resolved/archived/hook IDs in backfillVectorEmbeddings() BEFORE .slice(0, limit)
+ *     so ineligible IDs never exhaust maintenance job max_attempts or leave stale vectorMissingIds entries.
+ * 11. Fixes CodeGraphStore.compactStorage() ordering (runs wal_checkpoint(TRUNCATE) AFTER VACUUM, and skips
+ *     synchronous VACUUM when DB > 32MB) so codegraph refreshes never stall for 12s+ or leave a 500MB+ WAL file.
  */
 export function patchMemorixHybridSupport(memorixPkgDir, { dryRun = false } = {}) {
   const result = { checked: 0, patched: 0, files: [] };
@@ -100,10 +110,59 @@ export function patchMemorixHybridSupport(memorixPkgDir, { dryRun = false } = {}
       'delayMs: result.attempted === 0 ? VECTOR_RETRY_DELAY_MS : 2000'
     );
 
-    // 7. Only scan active non-hook observations in prepareSearchIndex (prevents resolved/archived infinite backfill loop)
+    // 7a. Only scan active non-hook observations in prepareSearchIndex lazy path
     next = next.replace(
       /const projectObservations = await (store\d*)\.loadByProject\(projectId\);\s*for \(const observation of projectObservations\) \{\s*if \(!persistedIds\?\.has\(semanticVectorKey\(observation\.projectId, observation\.id\)\)\) markVectorMissing\(observation\.id, observation\.projectId\);\s*\}\s*if \(projectObservations\.some\(\(observation\) => !persistedIds\?\.has\(semanticVectorKey\(observation\.projectId, observation\.id\)\)\)\) \{\s*queueVectorBackfill\(projectId\);\s*\}/g,
       'const projectObservations = await $1.loadByProject(projectId, { status: "active" });\n        const _backfillEligible = (o) => (o.status ?? "active") === "active" && (process.env.MEMORIX_BACKFILL_HOOK_TRACES === "1" || (o.source !== "hook" && o.sourceDetail !== "hook"));\n        for (const observation of projectObservations) {\n          if (_backfillEligible(observation) && !persistedIds?.has(semanticVectorKey(observation.projectId, observation.id))) markVectorMissing(observation.id, observation.projectId);\n        }\n        if (projectObservations.some((observation) => _backfillEligible(observation) && !persistedIds?.has(semanticVectorKey(observation.projectId, observation.id)))) {\n          queueVectorBackfill(projectId);\n        }'
+    );
+
+    // 7b. Also filter active non-hook observations in prepareSearchIndex non-lazy path (e.g. vector-backfill-runner forceCorpusLoad)
+    next = next.replace(
+      /for \(const obs of observations\) \{\s*if \(!hasObservationVector\(obs\.projectId, obs\.id\) && !persistedSemanticIds\?\.has\(semanticVectorKey\(obs\.projectId, obs\.id\)\)\) \{\s*markVectorMissing\(obs\.id, obs\.projectId\);\s*projectsWithMissingVectors\.add\(obs\.projectId\);\s*\}\s*\}/g,
+      'const _backfillEligibleNonLazy = (o) => (o.status ?? "active") === "active" && (process.env.MEMORIX_BACKFILL_HOOK_TRACES === "1" || (o.source !== "hook" && o.sourceDetail !== "hook"));\n      for (const obs of observations) {\n        if (_backfillEligibleNonLazy(obs) && !hasObservationVector(obs.projectId, obs.id) && !persistedSemanticIds?.has(semanticVectorKey(obs.projectId, obs.id))) {\n          markVectorMissing(obs.id, obs.projectId);\n          projectsWithMissingVectors.add(obs.projectId);\n        }\n      }'
+    );
+
+    // 8. Preserve largeCorpusLazyMode in ensureFreshObservations() and skip full Orama reindex on stale reloads
+    //    (releasing any prior hydrated Orama instance via resetDb() when transitioning false -> true)
+    next = next.replace(
+      /if \(!corpusLoaded && loadCorpus\) \{\s*observations = await (store\d*)\.loadAll\(\);\s*nextId = await \1\.loadIdCounter\(\);\s*corpusLoaded = true;\s*largeCorpusLazyMode = false;\s*searchIndexPrepared = false;\s*return true;\s*\}\s*if \(wasStale\) \{\s*nextId = await \1\.loadIdCounter\(\);\s*if \(corpusLoaded\) \{\s*observations = await \1\.loadAll\(\);\s*await reindexObservations\(\);\s*searchIndexPrepared = true;\s*\}\s*return true;\s*\}/g,
+      'if (!corpusLoaded && loadCorpus) {\n      observations = await $1.loadAll();\n      nextId = await $1.loadIdCounter();\n      corpusLoaded = true;\n      largeCorpusLazyMode = Boolean(observations.length >= resolveOramaHydrationThreshold() && $1.hasLexicalIndex?.());\n      if (!largeCorpusLazyMode) searchIndexPrepared = false;\n      return true;\n    }\n    if (wasStale) {\n      nextId = await $1.loadIdCounter();\n      if (corpusLoaded) {\n        observations = await $1.loadAll();\n        if (observations.length >= resolveOramaHydrationThreshold() && $1.hasLexicalIndex?.()) {\n          if (!largeCorpusLazyMode) {\n            largeCorpusLazyMode = true;\n            await resetDb();\n            await getDb().catch(() => void 0);\n          }\n        } else {\n          await reindexObservations();\n        }\n        searchIndexPrepared = true;\n      }\n      return true;\n    }'
+    );
+    // Upgrade older patch #8 installs that set largeCorpusLazyMode = true without releasing hydrated Orama DB
+    next = next.replace(
+      /if \(observations\.length >= resolveOramaHydrationThreshold\(\) && (store\d*)\.hasLexicalIndex\?\.\(\)\) \{\s*largeCorpusLazyMode = true;\s*\} else \{\s*await reindexObservations\(\);\s*\}/g,
+      'if (observations.length >= resolveOramaHydrationThreshold() && $1.hasLexicalIndex?.()) {\n          if (!largeCorpusLazyMode) {\n            largeCorpusLazyMode = true;\n            await resetDb();\n            await getDb().catch(() => void 0);\n          }\n        } else {\n          await reindexObservations();\n        }'
+    );
+
+    // 9a. Short-circuit reindexObservations() when persistent SQLite/LanceDB search is active
+    next = next.replace(
+      /async function reindexObservations\(\) \{\s*if \(observations\.length === 0\) return 0;\s*await resetDb\(\);/g,
+      'async function reindexObservations() {\n  if (observations.length === 0) return 0;\n  if (projectDir && observations.length >= resolveOramaHydrationThreshold() && getObservationStore().hasLexicalIndex?.()) {\n    largeCorpusLazyMode = true;\n    searchIndexPrepared = true;\n    await resetDb();\n    await getDb().catch(() => void 0);\n    return 0;\n  }\n  await resetDb();'
+    );
+
+    // 9b. Cap synchronous startup batch-embedding for local ONNX providers in reindexObservations()
+    next = next.replace(
+      /const canBatchEmbedAtStartup = (provider\d*) !== null && !\1\.name\.startsWith\("api-"\);/g,
+      'const canBatchEmbedAtStartup = $1 !== null && !$1.name.startsWith("api-") && observations.length <= 64;'
+    );
+
+    // 10a. Filter & clear orphan/resolved/archived/hook IDs BEFORE .slice(0, limit) in backfillVectorEmbeddings()
+    next = next.replace(
+      /const ids = \[\.\.\.vectorMissingIds\]\.filter\(\(id\) => !options\.projectId \|\| observationById\.get\(id\)\?\.projectId === options\.projectId\)\.slice\(0, (limit\d*)\);/g,
+      'const _eligibleIds = [];\n  for (const id of [...vectorMissingIds]) {\n    const _obs = observationById.get(id);\n    if (options.projectId) {\n      const _proj = _obs?.projectId ?? vectorMissingProjectIds.get(id);\n      if (_proj && _proj !== options.projectId) continue;\n    }\n    if (!_obs || (_obs.status ?? "active") !== "active" || (process.env.MEMORIX_BACKFILL_HOOK_TRACES !== "1" && (_obs.source === "hook" || _obs.sourceDetail === "hook"))) {\n      clearVectorMissing(id);\n      continue;\n    }\n    if (_eligibleIds.length < $1) _eligibleIds.push(id);\n  }\n  const ids = _eligibleIds;'
+    );
+
+    // 10b. Defensive guard inside backfillVectorEmbeddings() candidate loop
+    next = next.replace(
+      /for \(const id of ids\) \{\s*const observation = observationById\.get\(id\);\s*if \(!observation\) \{\s*clearVectorMissing\(id\);\s*continue;\s*\}/g,
+      'for (const id of ids) {\n    const observation = observationById.get(id);\n    if (!observation || (observation.status ?? "active") !== "active" || (process.env.MEMORIX_BACKFILL_HOOK_TRACES !== "1" && (observation.source === "hook" || observation.sourceDetail === "hook"))) {\n      clearVectorMissing(id);\n      continue;\n    }'
+    );
+
+    // 11. Fix CodeGraphStore.compactStorage() so large DBs (>32MB) don't run synchronous VACUUM on every sweep
+    //     and wal_checkpoint(TRUNCATE) always runs AFTER VACUUM instead of before it.
+    next = next.replace(
+      /compactStorage\(\) \{\s*try \{\s*this\.db\.pragma\("wal_checkpoint\(TRUNCATE\)"\);\s*\} catch \{\s*\}\s*try \{\s*this\.db\.exec\("VACUUM"\);\s*\} catch \{\s*\}\s*\}/g,
+      'compactStorage() {\n        try {\n          const _pc = Number(this.db.prepare("PRAGMA page_count").get()?.page_count ?? 0);\n          const _ps = Number(this.db.prepare("PRAGMA page_size").get()?.page_size ?? 4096);\n          if (_pc * _ps > 0 && _pc * _ps <= 32 * 1024 * 1024) {\n            this.db.exec("VACUUM");\n          }\n        } catch {\n        }\n        try {\n          this.db.pragma("wal_checkpoint(TRUNCATE)");\n        } catch {\n        }\n      }'
     );
 
     if (next !== orig) {
