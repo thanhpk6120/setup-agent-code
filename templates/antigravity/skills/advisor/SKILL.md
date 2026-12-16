@@ -25,7 +25,7 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.gemini/ant
   - `synthesis`: `true` | `false` (default `true`, fail-closed cross-cutting synthesis pass for 100% contract coverage).
 - Unlock command: `node ~/.gemini/antigravity-cli/hooks/review-gate.mjs --clear-cooldown` (or `/advisor unlock`) clears active cooldowns immediately.
 - Acceleration flags (`--run`): `--full`, `--no-cache`, `--reset-checkpoint`, `--continue`, `--no-shard`, `--no-precheck` (`review-gate-accel.mjs`).
-- Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
+- Post-review reporting & auto-fix: After every review finishes, the main agent must display a concise natural-language review overview and planned fixes in the same turn alongside its first edit tool call, then immediately apply all valid fixes and re-verify without pausing to ask for user confirmation. Keep the final reply focused on the user's main session request, with only a brief 1–3 bullet recap of what Review Gate caught and fixed.
 
 ## Behavior by Argument
 

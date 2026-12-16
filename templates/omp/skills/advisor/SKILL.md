@@ -16,7 +16,7 @@ Manage the Independent Reviewer (`review-gate`) configuration stored at `~/.omp/
 - `mcp`: read-only MCP policy (`{"mode": "readonly", "allowServers": [], "denyServers": ["cloakbrowser", "agy-powertools_external"]}` by default; `"off"` disables all MCP tools in `advisor-readonly`).
 - `parallel`: multi-worker parallel review settings (default: `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`): controls spawning parallel `advisor-readonly` `task` subagents when changed files reach `minFiles`.
 - Execution policy: Independent Reviewer / Advisor operates in strict read-only mode (unlimited dependency-tracing file reads, bug + spec compliance review, `[Critical]`/`[High]`/`[Medium]` findings; never edits files or runs commands/tests).
-- Post-review reporting: After every review finishes, the main agent must display a natural-language review overview and explicitly explain any follow-up fixes applied based on the review findings.
+- Post-review reporting & auto-fix: After every review finishes, the main agent must display a concise natural-language review overview and planned fixes in the same turn alongside its first edit tool call, then immediately apply all valid fixes and re-verify without pausing to ask for user confirmation. Keep the final reply focused on the user's main session request, with only a brief 1–3 bullet recap of what Review Gate caught and fixed.
 
 ## Behavior by Argument
 

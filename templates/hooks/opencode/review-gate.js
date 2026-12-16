@@ -744,11 +744,13 @@ export default Plugin.define({
           files: new Set(),
           unknownEdit: false,
           blockedOnce: false,
+          pendingFindings: false,
           editSeq: 0,
           reviewRetries: 0,
           pendingReviewById: new Map(),
           pendingAnonReviews: [],
           failedReviewSeqs: new Set(),
+          findingsInBatchSeqs: new Set(),
           retriedBatchSeqs: new Set(),
           failedModelsInBatch: new Set()
         };
@@ -763,8 +765,10 @@ export default Plugin.define({
       st.files.clear();
       st.unknownEdit = false;
       st.blockedOnce = false;
+      st.pendingFindings = false;
       st.reviewRetries = 0;
       st.failedReviewSeqs.clear();
+      st.findingsInBatchSeqs.clear();
       st.retriedBatchSeqs.clear();
       st.failedModelsInBatch.clear();
       if (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0) {
@@ -932,13 +936,15 @@ export default Plugin.define({
                   st.retriedBatchSeqs.add(recSeq);
                   st.reviewRetries += 1;
                   st.blockedOnce = false;
+          st.pendingFindings = false;
                 }
               }
               if (!hasSiblingPending) {
                 st.failedReviewSeqs.delete(recSeq);
+                st.findingsInBatchSeqs.delete(recSeq);
                 st.retriedBatchSeqs.delete(recSeq);
               }
-              if (!hasPendingEdits && noPendingReviews) {
+              if (!hasPendingEdits && noPendingReviews && !st.pendingFindings) {
                 sessions.delete(event.sessionID);
               }
             }
@@ -950,18 +956,39 @@ export default Plugin.define({
             if (configured.some((m) => m.toLowerCase() === 'inherit')) return true;
             return configured.some((m) => m.toLowerCase() === String(recModel || '').toLowerCase());
           })();
-          if (!st || (!hasPendingEdits && noPendingReviews)) {
-            sessions.delete(event.sessionID);
-          } else if (modelStillAllowed && recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq)) {
-            if (!recIsCli && recModel) clearOpenCodeModelCooldown(recModel);
-            clearDirty(event.sessionID);
-          } else if (!hasSiblingPending && st.failedReviewSeqs.has(recSeq)) {
-            st.failedReviewSeqs.delete(recSeq);
-            st.retriedBatchSeqs.delete(recSeq);
-          }
           const rawOut = extractReviewOutputText(event.output)
             || extractReviewOutputText(event.result)
             || extractReviewOutputText(event.metadata?.output);
+          const cleanedOut = recIsCli
+            ? String(rawOut || '').split(/\r?\n/).filter((line) => !line.trimStart().startsWith('[Review Gate]')).join('\n')
+            : String(rawOut || '');
+          const hasExplicitFindings = /\[(?:Critical|High|Medium)\]/i.test(cleanedOut);
+          if (st && hasExplicitFindings && recSeq === st.editSeq && modelStillAllowed && (hasPendingEdits || recIsCli || recIsExplicit)) {
+            st.findingsInBatchSeqs.add(recSeq);
+          }
+          if (!st || (!hasPendingEdits && noPendingReviews && !st.pendingFindings)) {
+            sessions.delete(event.sessionID);
+          } else if (modelStillAllowed && recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq)) {
+            const hadBatchFindings = st.findingsInBatchSeqs.has(recSeq);
+            if (!recIsCli && recModel) clearOpenCodeModelCooldown(recModel);
+            if (hasPendingEdits) {
+              clearDirty(event.sessionID);
+              if (hadBatchFindings) {
+                const nextSt = getState(event.sessionID);
+                nextSt.pendingFindings = true;
+              }
+            } else if (st.pendingFindings && (recIsCli || recIsExplicit)) {
+              st.findingsInBatchSeqs.delete(recSeq);
+              st.pendingFindings = hadBatchFindings;
+              if (!hadBatchFindings && noPendingReviews) {
+                sessions.delete(event.sessionID);
+              }
+            }
+          } else if (!hasSiblingPending && st.failedReviewSeqs.has(recSeq)) {
+            st.failedReviewSeqs.delete(recSeq);
+            st.findingsInBatchSeqs.delete(recSeq);
+            st.retriedBatchSeqs.delete(recSeq);
+          }
           const toast = shouldToast ? summarizeReviewToast(rawOut) : null;
           if (toast) {
             try {
@@ -981,8 +1008,10 @@ export default Plugin.define({
           const st = getState(event.sessionID);
           st.editSeq += 1;
           st.blockedOnce = false;
+          st.pendingFindings = false;
           st.reviewRetries = 0;
           st.failedReviewSeqs.clear();
+          st.findingsInBatchSeqs.clear();
           st.retriedBatchSeqs.clear();
           st.failedModelsInBatch.clear();
           const p = extractPath(event.input);
@@ -1009,6 +1038,17 @@ export default Plugin.define({
       if (Array.isArray(event.background) && event.background.length > 0) return;
 
       const st = sessions.get(event.sessionID);
+      if (st && st.pendingFindings && st.files.size === 0 && !st.unknownEdit) {
+        st.pendingFindings = false;
+        if (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0) {
+          sessions.delete(event.sessionID);
+        }
+        await ctx.session.synthetic({
+          sessionID: event.sessionID,
+          text: '[Review Gate] Kết quả review độc lập gần nhất vẫn còn lỗi/vấn đề (`[Critical]`/`[High]`/`[Medium]`) chưa được xử lý. Bạn PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ TRONG CÙNG LƯỢT với bản tóm tắt kết quả (TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận như "vá đi?" hay "tiếp tục không?"), kiểm chứng rồi chạy review xác nhận lại cho tới khi sạch lỗi. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
+        });
+        return;
+      }
       if (!st || (st.files.size === 0 && !st.unknownEdit)) return;
       if (st.blockedOnce) {
         clearDirty(event.sessionID);
@@ -1090,8 +1130,8 @@ export default Plugin.define({
           `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelTaskHint} — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`,
           mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
-          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
-          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
+          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',
+          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên (không xuất text trần rồi kết thúc lượt) về kết quả review và các điểm sẽ sửa/bác bỏ rồi tiến hành sửa ngay, không âm thầm sửa mà không báo. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
         ].join(' ')
       });
     });

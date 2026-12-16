@@ -794,7 +794,7 @@ test('antigravity review-gate enforces exact model ID against subagents and mism
   assert.deepEqual(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: false, transcriptPath: tierPrintTranscript }, proCfg), {});
 });
 
-test('antigravity review-gate detects sed_file/notebook_edit and supports up to executionNum <= 2 continuation re-review', () => {
+test('antigravity review-gate detects sed_file/notebook_edit and supports up to executionNum <= 6 continuation re-review', () => {
   const dir = makeTempDir();
   const cfg = path.join(dir, 'inherit.json');
   fs.writeFileSync(cfg, JSON.stringify({ enabled: true, model: 'inherit' }));
@@ -820,7 +820,8 @@ test('antigravity review-gate detects sed_file/notebook_edit and supports up to 
     JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'edit_file', arguments: { Path: 'src/app.js' } }] })
   ].join('\n'));
   assert.equal(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: true, executionNum: 2, transcriptPath: recheckTranscript }, cfg).decision, 'continue');
-  assert.deepEqual(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: true, executionNum: 3, transcriptPath: recheckTranscript }, cfg), {});
+  assert.equal(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: true, executionNum: 6, transcriptPath: recheckTranscript }, cfg).decision, 'continue');
+  assert.deepEqual(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: true, executionNum: 7, transcriptPath: recheckTranscript }, cfg), {});
   assert.deepEqual(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: true, transcriptPath: recheckTranscript }, cfg), {});
 });
 
@@ -3024,14 +3025,123 @@ test('thinking streaming across agy transcript-tail, claude dedup, codex Reasoni
     assert.ok(ocRes.stderr.includes('reasoning: 42 tok'), ocRes.stderr);
     assert.ok(ocRes.stderr.includes('[Review Gate] Summary: OK — no issues'), ocRes.stderr);
 
-    // 5) All 5 Stop/idle hooks enforce step 4 natural-language post-review reporting
+    // 5) All 5 Stop/idle hooks enforce step 4 natural-language post-review reporting & same-turn auto-fix
     for (const hookFile of [HOOK, CLAUDE_HOOK, CODEX_HOOK, OPENCODE_PLUGIN, path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts')]) {
       const src = fs.readFileSync(hookFile, 'utf8');
       assert.ok(src.includes('4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên'), hookFile);
+      assert.ok(src.includes('TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên'), hookFile);
+      assert.ok(src.includes('TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận'), hookFile);
+    }
+
+    // 6) instructions.md and all 8 advisor/SKILL.md files enforce same-turn summary + auto-fix without asking confirmation
+    const instrSrc = fs.readFileSync(path.join(ROOT, 'templates', 'common', 'instructions.md'), 'utf8');
+    assert.ok(instrSrc.includes('in the SAME turn alongside your first file-editing tool call'), 'instructions.md must enforce same-turn summary + edit');
+    assert.ok(instrSrc.includes('never pause to ask confirmation'), 'instructions.md must forbid pausing to ask confirmation');
+    for (const agentDir of ['antigravity', 'claude', 'codex', 'omp', 'opencode', 'dsh', 'goose', 'roo']) {
+      const skillPath = path.join(ROOT, 'templates', agentDir, 'skills', 'advisor', 'SKILL.md');
+      const skillSrc = fs.readFileSync(skillPath, 'utf8');
+      assert.ok(skillSrc.includes('in the same turn alongside its first edit tool call'), skillPath);
+      assert.ok(skillSrc.includes('without pausing to ask for user confirmation'), skillPath);
     }
   } finally {
     // Isolated under makeTempDir() (trashed by after()).
   }
+});
+
+test('antigravity Stop hook nudges once when latest review has unresolved findings and allows stop on OK or second stop', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  const tmpDir = path.join(dir, 'tmp');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const x = 1;\n');
+  const cfgPath = path.join(dir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['inherit'] }));
+
+  const transcriptPath = path.join(dir, 'transcript.jsonl');
+  const now = Date.now();
+  fs.writeFileSync(transcriptPath, [
+    JSON.stringify({ type: 'USER_INPUT', content: 'fix app.js', created_at: new Date(now - 5000).toISOString() }),
+    JSON.stringify({ type: 'ASSISTANT', created_at: new Date(now - 3000).toISOString(), tool_calls: [{ name: 'edit_file', args: { Path: path.join(repoDir, 'app.js') } }] }),
+    JSON.stringify({ type: 'ASSISTANT', created_at: new Date(now - 1000).toISOString(), tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Independent Reviewer' } }] })
+  ].join('\n') + '\n');
+
+  const realRepoDir = fs.realpathSync(repoDir);
+  const wsKey = crypto.createHash('sha1').update(process.platform === 'win32' ? realRepoDir.toLowerCase() : realRepoDir).digest('hex').slice(0, 12);
+  const reportFile = path.join(tmpDir, `agy-review-gate-report-${wsKey}.json`);
+  const convId = 'conv-autofix-test-1';
+  const payload = JSON.stringify({ cwd: repoDir, transcriptPath, conversationId: convId, terminationReason: 'NO_TOOL_CALL' });
+  const env = isolatedRunEnv(dir, {
+    REVIEW_GATE_CONFIG: cfgPath,
+    TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    TMP: tmpDir
+  });
+
+  // 1) Unresolved findings -> Stop hook must return decision: 'continue'
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [{
+      id: 'rep-findings-1',
+      status: 'done',
+      verdict: 'Issues found (High: 1)',
+      text: '- [High] app.js:1 — bug',
+      createdAt: now,
+      conversationId: convId
+    }]
+  }));
+  const res1 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res1.status, 0, res1.stderr);
+  const out1 = JSON.parse(res1.stdout.trim());
+  assert.equal(out1.decision, 'continue', 'Stop hook must nudge when latest review has unresolved findings');
+  assert.ok(out1.reason.includes('TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận'), out1.reason);
+
+  // 2) Second stop for the exact same report ID -> allow stop (no infinite loop)
+  const res2 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res2.status, 0, res2.stderr);
+  assert.deepEqual(JSON.parse(res2.stdout.trim()), {}, 'Second stop for same report ID must not loop infinitely');
+
+  // 3) Newer OK — no issues supersedes older unresolved report -> allow stop immediately
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [
+      {
+        id: 'rep-findings-unseen',
+        status: 'done',
+        verdict: 'Issues found (High: 1)',
+        text: '- [High] app.js:1 — old bug',
+        createdAt: now + 500,
+        conversationId: convId
+      },
+      {
+        id: 'rep-ok-2',
+        status: 'done',
+        verdict: 'OK — no issues',
+        text: 'OK — no issues',
+        createdAt: now + 1000,
+        conversationId: convId
+      }
+    ]
+  }));
+  const res3 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res3.status, 0, res3.stderr);
+  assert.deepEqual(JSON.parse(res3.stdout.trim()), {}, 'Newer OK — no issues must supersede older findings and allow stop');
+
+  // 4) Runner error (status: 'error') -> must NOT nudge to edit code
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [{
+      id: 'rep-err-3',
+      status: 'error',
+      verdict: 'Error (exit 1)',
+      text: 'runner failed',
+      createdAt: now + 2000,
+      conversationId: convId
+    }]
+  }));
+  const res4 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res4.status, 0, res4.stderr);
+  assert.deepEqual(JSON.parse(res4.stdout.trim()), {}, 'Runner error must not nudge to edit code');
 });
 
 test('all 4 CLI runners omit [Review Gate] Summary: when child exits non-zero after partial output', () => {

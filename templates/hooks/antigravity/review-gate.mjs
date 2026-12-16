@@ -998,6 +998,7 @@ function extractEditedPath(call) {
 function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let lastEditSeq = -1;
   let lastReviewSeq = -1;
+  let lastEditAtMs = null;
   let seq = 0;
   const editedPathsAfterReview = [];
   let hasUnreviewedUnknownEdit = false;
@@ -1009,6 +1010,14 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
       const name = call?.name || call?.toolName || '';
       if (EDIT_TOOLS.has(name)) {
         lastEditSeq = seq;
+        lastEditAtMs = null;
+        const rawTs = step?.created_at ?? step?.timestamp;
+        if (typeof rawTs === 'string' && rawTs.trim()) {
+          const parsedTs = Date.parse(rawTs);
+          if (Number.isFinite(parsedTs)) lastEditAtMs = parsedTs;
+        } else if (typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0) {
+          lastEditAtMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+        }
         const p = extractEditedPath(call);
         if (p) editedPathsAfterReview.push({ seq, path: p });
         else hasUnreviewedUnknownEdit = true;
@@ -1018,7 +1027,7 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   }
 
   if (lastEditSeq === -1 || lastReviewSeq >= lastEditSeq) {
-    return { needsReview: false, files: [] };
+    return { needsReview: false, files: [], hadReviewAfterEdit: lastEditSeq !== -1 && lastReviewSeq >= lastEditSeq, lastEditAtMs };
   }
 
   const pendingPaths = editedPathsAfterReview
@@ -2281,10 +2290,16 @@ function formatReviewReportMarkdown(report) {
   const isTruncated = Boolean(report.truncated) || body.length > MAX_REPORT_TEXT_CHARS;
   const clipped = body.length > MAX_REPORT_TEXT_CHARS ? body.slice(0, MAX_REPORT_TEXT_CHARS) : body;
   const bodyWithNotice = isTruncated ? `${clipped}\n\n... [truncated]` : clipped;
+  const hasRealFindings = report.status === 'done'
+    && (/^Issues found\b/i.test(verdict) || /\[(?:Critical|High|Medium)\]/i.test(body));
+  const autoFixHint = hasRealFindings
+    ? '\n> **[Bắt buộc tự xử lý ngay]** Tóm tắt kết quả + kế hoạch vá TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên và sửa toàn bộ lỗi hợp lệ, kiểm chứng rồi chạy review lại cho tới khi sạch lỗi — TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận ("vá đi?", "tiếp tục không?"). Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
+    : '';
   return [
     `### 🔍 Kết quả Review Gate (${meta})`,
     `**Tổng quan:** \`${verdict}\``,
-    bodyWithNotice ? `\n${bodyWithNotice}` : ''
+    bodyWithNotice ? `\n${bodyWithNotice}` : '',
+    autoFixHint
   ].filter(Boolean).join('\n');
 }
 
@@ -2382,6 +2397,7 @@ function collectSubagentTranscriptReports(transcriptPath, lastStepIdx = 0) {
     const ts = st.created_at ? Date.parse(st.created_at) : Date.now();
     reports.push({
       id: `subagent:${parsed.sender}:${i}`,
+      source: 'subagent',
       createdAt: Number.isFinite(ts) ? ts : Date.now(),
       model: info.model,
       reads: 0,
@@ -4061,10 +4077,10 @@ async function main() {
     return;
   }
 
-  // Allow 1 follow-up re-check when a Stop continuation edits files (executionNum <= 2),
-  // and always stop at executionNum >= 3 or when continuationActive has no executionNum.
+  // Allow multi-round fix -> re-review (including /goal) up to executionNum <= 6,
+  // and always stop at executionNum >= 7 or when continuationActive has no executionNum.
   const execNum = Number(payload.executionNum);
-  const allowContinuationRecheck = payload.continuationActive === true && Number.isInteger(execNum) && execNum >= 1 && execNum <= 2;
+  const allowContinuationRecheck = payload.continuationActive === true && Number.isInteger(execNum) && execNum >= 1 && execNum <= 6;
   if ((payload.continuationActive === true && !allowContinuationRecheck) || (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL')) {
     process.stdout.write('{}\n');
     return;
@@ -4152,11 +4168,107 @@ async function main() {
           invokeHint,
           mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
-          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
-          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
+          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',
+          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên (không xuất text trần rồi kết thúc lượt) về kết quả review và các điểm sẽ sửa/bác bỏ rồi tiến hành sửa ngay, không âm thầm sửa mà không báo. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
         ].join(' ')
       })}\n`);
       return;
+    }
+    if (analysis.hadReviewAfterEdit) {
+      const payloadConvId = String(
+        payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || ''
+      ).trim();
+      const convKey = payloadConvId || String(transcriptPath || payload.cwd || 'default');
+      const convHash = crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 12);
+      const nudgedPath = path.join(os.tmpdir(), `agy-review-gate-nudged-${convHash}.json`);
+      let nudgedIds = [];
+      try {
+        if (isOwnedRegularFile(nudgedPath)) {
+          const parsed = JSON.parse(fs.readFileSync(nudgedPath, 'utf8'));
+          if (parsed && Array.isArray(parsed.nudgedIds)) {
+            nudgedIds = parsed.nudgedIds.filter((x) => typeof x === 'string');
+          }
+        }
+      } catch {}
+      const nudgedSet = new Set(nudgedIds);
+
+      const subRes = collectSubagentTranscriptReports(transcriptPath, 0);
+      const now = Date.now();
+      const sessionFloorMs = Number.isFinite(subRes.sessionFloorMs) ? subRes.sessionFloorMs : (now - REPORT_TTL_MS);
+      const effectiveFloorMs = Number.isFinite(analysis.lastEditAtMs)
+        ? Math.max(sessionFloorMs, analysis.lastEditAtMs)
+        : sessionFloorMs;
+      const candidateDirs = [];
+      if (payload.cwd) candidateDirs.push(payload.cwd);
+      if (Array.isArray(payload.workspacePaths)) {
+        for (const wp of payload.workspacePaths) {
+          if (typeof wp === 'string' && wp.trim()) candidateDirs.push(wp.trim());
+        }
+      }
+      if (candidateDirs.length === 0) candidateDirs.push(process.cwd());
+      const gitRootCache = new Map();
+      const seenKeys = new Set();
+      const seenReportIds = new Set();
+      const allReports = [];
+      for (const r of subRes.reports) {
+        if (!r || !r.id || seenReportIds.has(r.id)) continue;
+        if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < effectiveFloorMs) continue;
+        seenReportIds.add(r.id);
+        allReports.push(r);
+      }
+      for (const dir of candidateDirs) {
+        const roots = [dir];
+        const gr = findGitRootCached(dir, gitRootCache);
+        if (gr) roots.push(gr);
+        for (const rDir of roots) {
+          const key = computeLiveWorkspaceKey(rDir);
+          if (!key || seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
+          try {
+            if (!isOwnedRegularFile(reportPath)) continue;
+            const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+            if (!parsed || !Array.isArray(parsed.reports)) continue;
+            for (const r of parsed.reports) {
+              if (!r || typeof r !== 'object' || !r.id || !Number.isFinite(r.createdAt) || seenReportIds.has(r.id)) continue;
+              if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < effectiveFloorMs) continue;
+              if (r.conversationId && r.conversationId !== payloadConvId) continue;
+              seenReportIds.add(r.id);
+              allReports.push(r);
+            }
+          } catch {}
+        }
+      }
+      allReports.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+      // If a newer completed CLI report is `OK — no issues`, it supersedes older CLI reports before it
+      // (never let parallel subagent workers in the same batch mask each other's findings).
+      const isSubagentReport = (r) => Boolean(r && (r.source === 'subagent' || String(r.id || '').startsWith('subagent:')));
+      let latestOkCliCreatedAt = -1;
+      for (const r of allReports) {
+        if (r && !isSubagentReport(r) && r.status === 'done' && /^OK\s*(?:—|--|-)\s*no issues/i.test(String(r.verdict || '').trim())) {
+          if (Number(r.createdAt) > latestOkCliCreatedAt) latestOkCliCreatedAt = Number(r.createdAt);
+        }
+      }
+      // Check all reports after the last edit (and after any newer OK CLI report); only nudge on completed reports
+      // with real findings, never on runner errors or empty output.
+      const unresolvedReports = allReports.filter((r) => {
+        if (!r || r.status !== 'done' || !r.id || nudgedSet.has(r.id)) return false;
+        if (!isSubagentReport(r) && latestOkCliCreatedAt > 0 && Number(r.createdAt) <= latestOkCliCreatedAt) return false;
+        const v = String(r.verdict || '').trim();
+        if (!v || /^Empty output$/i.test(v) || /^OK\s*(?:—|--|-)\s*no issues/i.test(v)) return false;
+        return /^Issues found\b/i.test(v) || /\[(?:Critical|High|Medium)\]/i.test(String(r.text || ''));
+      });
+      if (unresolvedReports.length > 0) {
+        const nextNudged = [...nudgedIds, ...unresolvedReports.map((r) => r.id)].slice(-50);
+        const saveRes = writeLiveFileAtomic(nudgedPath, `${JSON.stringify({ version: 1, nudgedIds: nextNudged })}\n`);
+        if (saveRes.failedTmpPath) trashFileSafe(saveRes.failedTmpPath);
+        const verdictSummary = unresolvedReports.map((r) => String(r.verdict || '').trim() || 'Issues found').join('; ');
+        process.stdout.write(`${JSON.stringify({
+          decision: 'continue',
+          reason: `[Review Gate] Kết quả review độc lập gần nhất vẫn còn lỗi/vấn đề chưa được xử lý (\`${verdictSummary}\`). Bạn PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ TRONG CÙNG LƯỢT với bản tóm tắt kết quả (TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận như "vá đi?" hay "tiếp tục không?"), kiểm chứng rồi chạy review xác nhận lại cho tới khi sạch lỗi. Chỉ được bỏ qua một mục nếu giải trình rõ lý do bác bỏ (false positive). Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.`
+        })}\n`);
+        return;
+      }
     }
   } catch {
     // Fail-open so a hook error never locks the CLI session.

@@ -250,6 +250,8 @@ function isSyntheticClaudeText(text) {
     || t.startsWith('[Review Gate]')
     || t.startsWith('[Memorix Gate]')
     || t.startsWith('[CHECK-IN REQUIRED]')
+    || /^[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:/i.test(t)
+    || /^The following system message was injected by a [^\n]*hook:/i.test(t)
   );
 }
 
@@ -3247,7 +3249,8 @@ async function runPostToolReport() {
     ? consumeRecentPendingReviewReport([resolvedCmdCwd, baseCwd], { sessionId: payloadSessionId, matchText: primaryText.trim() })
     : null;
   let respText = primaryText;
-  if (isCliReview && !respText.trim() && !pending) {
+  const usedCliStderrFallback = Boolean(isCliReview && !respText.trim() && !pending);
+  if (usedCliStderrFallback) {
     respText = extractToolResponseText(payload.tool_response, { includeStderr: true })
       || extractToolResponseText(payload.toolResponse, { includeStderr: true })
       || extractToolResponseText(payload.output, { includeStderr: true });
@@ -3257,7 +3260,31 @@ async function runPostToolReport() {
     process.stdout.write('{}\n');
     return;
   }
-  process.stdout.write(`${JSON.stringify({ systemMessage: formatted })}\n`);
+  const respObj = [payload.tool_response, payload.toolResponse, payload.output].find((v) => v && typeof v === 'object') || null;
+  const isOkMsg = formatted === '🔍 [Review Gate] OK — no issues';
+  const isErrMsg = usedCliStderrFallback
+    || Boolean(pending && pending.status === 'error')
+    || payload.is_error === true
+    || payload.isError === true
+    || respObj?.is_error === true
+    || respObj?.isError === true
+    || respObj?.interrupted === true
+    || (Number.isInteger(respObj?.exit_code) && respObj.exit_code !== 0)
+    || (Number.isInteger(respObj?.exitCode) && respObj.exitCode !== 0);
+  const isAsyncLaunch = Boolean(toolInput?.run_in_background === true)
+    || respObj?.status === 'async_launched'
+    || (/^\s*\{\s*"agent_id"\s*:/.test(String(respText || '').trim()) && !/\[(?:Critical|High|Medium)\]/i.test(String(respText || '')));
+  const effectiveBodyText = String(respText || '').trim() || String(pending?.text || '').trim();
+  const hasFindings = formatted.startsWith('🔍 [Review Gate] Issues found')
+    || /\[(?:Critical|High|Medium)\]/i.test(effectiveBodyText);
+  const out = { systemMessage: formatted };
+  if (!isOkMsg && !isErrMsg && !isAsyncLaunch && hasFindings && loadConfig().enabled) {
+    out.hookSpecificOutput = {
+      hookEventName: 'PostToolUse',
+      additionalContext: '[Review Gate] [Bắt buộc tự xử lý ngay] Tóm tắt kết quả + kế hoạch vá TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên và sửa toàn bộ lỗi hợp lệ, kiểm chứng rồi chạy review lại cho tới khi sạch lỗi — TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận ("vá đi?", "tiếp tục không?"). Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
+    };
+  }
+  process.stdout.write(`${JSON.stringify(out)}\n`);
 }
 
 async function runPreToolGuard(cliOpts = {}) {
@@ -3438,8 +3465,8 @@ async function main() {
           invokeHint,
           mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
-          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
-          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
+          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',
+          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên (không xuất text trần rồi kết thúc lượt) về kết quả review và các điểm sẽ sửa/bác bỏ rồi tiến hành sửa ngay, không âm thầm sửa mà không báo. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
         ].join(' ')
       })}\n`);
       return;

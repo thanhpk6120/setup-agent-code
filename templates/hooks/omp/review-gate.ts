@@ -683,11 +683,13 @@ export default function (pi: PiInstance) {
   let editedFiles = new Set<string>();
   let unknownEdit = false;
   let blockedOnce = false;
+  let pendingFindings = false;
   let editSeq = 0;
   let fallbackRetries = 0;
   const pendingReviewById = new Map<string, { seq: number; report: boolean; model: string }>();
   const pendingAnonymousReviewSeqs: Array<{ seq: number; report: boolean; model: string }> = [];
   const failedReviewSeqs = new Set<number>();
+  const batchFindingsSeqs = new Set<number>();
   const retriedBatchSeqs = new Set<number>();
   const failedModelsInBatch = new Set<string>();
 
@@ -697,9 +699,11 @@ export default function (pi: PiInstance) {
     blockedOnce = false;
     fallbackRetries = 0;
     failedReviewSeqs.clear();
+    batchFindingsSeqs.clear();
     retriedBatchSeqs.clear();
     failedModelsInBatch.clear();
     if (clearSession) {
+      pendingFindings = false;
       editSeq = 0;
       pendingReviewById.clear();
       pendingAnonymousReviewSeqs.length = 0;
@@ -738,8 +742,10 @@ export default function (pi: PiInstance) {
     if (EDIT_TOOLS.has(tool)) {
       editSeq += 1;
       blockedOnce = false;
+      pendingFindings = false;
       fallbackRetries = 0;
       failedReviewSeqs.clear();
+      batchFindingsSeqs.clear();
       retriedBatchSeqs.clear();
       failedModelsInBatch.clear();
       const p = extractEditedPath(obj.input);
@@ -775,13 +781,25 @@ export default function (pi: PiInstance) {
     const hasSiblingPending = [...pendingReviewById.values()].some((p) => p.seq === recorded!.seq)
       || pendingAnonymousReviewSeqs.some((p) => p.seq === recorded!.seq);
     if (!failed) {
+      const reviewOutText = extractReviewResultText(obj);
+      if (recorded.seq === editSeq && /\[(?:Critical|High|Medium)\]/i.test(reviewOutText)) {
+        batchFindingsSeqs.add(recorded.seq);
+      }
       if (recorded.seq === editSeq && !hasSiblingPending) {
         if (!failedReviewSeqs.has(recorded.seq)) {
+          const hasPendingEdits = editedFiles.size > 0 || unknownEdit;
+          const hadBatchFindings = batchFindingsSeqs.has(recorded.seq);
           if (recorded.model) clearOmpModelCooldown(recorded.model);
           resetDirty();
+          if (hasPendingEdits) {
+            pendingFindings = hadBatchFindings;
+          } else if (recorded.report && !hadBatchFindings) {
+            pendingFindings = false;
+          }
         } else {
           // Batch finished with at least one sibling failure: preserve cooldown & dirty files for retry
           failedReviewSeqs.delete(recorded.seq);
+          batchFindingsSeqs.delete(recorded.seq);
           retriedBatchSeqs.delete(recorded.seq);
         }
       }
@@ -807,6 +825,7 @@ export default function (pi: PiInstance) {
       }
       if (!hasSiblingPending) {
         failedReviewSeqs.delete(recorded.seq);
+        batchFindingsSeqs.delete(recorded.seq);
         retriedBatchSeqs.delete(recorded.seq);
       }
     }
@@ -832,6 +851,17 @@ export default function (pi: PiInstance) {
     const activeAgent = String(ctx?.agent?.name || (event && typeof event === 'object' ? (event as Record<string, unknown>).agent : '') || '').trim().toLowerCase();
     if (envReadOnly || activeAgent === 'advisor-readonly') return;
     if (event && typeof event === 'object' && (event as Record<string, unknown>).willContinue === true) return;
+    if (pendingFindings && editedFiles.size === 0 && !unknownEdit) {
+      pendingFindings = false;
+      const cfg = loadConfig();
+      if (cfg.enabled && typeof pi.sendUserMessage === 'function') {
+        return pi.sendUserMessage(
+          '[Review Gate] Kết quả review độc lập gần nhất vẫn còn lỗi/vấn đề (`[Critical]`/`[High]`/`[Medium]`) chưa được xử lý. Bạn PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ TRONG CÙNG LƯỢT với bản tóm tắt kết quả (TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận như "vá đi?" hay "tiếp tục không?"), kiểm chứng rồi chạy review xác nhận lại cho tới khi sạch lỗi. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.',
+          { deliverAs: 'followUp' }
+        );
+      }
+      return;
+    }
     if (editedFiles.size === 0 && !unknownEdit) return;
 
     const config = loadConfig();
@@ -893,8 +923,8 @@ export default function (pi: PiInstance) {
           `Hãy gọi \`task\` (\`agent: "advisor-readonly"\`, fallback \`"reviewer"\` ở chế độ CHỈ ĐỌC, ${modelHint}, tham chiếu tiêu chí tại \`~/.omp/agent/review-prompt.md\`, có thể đổi qua \`/advisor\`)${parallelHint} để review thật kỹ và chuẩn (timeout 30 phút):`,
           '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`read`/`find`/`grep`/`glob`/`ast_grep`) hoặc dùng MCP tool chỉ đọc (khi được bật), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy `bash`/`eval`/`ast_edit`/test suite, KHÔNG gọi MCP ghi/trình duyệt. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc và đối chiếu đúng/đủ với yêu cầu người dùng;',
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
-          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật rồi mới kết luận;',
-          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên: (a) tổng quan kết quả review (đạt `OK — no issues` hay phát hiện những lỗi/rủi ro nào), và (b) nếu phải sửa tiếp dựa vào kết quả review thì nêu rõ sẽ sửa/đã sửa những gì ở đâu và vì sao (không âm thầm sửa mà không báo).'
+          '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',
+          '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên (không xuất text trần rồi kết thúc lượt) về kết quả review và các điểm sẽ sửa/bác bỏ rồi tiến hành sửa ngay, không âm thầm sửa mà không báo. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
         ].join(' '),
         { deliverAs: 'followUp' }
       );
