@@ -65,8 +65,7 @@ task:
     plan-reviewer: "on"
     reviewer: "on"
     security-reviewer: "on"
-snapcompact:
-  systemPrompt: "agents-md,rules-md"
+# ponytail: removed invalid snapcompact.systemPrompt (warned every start); re-add only with a value OMP accepts
 dev:
   autoqaConsent: granted
 advisor:
@@ -89,9 +88,8 @@ statusLine:
     - cache_hit
     - cost
     - usage
-    - token_rate
-    - time_spent
     - subagents
+    # ponytail: dropped token_rate + time_spent (live-ticking segments repaint every tick; re-add if freeze proven elsewhere)
 update:
-  auto: true
+  auto: false
 
