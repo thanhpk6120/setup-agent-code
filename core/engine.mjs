@@ -16,6 +16,7 @@ const ENGINE_VERSION = '1.0.0';
 const RESUME_FILE = process.env.SETUP_RESUME_ENV_PATH || path.join(os.tmpdir(), 'setup-agent-code', '.env');
 
 let ctx;
+let gitnexusScheduleState = null;
 
 async function main() {
   const manifests = M.loadManifests(ROOT);
@@ -439,11 +440,21 @@ const PHASE_IMPL = {
         continue;
       }
       if (id === 'memorix') installMemorixWrapper();
+      if (id === 'gitnexus') {
+        const ok = installGitnexusTooling();
+        if (!ok) {
+          U.log.error('gitnexus: khong copy duoc wrapper/auto-index');
+          ctx.blockedMcp.add(id);
+          c.rows.push(V.result(`install:${id}`, 'FAIL', 'khong copy duoc wrapper/auto-index'));
+          continue;
+        }
+      }
 
       const check = () => D.assessVerify(server.verify, resolveFile);
       let assess = check();
       // Check first: a healthy, correct-version MCP never triggers a reinstall prompt.
       if (assess.state === 'ok') {
+        if (id === 'gitnexus') ensureGitnexusSchedule(c);
         U.log.skip(`${id}: da cai dung (${assess.detail})`);
         c.rows.push(V.result(`install:${id}`, 'PASS', assess.detail));
         continue;
@@ -477,6 +488,7 @@ const PHASE_IMPL = {
       }
       assess = check();
       if (assess.state === 'ok') {
+        if (id === 'gitnexus') ensureGitnexusSchedule(c);
         U.log.ok(`${id} da cai dung: ${assess.detail}`);
         c.rows.push(V.result(`install:${id}`, 'PASS', assess.detail));
       } else {
@@ -491,7 +503,8 @@ const PHASE_IMPL = {
 
   P7: async (c) => {
     const policy = await chooseWritePolicy();
-    const servers = buildSelectedSpecs(c);
+    const activeServers = buildSelectedSpecs(c);
+    const servers = [...activeServers, ...buildDisabledSpecs(c)];
     const vars = buildVars(c);
     const writes = [];
 
@@ -528,7 +541,7 @@ const PHASE_IMPL = {
               ? { ...existing[mcpKey] }
               : {};
           }
-          attachMcp(obj, c.agent.mcp.adapter, servers, knownMcpIds(c));
+          attachMcp(obj, c.agent.mcp.adapter, servers, knownMcpIds(c), ctx.explicitVars, c.agent.id);
         }
         writes.push({ dest, kind: 'json', content: `${JSON.stringify(obj, null, 2)}\n`, preserve: cfg.preserve });
       } else if (cfg.kind === 'toml') {
@@ -615,7 +628,7 @@ const PHASE_IMPL = {
         }
       }
       const existing = (parsedExisting && typeof parsedExisting === 'object' && !Array.isArray(parsedExisting)) ? parsedExisting : {};
-      attachMcp(existing, c.agent.mcp.adapter, servers, knownMcpIds(c));
+      attachMcp(existing, c.agent.mcp.adapter, servers, knownMcpIds(c), ctx.explicitVars, c.agent.id);
       writes.push({ dest: mcpFile, kind: 'json', content: `${JSON.stringify(existing, null, 2)}\n`, preserve: false });
     }
 
@@ -677,7 +690,7 @@ const PHASE_IMPL = {
         }
       }
     }
-    c.tokens.servers = servers;
+    c.tokens.servers = activeServers;
   },
 
   P8: async (c) => {
@@ -896,43 +909,75 @@ function inferConfiguredMcp(c) {
   const adapter = c.agent.mcp.adapter;
   if (adapter === 'codex-toml') {
     const names = [];
-    const seen = new Set();
+    const state = new Map();
+    let current = null;
     for (const rawLine of text.split(/\r?\n/)) {
       const trimmed = rawLine.trim();
-      if (!trimmed.startsWith('[')) continue;
-      const segs = R.tomlHeaderSegments(R.stripTomlInlineComment(trimmed).trim());
-      if (!segs || segs.length !== 2 || segs[0] !== 'mcp_servers' || !segs[1]) continue;
-      if (!seen.has(segs[1])) {
-        seen.add(segs[1]);
-        names.push(segs[1]);
+      if (trimmed.startsWith('[')) {
+        const segs = R.tomlHeaderSegments(R.stripTomlInlineComment(trimmed).trim());
+        if (segs && segs.length === 2 && segs[0] === 'mcp_servers' && segs[1]) {
+          current = segs[1];
+          if (!state.has(current)) { state.set(current, true); names.push(current); }
+        } else {
+          current = null;
+        }
+        continue;
+      }
+      if (current && /^enabled\s*=\s*false\b/.test(R.stripTomlInlineComment(trimmed))) {
+        state.set(current, false);
       }
     }
-    return names;
+    return names.filter((name) => state.get(name) !== false);
   }
   if (adapter === 'dsh-yaml') {
     const names = [];
     const seen = new Set();
+    let current = null;
+    let disabled = false;
+    const flush = () => {
+      if (current && !disabled && !seen.has(current)) {
+        seen.add(current);
+        names.push(current);
+      }
+      current = null;
+      disabled = false;
+    };
     for (const line of text.split(/\r?\n/)) {
       const m = line.match(/^\s*-\s+id:\s*["']?mcp-([A-Za-z0-9_-]+)["']?\s*(?:#.*)?$/);
-      if (m && !seen.has(m[1])) {
-        seen.add(m[1]);
-        names.push(m[1]);
+      if (m) {
+        flush();
+        current = m[1];
+        continue;
       }
+      if (current && /^\s+disabled:\s*true\s*(?:#.*)?$/.test(line)) disabled = true;
     }
+    flush();
     return names;
   }
   if (adapter === 'goose-yaml') {
     const extMatch = text.match(/^extensions:\s*(?:\{\})?\s*(?:#.*)?$/m);
     if (!extMatch) return [];
     const after = text.slice(extMatch.index + extMatch[0].length);
-    const lines = after.split(/\r?\n/);
     const names = [];
     const known = knownMcpIds(c);
-    for (const line of lines) {
+    let current = null;
+    let disabled = false;
+    const flush = () => {
+      if (current && !disabled && known.has(current)) names.push(current);
+      current = null;
+      disabled = false;
+    };
+    for (const line of after.split(/\r?\n/)) {
       if (/^[^\s#]/.test(line)) break;
       const m = line.match(/^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/);
-      if (m && known.has(m[1])) names.push(m[1]);
+      if (m) {
+        flush();
+        current = m[1];
+        continue;
+      }
+      if (current && /^    enabled:\s*false\s*(?:#.*)?$/.test(line)) disabled = true;
     }
+    flush();
     return names;
   }
   try {
@@ -940,13 +985,21 @@ function inferConfiguredMcp(c) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
     const servers = obj[adapter === 'opencode-json' ? 'mcp' : 'mcpServers'];
     if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return null;
-    if (adapter !== 'opencode-json') return Object.keys(servers);
+    const isDisabled = (entry) => Boolean(
+      entry && typeof entry === 'object' && !Array.isArray(entry)
+      && (entry.disabled === true || entry.enabled === false)
+    );
+    if (adapter !== 'opencode-json') {
+      return Object.keys(servers).filter((key) => !isDisabled(servers[key]));
+    }
     const names = new Set();
     for (const key of Object.keys(servers)) {
-      if (key !== 'servers') names.add(key);
+      if (key !== 'servers' && !isDisabled(servers[key])) names.add(key);
     }
     if (servers.servers && typeof servers.servers === 'object' && !Array.isArray(servers.servers)) {
-      for (const key of Object.keys(servers.servers)) names.add(key);
+      for (const key of Object.keys(servers.servers)) {
+        if (!isDisabled(servers.servers[key]) && !isDisabled(servers[key])) names.add(key);
+      }
     }
     return [...names];
   } catch { return null; }
@@ -987,6 +1040,13 @@ function buildVars(c) {
   const servers = c.tokens.servers || buildSelectedSpecs(c);
   const gitnexus = servers.find((s) => s.id === 'gitnexus');
   const context7 = servers.find((s) => s.id === 'context7');
+  const gitnexusBinIndex = gitnexus?.spec?.args?.indexOf('--bin') ?? -1;
+  const gitnexusPath = gitnexus
+    ? (gitnexus.spec.command === 'cmd'
+      ? gitnexus.spec.args[1]
+      : (gitnexusBinIndex >= 0 && gitnexus.spec.args[gitnexusBinIndex + 1])
+        || (gitnexus.spec.command === 'node' ? (U.resolveStableBin?.('gitnexus') || 'gitnexus') : gitnexus.spec.command))
+    : 'gitnexus';
   const cloak = servers.find((s) => s.id === 'cloakbrowser');
   const processTool = servers.find((s) => s.id === 'process-tool');
   return {
@@ -1001,7 +1061,7 @@ function buildVars(c) {
     AGY_MODEL: ctx.vars.AGY_MODEL || 'custom/claude-sonnet-5',
     AGY_AGENT_MODE: ctx.vars.AGY_AGENT_MODE || 'accept-edits',
     AGY_PICKER_GROUPING: ctx.vars.AGY_PICKER_GROUPING || 'grouped',
-    GITNEXUS_PATH: gitnexus ? gitnexus.spec.command === 'cmd' ? gitnexus.spec.args[1] : gitnexus.spec.command : 'gitnexus',
+    GITNEXUS_PATH: gitnexusPath,
     CONTEXT7_PATH: context7 ? context7.spec.args[0] : '',
     CLOAKBROWSER_SCRIPT: cloak ? cloak.spec.args[0] : '',
     PROCESS_TOOL_SCRIPT: processTool ? processTool.spec.args[0] : '',
@@ -1051,6 +1111,27 @@ function configurableEnvVarMap(server) {
   return out;
 }
 
+function mcpResolvers() {
+  return {
+    bin: (name) => U.resolveStableBin?.(name) ?? U.which(name),
+    npmPath: (rel) => U.resolveNpmPath(rel),
+    cloakbrowser: path.join(ctx.home, 'mcp-servers', 'cloakbrowser', 'mcp-server-full.mjs'),
+    memorixWrapper: path.join(ctx.home, 'mcp-servers', 'memorix', 'memorix-mcp-wrapper.mjs'),
+    gitnexusWrapper: path.join(ctx.home, 'mcp-servers', 'gitnexus', 'gitnexus-mcp-wrapper.mjs'),
+    processTool: path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs'),
+    jobMonitor: path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs')
+  };
+}
+
+function materializeMcpSpec(server, resolvers) {
+  const spec = M.buildServerSpec(server, resolvers);
+  const configurableEnv = configurableEnvVarMap(server);
+  for (const [key, value] of Object.entries(spec.env)) {
+    spec.env[key] = String(value).replace(/\$\{([A-Z0-9_]+)\}/g, (_, name) => ctx.vars[name] ?? '');
+  }
+  return { id: server.id, spec, server, configurableEnv };
+}
+
 function buildSelectedSpecs(c) {
   if (ctx.selectedMcp.has('memorix') && !ctx.blockedMcp.has('memorix') && ctx.mode === 'install') {
     installMemorixWrapper();
@@ -1058,25 +1139,27 @@ function buildSelectedSpecs(c) {
   if (ctx.selectedMcp.has('process-tool') && !ctx.blockedMcp.has('process-tool') && ctx.mode === 'install') {
     installProcessTool();
   }
-  const resolvers = {
-    bin: (name) => U.resolveStableBin?.(name) ?? U.which(name),
-    npmPath: (rel) => U.resolveNpmPath(rel),
-    cloakbrowser: path.join(ctx.home, 'mcp-servers', 'cloakbrowser', 'mcp-server-full.mjs'),
-    memorixWrapper: path.join(ctx.home, 'mcp-servers', 'memorix', 'memorix-mcp-wrapper.mjs'),
-    processTool: path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs'),
-    jobMonitor: path.join(ctx.home, 'mcp-servers', 'process-tool', 'mcp-server.mjs')
-  };
+  if (ctx.selectedMcp.has('gitnexus') && !ctx.blockedMcp.has('gitnexus') && ctx.mode === 'install') {
+    installGitnexusTooling();
+  }
+  const resolvers = mcpResolvers();
   const specs = [];
   for (const id of ctx.selectedMcp) {
     if (ctx.blockedMcp.has(id)) continue; // dependency missing: never write a broken MCP entry
     const server = ctx.manifests.mcp.servers.find((s) => s.id === id);
     if (!server) continue;
-    const spec = M.buildServerSpec(server, resolvers);
-    const configurableEnv = configurableEnvVarMap(server);
-    for (const [key, value] of Object.entries(spec.env)) {
-      spec.env[key] = String(value).replace(/\$\{([A-Z0-9_]+)\}/g, (_, name) => ctx.vars[name] ?? '');
-    }
-    specs.push({ id, spec, server, configurableEnv });
+    specs.push(materializeMcpSpec(server, resolvers));
+  }
+  return specs;
+}
+
+function buildDisabledSpecs() {
+  const resolvers = mcpResolvers();
+  const specs = [];
+  for (const server of ctx.manifests.mcp.servers) {
+    if (!server.keepDisabled) continue;
+    if (ctx.selectedMcp.has(server.id) || ctx.blockedMcp.has(server.id)) continue;
+    specs.push({ ...materializeMcpSpec(server, resolvers), disabled: true });
   }
   return specs;
 }
@@ -1093,7 +1176,7 @@ function knownMcpIds(c) {
  * Replace the manifest-owned MCP entries and keep user-added servers untouched.
  * `knownIds` are the ids the installer manages: only those can be removed.
  */
-function attachMcp(obj, adapter, servers, knownIds, explicitVars = ctx.explicitVars) {
+function attachMcp(obj, adapter, servers, knownIds, explicitVars = ctx.explicitVars, agentId = '') {
   const generated = R.jsonMcpObject(adapter, servers);
   const serverById = new Map(servers.map((s) => [s.id, s]));
   const managed = knownIds || new Set(Object.keys(generated));
@@ -1159,7 +1242,31 @@ function attachMcp(obj, adapter, servers, knownIds, explicitVars = ctx.explicitV
     else next.servers = nextServers;
   }
   obj[key] = next;
+  if (agentId === 'claude-code') syncClaudeDisabledProjects(obj, servers);
   return obj;
+}
+
+/**
+ * Claude Code has no per-entry disable flag; `/mcp disable` records the name
+ * under each project's `disabledMcpServers`. Mirror that for every known
+ * project so the retained entry stays disabled instead of silently enabled.
+ */
+function syncClaudeDisabledProjects(obj, servers) {
+  const managed = (servers || []).filter((entry) => entry.server?.keepDisabled);
+  if (!managed.length) return;
+  const disabledIds = managed.filter((entry) => entry.disabled).map((entry) => entry.id);
+  const activeIds = new Set(managed.filter((entry) => !entry.disabled).map((entry) => entry.id));
+  const projects = obj.projects;
+  if (!projects || typeof projects !== 'object' || Array.isArray(projects)) return;
+  for (const project of Object.values(projects)) {
+    if (!project || typeof project !== 'object' || Array.isArray(project)) continue;
+    const hadList = Array.isArray(project.disabledMcpServers);
+    const existing = hadList ? project.disabledMcpServers.filter((id) => typeof id === 'string') : [];
+    const next = existing.filter((id) => !activeIds.has(id));
+    for (const id of disabledIds) if (!next.includes(id)) next.push(id);
+    if (!hadList && next.length === 0) continue;
+    project.disabledMcpServers = next;
+  }
 }
 
 function unquoteYamlScalar(raw) {
@@ -1450,6 +1557,199 @@ function installMemorixWrapper() {
       U.writeFileAtomic(vbsPath, vbs);
     }
   }
+}
+
+function parseListEnv(value) {
+  return String(value || '')
+    .split(/[;,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function ensureGitnexusAutoConfig() {
+  const dir = path.join(ctx.home, '.gitnexus');
+  const file = path.join(dir, 'auto-index.json');
+  if (U.exists(file)) return file;
+  const roots = parseListEnv(process.env.GITNEXUS_AUTO_INDEX_ROOTS).map((item) => path.resolve(U.expand(item)));
+  const repos = parseListEnv(process.env.GITNEXUS_AUTO_INDEX_REPOS).map((item) => path.resolve(U.expand(item)));
+  const rawDepth = Number(process.env.GITNEXUS_AUTO_INDEX_MAX_DEPTH);
+  const maxDepth = Number.isInteger(rawDepth) && rawDepth >= 0 ? rawDepth : 2;
+  const config = {
+    enabled: true,
+    roots,
+    repos,
+    maxDepth,
+    exclude: [
+      '**/node_modules/**',
+      '**/.git/**',
+      '**/vendor/**',
+      '**/dist/**',
+      '**/build/**',
+      '**/.venv/**',
+      '**/target/**'
+    ],
+    logFile: path.join(dir, 'auto-index.log')
+  };
+  U.ensureDir(dir);
+  U.writeFileAtomic(file, `${JSON.stringify(config, null, 2)}\n`);
+  return file;
+}
+
+function installGitnexusTooling() {
+  const srcDir = path.join(ROOT, 'templates', 'hooks', 'gitnexus');
+  const destDir = path.join(ctx.home, 'mcp-servers', 'gitnexus');
+  const files = ['gitnexus-common.mjs', 'gitnexus-auto-index.mjs', 'gitnexus-mcp-wrapper.mjs'];
+  for (const name of files) {
+    const src = path.join(srcDir, name);
+    if (!U.exists(src)) {
+      U.log.warn(`Khong co ${name} trong templates/hooks/gitnexus.`);
+      return false;
+    }
+    copyTemplateIfChanged(src, path.join(destDir, name));
+  }
+  ensureGitnexusAutoConfig();
+  return files.every((name) => U.exists(path.join(destDir, name)));
+}
+
+function sameFsPath(a, b) {
+  const left = path.resolve(String(a || ''));
+  const right = path.resolve(String(b || ''));
+  return U.isWin ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+function writeGitnexusAutoVbs(vbsPath, nodeExe, scriptPath, bin) {
+  const esc = (value) => String(value || '').replace(/"/g, '""');
+  const vbs = [
+    'Set FSO = CreateObject("Scripting.FileSystemObject")',
+    'Set WshShell = CreateObject("WScript.Shell")',
+    `nodeExe = "${esc(nodeExe)}"`,
+    'If Not FSO.FileExists(nodeExe) Then nodeExe = "node"',
+    `script = "${esc(scriptPath)}"`,
+    `bin = "${esc(bin)}"`,
+    'cmd = Chr(34) & nodeExe & Chr(34) & " " & Chr(34) & script & Chr(34) & " --once --quiet --source schedule"',
+    'If Len(bin) > 0 And InStr(bin, "\\") > 0 Then cmd = cmd & " --bin " & Chr(34) & bin & Chr(34)',
+    'rc = WshShell.Run(cmd, 0, True)',
+    'WScript.Quit rc',
+    ''
+  ].join('\r\n');
+  if (U.exists(vbsPath) && U.readText(vbsPath) === vbs) return;
+  U.ensureDir(path.dirname(vbsPath));
+  U.writeFileAtomic(vbsPath, vbs);
+}
+
+function registerWindowsGitnexusTask(vbsPath) {
+  const psScript = [
+    '$ErrorActionPreference = "Stop"',
+    '$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument ("//B //Nologo `"" + $env:GITNEXUS_AUTO_VBS + "`"")',
+    '$trigger = New-ScheduledTaskTrigger -Daily -At "02:30"',
+    '$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew',
+    'Register-ScheduledTask -TaskName "GitNexusAutoIndex" -Action $action -Trigger $trigger -Settings $settings -Description "GitNexus gate-driven incremental auto-index (status --json; analyze --index-only)" -Force | Out-Null'
+  ].join('; ');
+  const ps = U.run('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+    allowFail: true,
+    env: { ...process.env, GITNEXUS_AUTO_VBS: vbsPath }
+  });
+  if (ps.ok) return true;
+  const fallback = U.run('schtasks', ['/Create', '/F', '/SC', 'DAILY', '/ST', '02:30', '/TN', 'GitNexusAutoIndex', '/TR', `wscript.exe //B //Nologo "${vbsPath}"`], { allowFail: true });
+  return fallback.ok;
+}
+
+function ensureGitnexusSchedule(c) {
+  if (gitnexusScheduleState) return gitnexusScheduleState;
+  const skipReason = ctx.mode !== 'install'
+    ? 'not-install'
+    : ctx.opts['skip-install']
+      ? 'skip-install'
+      : !sameFsPath(ctx.home, os.homedir())
+        ? 'test-home'
+        : '';
+  if (skipReason) {
+    gitnexusScheduleState = { registered: false, skipped: true, reason: skipReason };
+    return gitnexusScheduleState;
+  }
+  const toolDir = path.join(ctx.home, 'mcp-servers', 'gitnexus');
+  const scriptPath = path.join(toolDir, 'gitnexus-auto-index.mjs');
+  const nodeExe = U.autostartNodeExe();
+  const bin = U.resolveStableBin?.('gitnexus') || U.which('gitnexus') || 'gitnexus';
+  if (U.isWin) {
+    const vbsPath = path.join(toolDir, 'gitnexus-auto-index.vbs');
+    writeGitnexusAutoVbs(vbsPath, nodeExe, scriptPath, bin);
+    const registered = registerWindowsGitnexusTask(vbsPath);
+    if (registered) U.log.ok('gitnexus auto-index -> Windows Scheduled Task "GitNexusAutoIndex" (daily 02:30)');
+    else U.log.warn('gitnexus auto-index: khong dang ky duoc Windows Scheduled Task "GitNexusAutoIndex".');
+    gitnexusScheduleState = { registered, skipped: false, launcher: vbsPath };
+    return gitnexusScheduleState;
+  }
+  if (process.platform === 'darwin') {
+    const plistDir = path.join(ctx.home, 'Library', 'LaunchAgents');
+    const plistPath = path.join(plistDir, 'com.gitnexus.auto-index.plist');
+    const xml = (value) => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.gitnexus.auto-index</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xml(nodeExe)}</string>
+    <string>${xml(scriptPath)}</string>
+    <string>--once</string>
+    <string>--quiet</string>
+    <string>--source</string>
+    <string>schedule</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>2</integer>
+    <key>Minute</key><integer>30</integer>
+  </dict>
+</dict>
+</plist>
+`;
+    U.ensureDir(plistDir);
+    if (!U.exists(plistPath) || U.readText(plistPath) !== plist) U.writeFileAtomic(plistPath, plist);
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    let registered = false;
+    if (Number.isInteger(uid)) {
+      U.run('launchctl', ['bootout', `gui/${uid}`, plistPath], { allowFail: true });
+      registered = U.run('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { allowFail: true }).ok;
+    }
+    if (!registered) registered = U.run('launchctl', ['load', '-w', plistPath], { allowFail: true }).ok;
+    if (registered) U.log.ok('gitnexus auto-index -> macOS LaunchAgent com.gitnexus.auto-index (daily 02:30)');
+    else U.log.warn('gitnexus auto-index: da ghi LaunchAgent nhung chua load duoc (launchctl load -w).');
+    gitnexusScheduleState = { registered, skipped: false, launcher: plistPath };
+    return gitnexusScheduleState;
+  }
+  const systemdDir = path.join(ctx.home, '.config', 'systemd', 'user');
+  const servicePath = path.join(systemdDir, 'gitnexus-auto-index.service');
+  const timerPath = path.join(systemdDir, 'gitnexus-auto-index.timer');
+  const quoteSystemd = (value) => String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%');
+  const service = `[Unit]
+Description=GitNexus gate-driven incremental auto-index
+
+[Service]
+Type=oneshot
+ExecStart="${quoteSystemd(nodeExe)}" "${quoteSystemd(scriptPath)}" --once --quiet --source schedule
+`;
+  const timer = `[Unit]
+Description=Run GitNexus auto-index daily at 02:30
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`;
+  U.ensureDir(systemdDir);
+  if (!U.exists(servicePath) || U.readText(servicePath) !== service) U.writeFileAtomic(servicePath, service);
+  if (!U.exists(timerPath) || U.readText(timerPath) !== timer) U.writeFileAtomic(timerPath, timer);
+  const reload = U.run('systemctl', ['--user', 'daemon-reload'], { allowFail: true });
+  const enabled = reload.ok && U.run('systemctl', ['--user', 'enable', '--now', 'gitnexus-auto-index.timer'], { allowFail: true }).ok;
+  if (enabled) U.log.ok('gitnexus auto-index -> systemd user timer gitnexus-auto-index.timer (daily 02:30)');
+  else U.log.warn('gitnexus auto-index: da ghi systemd units nhung chua enable duoc (systemctl --user enable --now gitnexus-auto-index.timer).');
+  gitnexusScheduleState = { registered: enabled, skipped: false, launcher: timerPath };
+  return gitnexusScheduleState;
 }
 
 async function installCloakbrowser(c, server) {

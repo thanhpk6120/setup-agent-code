@@ -175,12 +175,14 @@ Ghi chú quan trọng:
 ## 6. MCP Servers
 
 `company-atlassian` (Jira/Confluence), `gitnexus` (code graph), `context7` (library docs), `cloakbrowser` (stealth browser), `memorix` (memory).
+- Mặc định: `gitnexus`, `context7`, `process-tool`. `company-atlassian` mặc định **được giữ lại trong config nhưng disable** (`enabled: false`/`disabled: true` tùy agent; Claude Code dùng `disabledMcpServers` theo project) — bật lại bằng `--mcp company-atlassian`. `cloakbrowser`, `memorix` là opt-in.
+- Server do installer quản lý sẽ bị gỡ khi bạn bỏ chọn, trừ server có `keepDisabled: true` trong `manifest/mcp.json` (như `company-atlassian`) sẽ được giữ lại ở trạng thái disabled; server bạn tự thêm **được giữ nguyên**.
 
 - `mostlogin`, `agency`, `9remote` và `glab` **không còn trong setup**: không cài, không kiểm tra, không hỏi; riêng `mostlogin`, `agency`, `9remote` được đưa vào `retired` trong `manifest/mcp.json` để installer tự động dọn sạch (kể cả hook `9remote`) khi chạy lại, tránh lỗi kết nối/hook trên máy. Entry MCP người dùng tự thêm khác vẫn được giữ nguyên.
 
 - Cài đặt theo `manifest/mcp.json` (pin `mcp-atlassian==0.23.1`; `gitnexus`/`context7`/`memorix` qua npm). Riêng `memorix` dùng `memorix-mcp-wrapper.mjs` + `memorix-gate` + `memorix-recall.mjs` (tự động nạp ký ức SQLite FTS5 read-only ~50–100ms khi đầu session, sau compaction, hoặc khi phát hiện thiếu context — 0ms ở lượt bình thường) kết hợp `fastembed@^3.0.0` (384d, cache tập trung tại `~/.memorix/models`) cho **hybrid search** bền vững (LanceDB vector + SQLite FTS5 RRF ~200–300ms; xem [docs/memorix-config.md](docs/memorix-config.md)).
+- **GitNexus gate-driven auto-index**: `gitnexus` MCP chạy qua `~/mcp-servers/gitnexus/gitnexus-mcp-wrapper.mjs` (stdio proxy trong suốt; tự kích hoạt gate ở nền cho repo hiện tại). Gate dùng `gitnexus status --json`: chỉ chạy `gitnexus analyze --index-only` khi repo `not-indexed`/`stale-kuzu-index` hoặc `index.commit != HEAD`; không dùng `--force`/`--embeddings`. Scheduler (`GitNexusAutoIndex` trên Windows, LaunchAgent trên macOS, systemd user timer trên Linux, 02:30 hằng ngày) chạy `gitnexus-auto-index.mjs --once --quiet` theo whitelist trong `~/.gitnexus/auto-index.json` (`roots`, `repos`, `maxDepth`, `exclude`, `enabled`). Cấu hình mẫu được tạo khi cài; có thể truyền `GITNEXUS_AUTO_INDEX_ROOTS` / `GITNEXUS_AUTO_INDEX_REPOS` lúc cài. Tắt tạm thời: `GITNEXUS_AUTO_INDEX=0`; log: `~/.gitnexus/auto-index.log`.
 - Cấu hình được **sinh theo lựa chọn** cho cả 4 định dạng: JSON (`mcpServers`/`mcp`), TOML (`[mcp_servers.*]`), YAML (`- id: mcp-*`), settings Antigravity.
-- Server do installer quản lý sẽ bị gỡ khi bạn bỏ chọn; server bạn tự thêm **được giữ nguyên**.
 - **Skills**: installer bổ sung skill chuẩn còn thiếu; skill đã tồn tại và skill riêng được giữ nguyên, kể cả khi trùng tên. Vì chưa theo dõi quyền sở hữu, skill cũ không được tự động cập nhật hoặc dọn khi tắt Memorix.
 
 ---

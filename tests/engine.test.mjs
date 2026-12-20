@@ -76,6 +76,110 @@ test('omp must not install SYSTEM.md (it replaces the built-in prompt)', () => {
   assert.ok(!omp.instructionFiles.some((f) => f.dest.endsWith('SYSTEM.md')));
 });
 
+test('company-atlassian stays configured disabled by default; default install uses GitNexus wrapper (keepDisabled)', () => {
+  const manifests = M.loadManifests(ROOT);
+  const atlassian = manifests.mcp.servers.find((s) => s.id === 'company-atlassian');
+  assert.equal(atlassian.default, false, 'company-atlassian must not be selected by default');
+  assert.equal(atlassian.keepDisabled, true, 'company-atlassian must remain present as disabled');
+
+  const home = tempHome();
+  const res = runEngine(['--target', 'omp', '--yes', '--skip-install', '--force', '--quiet'], home);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const mcp = JSON.parse(fs.readFileSync(path.join(home, '.omp', 'agent', 'mcp.json'), 'utf8')).mcpServers;
+  assert.equal(mcp['company-atlassian']?.enabled, false, 'company-atlassian must be written disabled, not removed');
+  assert.equal(mcp['company-atlassian']?.command, 'mcp-atlassian');
+  assert.ok(mcp.gitnexus, 'gitnexus must stay a default MCP');
+  assert.ok(mcp.context7);
+  assert.ok(mcp['process-tool']);
+  assert.equal(mcp.gitnexus.command, 'node');
+  assert.ok(mcp.gitnexus.args.includes('--bin'));
+  assert.ok(mcp.gitnexus.args.some((arg) => arg.endsWith(path.join('mcp-servers', 'gitnexus', 'gitnexus-mcp-wrapper.mjs'))));
+  for (const name of ['gitnexus-common.mjs', 'gitnexus-auto-index.mjs', 'gitnexus-mcp-wrapper.mjs']) {
+    assert.ok(fs.existsSync(path.join(home, 'mcp-servers', 'gitnexus', name)), `${name} must be installed`);
+  }
+  const autoConfig = JSON.parse(fs.readFileSync(path.join(home, '.gitnexus', 'auto-index.json'), 'utf8'));
+  assert.equal(autoConfig.enabled, true);
+  assert.ok(autoConfig.exclude.includes('**/node_modules/**'));
+});
+
+test('keepDisabled MCP stays present disabled on every adapter, preserves secrets, and enables cleanly', () => {
+  const home = tempHome();
+  const ompDir = path.join(home, '.omp', 'agent');
+  fs.mkdirSync(ompDir, { recursive: true });
+  fs.writeFileSync(path.join(ompDir, 'mcp.json'), JSON.stringify({
+    mcpServers: {
+      'company-atlassian': {
+        command: 'mcp-atlassian',
+        args: [],
+        env: { JIRA_URL: 'https://jira.example.com', JIRA_PERSONAL_TOKEN: 'keep-token' }
+      }
+    }
+  }, null, 2));
+  const projectPath = path.join(home, 'projects', 'demo');
+  fs.mkdirSync(projectPath, { recursive: true });
+  fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({
+    mcpServers: {},
+    projects: { [projectPath]: { disabledMcpServers: ['user-disabled'] } }
+  }, null, 2));
+
+  const first = runEngine(['--target', 'all', '--yes', '--skip-install', '--force', '--quiet'], home);
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+
+  const omp = JSON.parse(fs.readFileSync(path.join(ompDir, 'mcp.json'), 'utf8')).mcpServers['company-atlassian'];
+  assert.equal(omp.enabled, false);
+  assert.equal(omp.env.JIRA_URL, 'https://jira.example.com');
+  assert.equal(omp.env.JIRA_PERSONAL_TOKEN, 'keep-token');
+
+  const opencode = JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp['company-atlassian'];
+  assert.equal(opencode.enabled, false);
+
+  const rooDir = U.isWin
+    ? path.join(home, 'AppData', 'Roaming', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings')
+    : path.join(home, '.config', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings');
+  const roo = JSON.parse(fs.readFileSync(path.join(rooDir, 'mcp_settings.json'), 'utf8')).mcpServers['company-atlassian'];
+  assert.equal(roo.disabled, true);
+
+  const agy = JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers['company-atlassian'];
+  assert.equal(agy.disabled, true);
+
+  const codex = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');
+  assert.match(codex, /\[mcp_servers\.company-atlassian\]\r?\ncommand = "mcp-atlassian"\r?\nargs = \[\]\r?\nenabled = false/);
+
+  const gooseDir = U.isWin ? path.join(home, 'AppData', 'Roaming', 'Block', 'goose', 'config') : path.join(home, '.config', 'goose');
+  const goose = fs.readFileSync(path.join(gooseDir, 'config.yaml'), 'utf8');
+  assert.match(goose, /^  company-atlassian:[\s\S]*?^    enabled: false$/m);
+
+  const dsh = fs.readFileSync(path.join(home, '.dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+  assert.match(dsh, /- id: mcp-company-atlassian\r?\n      name: "@deepseek-ai\/dsh-mcp-client"\r?\n      disabled: true/);
+
+  const claude = JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8'));
+  assert.equal(claude.mcpServers['company-atlassian'].disabled, true);
+  assert.ok(claude.projects[projectPath].disabledMcpServers.includes('company-atlassian'));
+  assert.ok(claude.projects[projectPath].disabledMcpServers.includes('user-disabled'));
+
+  const second = runEngine(['--target', 'all', '--yes', '--skip-install', '--force', '--mcp', 'all', '--memorix', '--quiet'], home);
+  assert.equal(second.status, 0, second.stderr || second.stdout);
+  const ompOn = JSON.parse(fs.readFileSync(path.join(ompDir, 'mcp.json'), 'utf8')).mcpServers['company-atlassian'];
+  assert.equal(ompOn.enabled, undefined, 'selected MCP must be enabled');
+  assert.equal(ompOn.env.JIRA_PERSONAL_TOKEN, 'keep-token');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.config', 'opencode', 'opencode.json'), 'utf8')).mcp['company-atlassian'].enabled, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(rooDir, 'mcp_settings.json'), 'utf8')).mcpServers['company-atlassian'].disabled, undefined);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), 'utf8')).mcpServers['company-atlassian'].disabled, undefined);
+  const codexOn = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');
+  const codexBlockStart = codexOn.indexOf('[mcp_servers.company-atlassian]');
+  const codexBlockEnd = codexOn.indexOf('\n[', codexBlockStart + 1);
+  const codexBlock = codexOn.slice(codexBlockStart, codexBlockEnd === -1 ? undefined : codexBlockEnd);
+  assert.match(codexBlock, /^enabled = true$/m, 'selected Codex MCP must be enabled');
+  assert.ok(!/^enabled = false$/m.test(codexBlock), 'selected Codex MCP must not be disabled');
+  const gooseOn = fs.readFileSync(path.join(gooseDir, 'config.yaml'), 'utf8');
+  assert.match(gooseOn, /^  company-atlassian:[\s\S]*?^    enabled: true$/m);
+  assert.ok(!fs.readFileSync(path.join(home, '.dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8').includes('id: mcp-company-atlassian\n      name: "@deepseek-ai/dsh-mcp-client"\n      disabled: true'));
+  const claudeOn = JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8'));
+  assert.equal(claudeOn.mcpServers['company-atlassian'].disabled, undefined);
+  assert.ok(!claudeOn.projects[projectPath].disabledMcpServers.includes('company-atlassian'));
+  assert.ok(claudeOn.projects[projectPath].disabledMcpServers.includes('user-disabled'));
+});
+
 test('antigravity instruction file lives in ~/.gemini, not in the CLI dir or duplicate config files', () => {
   const manifests = M.loadManifests(ROOT);
   const agy = M.agentById(manifests, 'antigravity-cli');
@@ -178,7 +282,8 @@ test('isolated install (mcp none) writes instruction files only and no memorix s
   assert.ok(fs.existsSync(path.join(home, '.omp', 'agent', 'RULES.md')));
   assert.ok(!fs.existsSync(path.join(home, '.omp', 'agent', 'SYSTEM.md')), 'SYSTEM.md must never be installed');
   const mcp = JSON.parse(fs.readFileSync(path.join(home, '.omp', 'agent', 'mcp.json'), 'utf8'));
-  assert.deepEqual(Object.keys(mcp.mcpServers), []);
+  assert.deepEqual(Object.keys(mcp.mcpServers), ['company-atlassian']);
+  assert.equal(mcp.mcpServers['company-atlassian'].enabled, false);
   const skills = fs.readdirSync(path.join(home, '.omp', 'agent', 'skills'));
   assert.equal(skills.filter((s) => s.startsWith('memorix-')).length, 0);
   assert.equal(skills.filter((s) => s.startsWith('gitnexus-')).length, 0);
@@ -359,7 +464,8 @@ test('re-running with mcp none removes only installer-managed servers', () => {
   const res = runEngine(['--target', 'omp', '--yes', '--skip-install', '--force', '--mcp', 'none', '--quiet'], home);
   assert.equal(res.status, 0, res.stderr);
   const after = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
-  assert.deepEqual(Object.keys(after.mcpServers), ['user-added']);
+  assert.deepEqual(Object.keys(after.mcpServers), ['company-atlassian', 'user-added']);
+  assert.equal(after.mcpServers['company-atlassian'].enabled, false, 'keepDisabled server is disabled, not enabled');
 });
 
 test('dry-run emits identical phase plan and prompt order for every target', () => {
@@ -464,7 +570,8 @@ test('roo-code re-run with mcp none and mcp all removes only installer-managed s
 
   runEngine(['--target', 'roo-code', '--yes', '--skip-install', '--force', '--mcp', 'none', '--quiet'], home);
   const afterNone = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
-  assert.deepEqual(Object.keys(afterNone.mcpServers), ['user-server']);
+  assert.deepEqual(Object.keys(afterNone.mcpServers), ['company-atlassian', 'user-server']);
+  assert.equal(afterNone.mcpServers['company-atlassian'].disabled, true);
 
   runEngine(['--target', 'roo-code', '--yes', '--skip-install', '--force', '--mcp', 'all', '--quiet'], home);
   const afterReAll = JSON.parse(fs.readFileSync(mcpPath, 'utf8'));
@@ -678,7 +785,8 @@ test('missing dependency blocks only the MCP servers that require it', () => {
   assert.ok(payload.blockedMcp.includes('memorix'), 'memorix must be blocked');
   assert.ok(payload.guidance.some((g) => g.scope === 'dep:node'), 'guidance for node must be present');
   const mcp = JSON.parse(fs.readFileSync(path.join(home, '.omp', 'agent', 'mcp.json'), 'utf8'));
-  assert.deepEqual(Object.keys(mcp.mcpServers), [], 'blocked MCP must not be written');
+  assert.equal(mcp.mcpServers.memorix, undefined, 'blocked MCP must not be written');
+  assert.equal(mcp.mcpServers['company-atlassian']?.enabled, false, 'unselected keepDisabled MCP remains disabled');
 });
 
 
@@ -1298,7 +1406,8 @@ test('P7 overwrite recovers from empty or truncated JSON config files', () => {
   const settings = JSON.parse(fs.readFileSync(path.join(agyDir, 'settings.json'), 'utf8'));
   assert.equal(settings.artifactReviewPolicy, 'always-proceed');
   const mcp = JSON.parse(fs.readFileSync(path.join(cfgDir, 'mcp_config.json'), 'utf8'));
-  assert.deepEqual(mcp.mcpServers, {});
+  assert.equal(mcp.mcpServers['company-atlassian'].disabled, true);
+  assert.deepEqual(Object.keys(mcp.mcpServers), ['company-atlassian']);
 });
 
 test('P7 skip policy (--dry-run) ignores corrupt JSON safely without crashing', () => {

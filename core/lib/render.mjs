@@ -83,18 +83,26 @@ export function deleteByPath(obj, dotted) {
 /** Map selected servers to the shape each JSON adapter expects. */
 export function jsonMcpObject(adapter, servers) {
   const out = {};
-  for (const { id, spec } of servers) {
+  for (const { id, spec, disabled } of servers) {
     if (adapter === 'opencode-json') {
       out[id] = {
         type: 'local',
         command: [spec.command, ...spec.args],
-        enabled: true,
+        enabled: !disabled,
         ...(Object.keys(spec.env).length ? { environment: spec.env } : {})
+      };
+    } else if (adapter === 'omp-json') {
+      out[id] = {
+        command: spec.command,
+        args: spec.args,
+        ...(disabled ? { enabled: false } : {}),
+        ...(Object.keys(spec.env).length ? { env: spec.env } : {})
       };
     } else {
       out[id] = {
         command: spec.command,
         args: spec.args,
+        ...(disabled ? { disabled: true } : {}),
         ...(Object.keys(spec.env).length ? { env: spec.env } : {})
       };
     }
@@ -107,8 +115,8 @@ const tomlArray = (values) => `[${values.map(tomlString).join(', ')}]`;
 
 export function tomlMcpBlocks(servers) {
   const blocks = [];
-  for (const { id, spec } of servers) {
-    const lines = [`[mcp_servers.${id}]`, `command = ${tomlString(spec.command)}`, `args = ${tomlArray(spec.args)}`];
+  for (const { id, spec, disabled } of servers) {
+    const lines = [`[mcp_servers.${id}]`, `command = ${tomlString(spec.command)}`, `args = ${tomlArray(spec.args)}`, `enabled = ${disabled ? 'false' : 'true'}`];
     if (Object.keys(spec.env).length) {
       lines.push(`[mcp_servers.${id}.env]`);
       for (const [key, value] of Object.entries(spec.env)) lines.push(`${key} = ${tomlString(value)}`);
@@ -131,10 +139,11 @@ const yamlScalar = (value) => {
 export function yamlMcpBlocks(servers, indent = 4) {
   const pad = ' '.repeat(indent);
   const blocks = [];
-  for (const { id, spec } of servers) {
+  for (const { id, spec, disabled } of servers) {
     const lines = [
       `- id: mcp-${id}`,
       '  name: "@deepseek-ai/dsh-mcp-client"',
+      ...(disabled ? ['  disabled: true'] : []),
       '  config:',
       `    serverName: ${id}`,
       '    transport: stdio',
@@ -157,7 +166,7 @@ export function yamlMcpBlocks(servers, indent = 4) {
 }
 export function yamlGooseExtensions(servers) {
   const blocks = [];
-  for (const { id, spec } of servers) {
+  for (const { id, spec, disabled } of servers) {
     const lines = [
       `  ${id}:`,
       `    name: ${yamlScalar(id)}`,
@@ -178,7 +187,7 @@ export function yamlGooseExtensions(servers) {
       lines.push('    envs: {}');
     }
     lines.push('    timeout: 300');
-    lines.push('    enabled: true');
+    lines.push(`    enabled: ${disabled ? 'false' : 'true'}`);
     blocks.push(lines.join('\n'));
   }
   return blocks.join('\n');

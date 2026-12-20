@@ -11,7 +11,8 @@
     {
       "id": "company-atlassian",
       "label": "Jira + Confluence (mcp-atlassian)",
-      "default": true,
+      "default": false,
+      "keepDisabled": true,
       "kind": "command",
       "install": {
         "win": [

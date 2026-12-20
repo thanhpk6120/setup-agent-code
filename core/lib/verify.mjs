@@ -126,7 +126,7 @@ export function handshake(spec, timeoutMs = 8000) {
       // shims and space-containing paths all go through cmd.exe the same way.
       const { file, argv, windowsVerbatimArguments } = spawnAdapter(resolved, spec.args);
       child = spawn(file, argv, {
-        env: { ...process.env, ...spec.env },
+        env: { ...process.env, ...spec.env, GITNEXUS_AUTO_INDEX: '0' },
         windowsHide: true,
         windowsVerbatimArguments,
         stdio: ['pipe', 'pipe', 'pipe']

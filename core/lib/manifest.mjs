@@ -224,7 +224,11 @@ export function buildServerSpec(server, resolvers) {
     .replace(/<jobMonitor>/g, resolvers.processTool || resolvers.jobMonitor || '');
 
   if (server.kind === 'gitnexus') {
-    if (isWin) {
+    const wrapper = resolvers.gitnexusWrapper;
+    if (wrapper) {
+      command = 'node';
+      args = [wrapper, '--bin', binOf('gitnexus'), 'mcp'];
+    } else if (isWin) {
       command = 'cmd';
       args = ['/c', binOf('gitnexus'), 'mcp'];
     } else {
