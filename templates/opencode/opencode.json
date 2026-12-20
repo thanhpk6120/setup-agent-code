@@ -43,6 +43,20 @@
             "context": 200000,
             "output": 66000
           }
+        },
+        "deepseek-v4-pro": {
+          "name": "DeepSeek V4 Pro",
+          "limit": {
+            "context": 1000000,
+            "output": 64000
+          }
+        },
+        "deepseek-flash": {
+          "name": "DeepSeek Flash",
+          "limit": {
+            "context": 1000000,
+            "output": 64000
+          }
         }
       }
     }

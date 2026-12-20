@@ -1476,7 +1476,7 @@
           "--version"
         ],
         "binDir": {
-          "win": "%LOCALAPPDATA%\\Microsoft\\WinGet\\Packages\\AgenticAIFoundation.gooseCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\goose-package",
+          "win": "%LOCALAPPDATA%\\Programs\\goose\\bin",
           "unix": "~/.local/bin"
         },
         "optional": true,
@@ -1484,20 +1484,20 @@
           "win": [
             {
               "type": "powershell",
-              "script": "winget install AgenticAIFoundation.gooseCLI --accept-source-agreements --accept-package-agreements"
+              "script": "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $ErrorActionPreference='Stop'; $dest=Join-Path $env:LOCALAPPDATA 'Programs\\goose'; $zip=Join-Path $env:TEMP 'goose-x86_64-pc-windows-msvc.zip'; New-Item -ItemType Directory -Force -Path $dest | Out-Null; Invoke-WebRequest -Uri 'https://github.com/aaif-goose/goose/releases/download/stable/goose-x86_64-pc-windows-msvc.zip' -OutFile $zip; Expand-Archive -Path $zip -DestinationPath $dest -Force; $exe=Get-ChildItem -Path $dest -Recurse -Filter 'goose.exe' | Select-Object -First 1; if (-not $exe) { throw 'goose.exe not found' }; $bin=Join-Path $env:LOCALAPPDATA 'Programs\\goose\\bin'; New-Item -ItemType Directory -Force -Path $bin | Out-Null; Copy-Item -Path $exe.FullName -Destination (Join-Path $bin 'goose.exe') -Force; $userPath=[Environment]::GetEnvironmentVariable('Path','User'); if (-not (($userPath -split ';') -contains $bin)) { [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $bin), 'User') }"
             }
           ],
           "unix": [
             {
               "type": "shell",
-              "script": "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash"
+              "script": "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash"
             }
           ]
         },
         "installGuidance": [
-          "Windows: winget install AgenticAIFoundation.gooseCLI",
-          "macOS/Linux: curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash",
-          "hoac tai release tu: https://github.com/block/goose/releases"
+          "Windows: tai goose-x86_64-pc-windows-msvc.zip tu https://github.com/aaif-goose/goose/releases/tag/stable, giai nen va them goose.exe vao PATH",
+          "macOS/Linux: curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
+          "hoac tai release tu: https://github.com/aaif-goose/goose/releases"
         ]
       },
       "dir": {
