@@ -8,10 +8,7 @@
   "mcp": {
     "mode": "readonly",
     "allowServers": [],
-    "denyServers": [
-      "cloakbrowser",
-      "agy-powertools_external"
-    ]
+    "denyServers": []
   },
   "sessionPersistence": "none",
   "parallel": {

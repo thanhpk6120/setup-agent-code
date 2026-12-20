@@ -4698,3 +4698,194 @@ test('antigravity orphan ledger sweeps dead-PID review sessions while preserving
   assert.ok(remainingLedger[poisonOrphanId], 'Failed poison orphan must remain in ledger');
   assert.ok(remainingLedger[liveOtherId], 'Live PID entry must remain in ledger');
 });
+
+test('claude review-gate treats explicit shell file writes as edits and ignores reads, sinks, and quoted operators', () => {
+  const dir = makeTempDir();
+  const missingCfg = path.join(dir, 'missing.json');
+  const runTool = (toolName, command, extraLines = []) => {
+    const transcript = path.join(dir, `claude-shell-${crypto.randomBytes(4).toString('hex')}.jsonl`);
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'task' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: toolName, input: { command } }] } }),
+      ...extraLines
+    ].join('\n'));
+    return runHook({ stop_hook_active: false, transcript_path: transcript }, missingCfg, CLAUDE_HOOK);
+  };
+  const run = (command, extraLines = []) => runTool('Bash', command, extraLines);
+
+  const writes = [
+    ['echo hi > out.js', 'out.js'],
+    ['cat > a.js <<EOF\nhi\nEOF', 'a.js'],
+    ["cat <<'EOF' > a.js\nhi\nEOF", 'a.js'],
+    ['cat <<EOF | tee out.log\nhi\nEOF', 'out.log'],
+    ['cat <<EOF > a.js\nhi\nEOF\necho x > b.js', 'b.js'],
+    ['true # <<EOF\necho x > out2.js\nEOF', 'out2.js'],
+    ['cmd 2>&1 | tee out.log', 'out.log'],
+    ['Set-Content -Path x.js -Value y', 'x.js'],
+    ['Copy-Item a.js b.js', 'a.js'],
+    ['pwsh -Command "Set-Content -Path x.js -Value y"', 'x.js'],
+    ["bash -c 'echo hi > out.js'", 'out.js'],
+    [`bash -c "bash -c 'echo hi > out.js'"`, 'out.js'],
+    ["bash <<< 'echo x > out.js'", null],
+    ["Set-Content -Path x.js -Value @'\nhello\n'@", 'x.js'],
+    [`bash -c "echo x > '$null'"`, '$null'],
+    ['git diff | git apply', null],
+    ["Set-Content -Path x.js -Value @'\nhello\n'@", 'x.js'],
+    [`bash -c "echo x > '$null'"`, '$null'],
+    ['git apply <<\'EOF\'\ndiff\nEOF', null],
+    ["Set-Content -Path '$null' -Value x", '$null'],
+    ['git apply notes.md', null],
+    ['git apply -- p.diff --check', null],
+    ['git apply --build-fake-ancestor=x p.diff', null],
+    ['patch -p1 < p.diff', null],
+    ['git apply p.diff > README.md', 'README.md'],
+    ['patch -p1 < p.diff; echo x > notes.md', 'notes.md'],
+    ['cat <<E"OF"\nhi\nEOF\necho x > out.js', 'out.js'],
+    ["cat <<$'EOF'\nhi\nEOF\necho x > out.js", 'out.js'],
+    ["bash <<'EOF'\necho x > out.js\nEOF", null],
+    ['cat <<EOF | bash\necho x > out.js\nEOF', null],
+    [String.raw`cp $'src.js' $'dst.js'`, 'dst.js'],
+    [String.raw`rm $'a.js'`, 'a.js'],
+    ['Set-Content -Path:out.js -Value:y', 'out.js'],
+    ['Set-Content -Pat out.js -Val y', 'out.js'],
+    ['Set-Content -Encoding:UTF8 out.js -Value hi', 'out.js'],
+    [String.raw`Set-Content -Path $env:TEMP\out.js2 -Value x`, 'out.js2'],
+    ['echo hi > "src\\file.js"', 'src\\file.js'],
+    ['Set-Content -Path C:\\repo\\out.js -Value x', 'C:\\repo\\out.js'],
+    ["echo x > '$null'", '$null'],
+    ['echo hi > >(tee out.log)', null],
+    [String.raw`node -e "fs.writeFileSync('x','y')"`, null],
+    [String.raw`python -c "open('x','w').write('y')"`, null],
+    ["sed -i 's/a/b/' f", 'f'],
+    ['git apply p.diff', null],
+    ['node C:/mock/review-gate.mjs --run --files a.js && echo x > out.js', 'out.js']
+  ];
+  for (const [command, target] of writes) {
+    const res = run(command);
+    assert.equal(res.decision, 'block', `expected block for: ${command}`);
+    if (target) assert.ok(res.reason.includes(target), `expected target ${target} in reason for: ${command}`);
+  }
+
+  const nonWrites = [
+    'echo hi > /dev/null',
+    'cmd 2>&1',
+    'echo "a > b"',
+    'git log --format="%h > %s"',
+    'echo $((1>0))',
+    'echo $((8>>1))',
+    '(( a > b ))',
+    '((8>>1))',
+    '[[ $a > $b ]]',
+    'patch --dry-run -p1 < p.diff',
+    'patch --help',
+    'patch -h',
+    'patch --version',
+    String.raw`node -e "console.log(1>0)"`,
+    'Get-Content x.js',
+    'Out-File $null',
+    'Set-Content -Path NUL -Value x',
+    'echo hi | tee /dev/null',
+    'git apply --check p.diff',
+    'git apply --stat p.diff',
+    'git apply --numstat p.diff',
+    'git apply --summary p.diff',
+    'git apply -h',
+    'git apply --help',
+    'cat <<EOF\necho x > body.js\nEOF',
+    String.raw`node -e "console.log(1)"`,
+    "sed -n '1p' f",
+    'git status',
+    'npm test',
+    'grep foo x'
+  ];
+  for (const command of nonWrites) {
+    assert.deepEqual(run(command), {}, `expected no block for: ${command}`);
+  }
+
+  const psRes = runTool('PowerShell', 'Set-Content -Path x.js -Value y');
+  assert.equal(psRes.decision, 'block');
+  assert.ok(psRes.reason.includes('x.js'));
+  // PowerShell backslash is literal, not a quote escape: redirect must still be seen.
+  const psQuoteRes = runTool('PowerShell', 'Write-Output "C:\\dir\\" > src\\app.js');
+  assert.equal(psQuoteRes.decision, 'block');
+  assert.ok(psQuoteRes.reason.includes('src\\app.js'));
+  const psBacktickRes = runTool('PowerShell', 'Write-Output \'x`\'; echo hi > out.js');
+  assert.equal(psBacktickRes.decision, 'block');
+  assert.ok(psBacktickRes.reason.includes('out.js'));
+  const psNestedRes = runTool('PowerShell', 'pwsh -Command "echo `> nested.js"');
+  assert.equal(psNestedRes.decision, 'block');
+  assert.ok(psNestedRes.reason.includes('nested.js'));
+
+  const reviewLine = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'node C:/mock/review-gate.mjs --run --files a.js' } }] } });
+  assert.deepEqual(run('echo hi > out.js', [reviewLine]), {});
+  const agentLine = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: 'advisor-readonly', description: 'review' } }] } });
+  assert.deepEqual(run('echo hi > out.js', [agentLine]), {});
+  // A write after the last review must still need review.
+  const writeLine = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'echo hi > later.js' } }] } });
+  const afterReviewWrite = runTool('Bash', 'echo hi > first.js', [reviewLine, writeLine]);
+  assert.equal(afterReviewWrite.decision, 'block');
+  assert.ok(afterReviewWrite.reason.includes('later.js'));
+  assert.deepEqual(run('echo hi > README.md'), {});
+
+  // Unknown edit before a later review must not disable doc-only skip afterwards.
+  const unknownBeforeReview = path.join(dir, 'claude-shell-unknown-before-review.jsonl');
+  const bashLine = (command) => JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } });
+  fs.writeFileSync(unknownBeforeReview, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'task' } }),
+    bashLine('git apply p.diff'),
+    bashLine('node C:/mock/review-gate.mjs --run --files a.js'),
+    bashLine('echo hi > README.md')
+  ].join('\n'));
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: unknownBeforeReview }, missingCfg, CLAUDE_HOOK), {});
+
+  // Unknown edit after the last review + single doc edit must still block.
+  const unknownAfterReview = path.join(dir, 'claude-shell-unknown-after-review.jsonl');
+  fs.writeFileSync(unknownAfterReview, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'task' } }),
+    bashLine('node C:/mock/review-gate.mjs --run --files a.js'),
+    bashLine('git apply p.diff'),
+    bashLine('echo hi > README.md')
+  ].join('\n'));
+  assert.equal(runHook({ stop_hook_active: false, transcript_path: unknownAfterReview }, missingCfg, CLAUDE_HOOK).decision, 'block');
+
+  // Stop prompt must surface the resolved session model for advisor-readonly.
+  const modelTranscript = path.join(dir, 'claude-shell-model.jsonl');
+  fs.writeFileSync(modelTranscript, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'task' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'echo hi > out.js' } }] } })
+  ].join('\n'));
+  const modelRes = runHook({ stop_hook_active: false, transcript_path: modelTranscript }, missingCfg, CLAUDE_HOOK);
+  assert.equal(modelRes.decision, 'block');
+  assert.ok(modelRes.reason.includes('claude-sonnet-5'));
+  assert.ok(modelRes.reason.includes('model: "sonnet"'));
+  assert.ok(modelRes.reason.includes('description: "Independent review · model: claude-sonnet-5"'));
+
+  // A trailing sidechain/subagent model must not override the main session model.
+  const sidechainTranscript = path.join(dir, 'claude-shell-sidechain.jsonl');
+  fs.writeFileSync(sidechainTranscript, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'task' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', model: 'claude-sonnet-5', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'echo hi > out.js' } }] } }),
+    JSON.stringify({ type: 'assistant', isSidechain: true, message: { role: 'assistant', model: 'claude-haiku-4-5-20251001', content: [{ type: 'text', text: 'sidechain' }] } })
+  ].join('\n'));
+  const sidechainRes = runHook({ stop_hook_active: false, transcript_path: sidechainTranscript }, missingCfg, CLAUDE_HOOK);
+  assert.equal(sidechainRes.decision, 'block');
+  assert.ok(sidechainRes.reason.includes('claude-sonnet-5'));
+  assert.ok(!sidechainRes.reason.includes('model: "haiku"'));
+
+  // Read-only guard must allow the Skill tool (rules/skills) but still block Edit.
+  const guardEnv = { ...process.env, REVIEW_GATE_CONFIG: missingCfg };
+  const skillGuard = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+    input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'Skill', tool_input: { skill: 'advisor' } }),
+    encoding: 'utf8',
+    env: guardEnv
+  });
+  assert.equal(skillGuard.status, 0, skillGuard.stderr);
+  assert.equal(skillGuard.stdout.trim(), '');
+  const editGuard = spawnSync(process.execPath, [CLAUDE_HOOK, '--pre-tool'], {
+    input: JSON.stringify({ agent_type: 'advisor-readonly', tool_name: 'Edit', tool_input: { file_path: 'a.js' } }),
+    encoding: 'utf8',
+    env: guardEnv
+  });
+  assert.notEqual(editGuard.status, 0);
+  assert.ok(editGuard.stdout.includes('block'));
+});

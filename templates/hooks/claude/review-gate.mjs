@@ -87,7 +87,8 @@ const READONLY_ALLOWED_TOOLS = new Set([
   'view_code_item',
   'grep_search',
   'find_by_name',
-  'list_dir'
+  'list_dir',
+  'skill'
 ]);
 const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`Read`/`Grep`/`Glob`) và gọi MCP tool chỉ đọc (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/PowerShell/test, gọi MCP ghi/web hay tạo subagent.';
 
@@ -766,12 +767,617 @@ function isCliReviewCall(call, expectedModel = null) {
   return ['posix', 'powershell'].every((mode) => checkStatements(splitShellStatements(cmd, mode, true)));
 }
 
+const SHELL_WRITE_POSIX_CMDS = new Set(['cp', 'mv', 'rm', 'rmdir', 'truncate', 'touch', 'tee', 'patch', 'install']);
+const SHELL_WRITE_PS_CMDS = new Set([
+  'set-content', 'add-content', 'out-file', 'set-item', 'clear-content', 'new-item',
+  'copy-item', 'move-item', 'rename-item', 'remove-item', 'export-csv', 'export-clixml', 'tee-object'
+]);
+const SHELL_WRITE_PS_SWITCHES = new Set([
+  'force', 'recurse', 'confirm', 'whatif', 'nonewline', 'append', 'passthru', 'verbose', 'debug',
+  'wait', 'noqualifier', 'noclobber', 'asbytestream', 'usetransaction', 'asjob', 'compress'
+]);
+const SHELL_WRITE_PS_TARGET_PARAMS = new Set(['path', 'literalpath', 'destination', 'filepath', 'outfile', 'file', 'pspath', 'name']);
+const SHELL_WRITE_PS_FIRST_POSITIONAL_ONLY = new Set(['set-content', 'add-content', 'out-file', 'clear-content']);
+const SHELL_WRITE_SINK_RE = /^(?:\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)|nul|\\\\\.\\nul|\$null|con)$/i;
+const SHELL_WRITE_UNKNOWN = '__RG_UNKNOWN_WRITE__';
+const SHELL_WRITE_PS_OTHER_PARAMS = new Set([
+  'value', 'encoding', 'itemtype', 'inputobject', 'input', 'stream', 'delimiter', 'width',
+  'variable', 'filter', 'include', 'exclude', 'credential', 'erroraction', 'warningaction',
+  'informationaction', 'errorvariable', 'warningvariable', 'outvariable', 'pipelinevariable',
+  'argumentlist', 'computername', 'session'
+]);
+const SHELL_WRITE_NODE_RE = /\b(?:writeFileSync|writeFile|appendFileSync|createWriteStream|copyFileSync|renameSync|rmSync|rmdirSync|unlinkSync|mkdirSync|openSync|truncateSync|ftruncateSync)\b/;
+const SHELL_WRITE_PY_RE = /\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtu]*[wax+][rbtu+]*['"]|\.write_text\s*\(|\.write_bytes\s*\(|\bshutil\.(?:copy2?|copyfile|move)\s*\(/;
+
+function stripShellHeredocBodies(s, mode = 'posix') {
+  const isPs = mode === 'powershell';
+  let out = '';
+  let i = 0;
+  const n = s.length;
+  let quote = '';
+  const pending = [];
+  while (i < n) {
+    const ch = s[i];
+    if (quote) {
+      out += ch;
+      if (!isPs && quote === '"' && ch === '\\' && i + 1 < n) { out += s[i + 1]; i += 2; continue; }
+      if (isPs && quote === '"' && ch === '`' && i + 1 < n) { out += s[i + 1]; i += 2; continue; }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (!isPs && ch === '\\' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+    if (isPs && ch === '`' && i + 1 < n) { out += ch + s[i + 1]; i += 2; continue; }
+    if (ch === '#' && (i === 0 || /[\s;|&]/.test(s[i - 1]))) {
+      while (i < n && s[i] !== '\n') { out += s[i]; i += 1; }
+      continue;
+    }
+    if (ch === '$' && s[i + 1] === '(' && s[i + 2] === '(') {
+      let arithDepth = 0;
+      let j = i + 3;
+      while (j < n) {
+        if (s[j] === '(') arithDepth += 1;
+        else if (s[j] === ')') {
+          if (arithDepth === 0 && s[j + 1] === ')') { j += 2; break; }
+          if (arithDepth > 0) arithDepth -= 1;
+        }
+        j += 1;
+      }
+      out += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '<' && s[i + 1] === '<' && s[i + 2] === '<') {
+      out += ' __RG_HERESTRING__ ';
+      i += 3;
+      continue;
+    }
+    if (ch === '(' && s[i + 1] === '(') {
+      let arithDepth = 0;
+      let j = i + 2;
+      while (j < n) {
+        if (s[j] === '(') arithDepth += 1;
+        else if (s[j] === ')') {
+          if (arithDepth === 0 && s[j + 1] === ')') { j += 2; break; }
+          if (arithDepth > 0) arithDepth -= 1;
+        }
+        j += 1;
+      }
+      out += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === '@' && (s[i + 1] === "'" || s[i + 1] === '"')) {
+      const q = s[i + 1];
+      const end = s.indexOf(`${q}@`, i + 2);
+      if (end !== -1) {
+        out += ' __RG_HERESTRING__ ';
+        i = end + 2;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") { quote = ch; out += ch; i += 1; continue; }
+    if (ch === '<' && s[i + 1] === '<' && s[i + 2] !== '<') {
+      let j = i + 2;
+      let stripTabs = false;
+      if (s[j] === '-') { stripTabs = true; j += 1; }
+      while (j < n && (s[j] === ' ' || s[j] === '\t')) j += 1;
+      let delim = '';
+      while (j < n && !/[\s;|&<>()]/.test(s[j])) {
+        const c = s[j];
+        if (c === "'" || c === '"') {
+          const q = c;
+          j += 1;
+          while (j < n && s[j] !== q) {
+            if (q === '"' && s[j] === '\\' && j + 1 < n) { delim += s[j + 1]; j += 2; continue; }
+            delim += s[j];
+            j += 1;
+          }
+          if (j < n) j += 1;
+          continue;
+        }
+        if (c === '$' && s[j + 1] === "'") {
+          j += 2;
+          while (j < n && s[j] !== "'") {
+            if (s[j] === '\\' && j + 1 < n) { delim += s[j + 1]; j += 2; continue; }
+            delim += s[j];
+            j += 1;
+          }
+          if (j < n) j += 1;
+          continue;
+        }
+        if (c === '\\' && j + 1 < n) { delim += s[j + 1]; j += 2; continue; }
+        delim += c;
+        j += 1;
+      }
+      if (delim) pending.push({ delim, stripTabs });
+      out += ' __RG_HERESTRING__ ';
+      i = j;
+      continue;
+    }
+    if (ch === '\n') {
+      out += '\n';
+      i += 1;
+      while (pending.length) {
+        const { delim, stripTabs } = pending.shift();
+        while (i < n) {
+          let eol = s.indexOf('\n', i);
+          if (eol === -1) eol = n;
+          let line = s.slice(i, eol);
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          i = eol < n ? eol + 1 : n;
+          const cmp = stripTabs ? line.replace(/^\t+/, '') : line;
+          if (cmp === delim) break;
+        }
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function normalizeAnsiCQuotes(s) {
+  let out = '';
+  let i = 0;
+  const n = s.length;
+  let quote = '';
+  while (i < n) {
+    const c = s[i];
+    if (quote) {
+      out += c;
+      if (c === '\\' && quote !== "'" && i + 1 < n) { out += s[i + 1]; i += 2; continue; }
+      if (c === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (c === '\\' && i + 1 < n) { out += c + s[i + 1]; i += 2; continue; }
+    if (c === '"' || c === "'") { quote = c; out += c; i += 1; continue; }
+    if (c === '$' && s[i + 1] === "'") {
+      let j = i + 2;
+      let content = '';
+      while (j < n && s[j] !== "'") {
+        if (s[j] === '\\' && j + 1 < n) { content += s[j + 1]; j += 2; continue; }
+        content += s[j];
+        j += 1;
+      }
+      if (j < n) j += 1;
+      out += `"${content.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      i = j;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+function prepareShellForWriteScan(rawCmd, mode = 'posix') {
+  // Remove fd duplications (2>&1, >&2, >&-) before splitting on '&'.
+  const s = normalizeAnsiCQuotes(String(rawCmd || '')).replace(/\r(?!\n)/g, '\n').replace(/(?:[0-9*]+)?>&(?:[0-9]+|-)/g, ' ');
+  return stripShellHeredocBodies(s, mode);
+}
+
+function shellRedirectWriteTargets(raw, mode = 'posix') {
+  const isPs = mode === 'powershell';
+  const targets = [];
+  let i = 0;
+  const n = raw.length;
+  let quote = '';
+  const isWordBreak = (c) => /[\s;|&()<>]/.test(c);
+  while (i < n) {
+    const ch = raw[i];
+    if (quote) {
+      if (isPs) {
+        if (quote === '"' && ch === '`' && i + 1 < n) { i += 2; continue; }
+      } else if (quote === '"' && ch === '\\' && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (!isPs && ch === '\\' && i + 1 < n) { i += 2; continue; }
+    if (isPs && ch === '`' && i + 1 < n) { i += 2; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; i += 1; continue; }
+    if (ch === '#' && (i === 0 || /[\s;|&]/.test(raw[i - 1]))) {
+      while (i < n && raw[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '$' && raw[i + 1] === '(' && raw[i + 2] === '(') {
+      let arithDepth = 0;
+      let j = i + 3;
+      while (j < n) {
+        if (raw[j] === '(') arithDepth += 1;
+        else if (raw[j] === ')') {
+          if (arithDepth === 0 && raw[j + 1] === ')') { j += 2; break; }
+          if (arithDepth > 0) arithDepth -= 1;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === '[' && raw[i + 1] === '[') {
+      const end = raw.indexOf(']]', i + 2);
+      if (end !== -1) { i = end + 2; continue; }
+      i += 2;
+      continue;
+    }
+    if (ch === '(' && raw[i + 1] === '(') {
+      let arithDepth = 0;
+      let j = i + 2;
+      while (j < n) {
+        if (raw[j] === '(') arithDepth += 1;
+        else if (raw[j] === ')') {
+          if (arithDepth === 0 && raw[j + 1] === ')') { j += 2; break; }
+          if (arithDepth > 0) arithDepth -= 1;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    if (ch !== '>') { i += 1; continue; }
+    let j = i + 1;
+    if (raw[j] === '>') j += 1;
+    const after = raw[j];
+    if (after === '(') {
+      targets.push({ target: '', quoted: false, force: true });
+      i = j + 1;
+      continue;
+    }
+    if (after === '|') {
+      j += 1;
+    } else if (after === '&') {
+      let k = j + 1;
+      while (k < n && (raw[k] === ' ' || raw[k] === '\t')) k += 1;
+      if (k < n && /[0-9-]/.test(raw[k])) {
+        while (k < n && /[0-9-]/.test(raw[k])) k += 1;
+        i = k;
+        continue;
+      }
+      j += 1;
+    }
+    while (j < n && (raw[j] === ' ' || raw[j] === '\t')) j += 1;
+    let word = '';
+    let q2 = '';
+    let quoted = false;
+    while (j < n) {
+      const c = raw[j];
+      if (q2) {
+        if (isPs) {
+          if (q2 === '"' && c === '`' && j + 1 < n) { word += raw[j + 1]; j += 2; continue; }
+          if (q2 === "'" && c === "'" && raw[j + 1] === "'") { word += "'"; j += 2; continue; }
+        } else if (q2 === '"' && c === '\\' && j + 1 < n) {
+          const nxt = raw[j + 1];
+          if (nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`' || nxt === '\n') word += nxt;
+          else word += `\\${nxt}`;
+          j += 2;
+          continue;
+        }
+        if (c === q2) { q2 = ''; j += 1; continue; }
+        word += c;
+        j += 1;
+        continue;
+      }
+      if (c === '"' || c === "'") { q2 = c; quoted = true; j += 1; continue; }
+      if (isPs) {
+        if (c === '`' && j + 1 < n) { word += raw[j + 1]; quoted = true; j += 2; continue; }
+      } else if (c === '\\' && j + 1 < n) {
+        const nxt = raw[j + 1];
+        if (isWordBreak(nxt) || nxt === '"' || nxt === "'" || nxt === '\\' || nxt === '$' || nxt === '`') {
+          word += nxt;
+          quoted = true;
+        } else {
+          word += `\\${nxt}`;
+        }
+        j += 2;
+        continue;
+      }
+      if (isWordBreak(c)) break;
+      word += c;
+      j += 1;
+    }
+    targets.push({ target: word, quoted, force: false });
+    i = j;
+  }
+  return targets;
+}
+
+function shellInlineEvalCode(args, flags) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (flags.includes(a)) return args.slice(i + 1).join(' ');
+    for (const f of flags) {
+      if (a.startsWith(`${f}=`)) return a.slice(f.length + 1);
+    }
+  }
+  return '';
+}
+
+function shellWriteTargetsFromStatement(stmt, depth, shellMode = '') {
+  const found = [];
+  let sawWrite = false;
+  const addTarget = (raw, quoted = false) => {
+    const t = String(raw || '').trim().replace(/^['"]+|['"]+$/g, '');
+    if (!t || t === '__RG_HERESTRING__' || t === SHELL_WRITE_UNKNOWN) return false;
+    if (!quoted && SHELL_WRITE_SINK_RE.test(t)) return false;
+    found.push(t);
+    return true;
+  };
+  const addToken = (tok) => addTarget(tok?.text, Boolean(tok?.startsQuoted));
+  const addAll = (list) => {
+    let hit = false;
+    for (const a of list) if (addTarget(a, false)) hit = true;
+    return hit;
+  };
+  const addTokens = (tokens) => {
+    let hit = false;
+    for (const tok of tokens) if (addToken(tok)) hit = true;
+    return hit;
+  };
+  const absorbNested = (nested) => {
+    if (nested === null) return false;
+    let hit = false;
+    if (nested.length === 0 || nested.includes(SHELL_WRITE_UNKNOWN)) {
+      found.push(SHELL_WRITE_UNKNOWN);
+      hit = true;
+    }
+    for (const t of nested) {
+      if (t !== SHELL_WRITE_UNKNOWN && addTarget(t, true)) hit = true;
+    }
+    return hit;
+  };
+  let idx = 0;
+  while (idx < stmt.length && !stmt[idx].startsQuoted) {
+    const txt = stmt[idx].text;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(txt)) { idx += 1; continue; }
+    if (/^(?:env|command|exec|nohup|time|sudo)$/i.test(txt)) { idx += 1; continue; }
+    if (txt === '!') { idx += 1; continue; }
+    break;
+  }
+  if (idx >= stmt.length) return null;
+  const rawName = stmt[idx].text;
+  if (!rawName || rawName.startsWith('-')) return null;
+  const bin = rawName.split(/[/\\]/).pop().toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/i, '');
+  const argTokens = stmt.slice(idx + 1);
+  const args = argTokens.map((t) => t.text);
+  const flaglessTokens = argTokens.filter((t) => t.text && !t.text.startsWith('-') && t.text !== '-' && !t.text.startsWith('<') && t.text !== '>' && t.text !== '>>');
+
+  if (bin === 'powershell' || bin === 'pwsh' || bin === 'cmd') {
+    const lower = args.map((a) => a.toLowerCase());
+    const ci = lower.findIndex((a) => a === '-command' || a === '-c' || a === '--command' || a === '/c' || a === '/k');
+    const hasHereString = args.includes('__RG_HERESTRING__');
+    if (ci !== -1 && args[ci + 1]) {
+      let script = args.slice(ci + 1).join(' ');
+      if (bin !== 'cmd') script = script.replace(/`(.)/gs, '$1');
+      const nested = shellWriteTargets(script, depth + 1, bin === 'cmd' ? '' : 'powershell');
+      if (absorbNested(nested)) { sawWrite = true; return found; }
+    }
+    if (hasHereString) { sawWrite = true; found.push(SHELL_WRITE_UNKNOWN); return found; }
+    return null;
+  }
+  if (bin === 'bash' || bin === 'sh' || bin === 'zsh' || bin === 'dash' || bin === 'ksh') {
+    const ci = args.findIndex((a) => a === '-c' || /^-[a-zA-Z]*c[a-zA-Z]*$/.test(a));
+    const hasHereString = args.includes('__RG_HERESTRING__');
+    if (ci !== -1 && args[ci + 1]) {
+      const nested = shellWriteTargets(args[ci + 1], depth + 1, 'posix');
+      if (absorbNested(nested)) { sawWrite = true; return found; }
+    }
+    if (hasHereString) { sawWrite = true; found.push(SHELL_WRITE_UNKNOWN); return found; }
+    return null;
+  }
+
+  if (SHELL_WRITE_PS_CMDS.has(bin)) {
+    const envDrive = stmt.some((t) =>
+      /(?:^|\\)(?:env|environment|function|variable|alias):/i.test(stripIdentEscapes(t.text))
+    );
+    if (envDrive) return null;
+    const positional = [];
+    const allKnownPsParams = [...SHELL_WRITE_PS_TARGET_PARAMS, ...SHELL_WRITE_PS_SWITCHES, ...SHELL_WRITE_PS_OTHER_PARAMS];
+    for (let j = idx + 1; j < stmt.length; j++) {
+      const tok = stmt[j];
+      const t = tok.text;
+      const nextTok = stmt[j + 1];
+      if ((t.startsWith('-') && !t.startsWith('--')) || t.startsWith('--')) {
+        const longForm = t.startsWith('--');
+        const dashless = t.replace(/^-+/, '');
+        const sepIdx = dashless.indexOf(longForm ? '=' : ':');
+        const param = (sepIdx === -1 ? dashless : dashless.slice(0, sepIdx)).toLowerCase();
+        const inlineVal = sepIdx === -1 ? null : dashless.slice(sepIdx + 1);
+        let kind = SHELL_WRITE_PS_TARGET_PARAMS.has(param)
+          ? 'target'
+          : (SHELL_WRITE_PS_SWITCHES.has(param) || SHELL_WRITE_PS_OTHER_PARAMS.has(param) ? 'other' : '');
+        if (!kind) {
+          const tp = [...SHELL_WRITE_PS_TARGET_PARAMS].some((n) => n.startsWith(param));
+          const op = [...SHELL_WRITE_PS_SWITCHES, ...SHELL_WRITE_PS_OTHER_PARAMS].some((n) => n.startsWith(param));
+          if (tp && !op) kind = 'target';
+          else if (op && !tp) kind = 'other';
+          else {
+            positional.push({ text: SHELL_WRITE_UNKNOWN, startsQuoted: false });
+            continue;
+          }
+        }
+        if (kind === 'target') {
+          if (inlineVal !== null && inlineVal !== '') positional.push({ text: inlineVal, startsQuoted: tok.startsQuoted });
+          else if (nextTok && !nextTok.text.startsWith('-')) { positional.push(nextTok); j += 1; }
+        } else if (inlineVal === null) {
+          const exactSwitch = SHELL_WRITE_PS_SWITCHES.has(param);
+          const prefSwitch = !exactSwitch && !SHELL_WRITE_PS_OTHER_PARAMS.has(param)
+            && [...SHELL_WRITE_PS_SWITCHES].some((n) => n.startsWith(param));
+          if (!exactSwitch && !prefSwitch && nextTok && !nextTok.text.startsWith('-')) j += 1;
+        }
+        continue;
+      }
+      positional.push(tok);
+    }
+    const targets = SHELL_WRITE_PS_FIRST_POSITIONAL_ONLY.has(bin) ? positional.slice(0, 1) : positional;
+    const hasUnknownParam = positional.some((t) => t.text === SHELL_WRITE_UNKNOWN)
+      || stmt.slice(idx + 1).some((t) => t.text === SHELL_WRITE_UNKNOWN);
+    const hit = addTokens(targets.filter((t) => t.text !== SHELL_WRITE_UNKNOWN));
+    if (hasUnknownParam) found.push(SHELL_WRITE_UNKNOWN);
+    if (hit || hasUnknownParam) {
+      sawWrite = true;
+      return found;
+    }
+    return null;
+  }
+
+  if (SHELL_WRITE_POSIX_CMDS.has(bin)) {
+    if (bin === 'patch') {
+      if (args.includes('--dry-run') || args.includes('--help') || args.includes('-h') || args.includes('--version')) return null;
+      sawWrite = true;
+      return [SHELL_WRITE_UNKNOWN];
+    }
+    if (addTokens(flaglessTokens)) {
+      sawWrite = true;
+      return found;
+    }
+    return null;
+  }
+  if (bin === 'sed' || bin === 'perl') {
+    const inPlace = args.some((a) =>
+      a === '--in-place' || a.startsWith('--in-place=') || /^-i(?:\S*)$/.test(a) || /^-[a-zA-Z]*i[a-zA-Z]*$/.test(a)
+    );
+    if (!inPlace) return null;
+    if (addTokens(flaglessTokens.slice(1))) {
+      sawWrite = true;
+      return found;
+    }
+    return null;
+  }
+  if (bin === 'git') {
+    let j = 0;
+    while (j < args.length && args[j].startsWith('-')) {
+      if (['-c', '-C', '--git-dir', '--work-tree', '--namespace'].includes(args[j])) j += 1;
+      j += 1;
+    }
+    const sub = (args[j] || '').toLowerCase();
+    if (sub === 'apply') {
+      const rest = args.slice(j + 1);
+      const ddIdx = rest.indexOf('--');
+      const optPart = ddIdx === -1 ? rest : rest.slice(0, ddIdx);
+      const readOnlyFlags = new Set(['--check', '--stat', '--numstat', '--summary', '-h', '--help']);
+      if (optPart.some((a) => readOnlyFlags.has(a))) return null;
+      // `git apply` writes the files named inside the patch, not the patch file itself -> unknown write.
+      return [SHELL_WRITE_UNKNOWN];
+    }
+    return null;
+  }
+  if (bin === 'dd') {
+    const outs = argTokens.filter((t) => /^of=/i.test(t.text));
+    let hit = false;
+    for (const tok of outs) if (addTarget(tok.text.slice(3), tok.startsQuoted)) hit = true;
+    if (hit) {
+      sawWrite = true;
+      return found;
+    }
+    return null;
+  }
+  if (bin === 'ln') {
+    if (args.some((a) => a === '-s' || a === '--symbolic' || /^-[a-zA-Z]*s[a-zA-Z]*$/.test(a)) && addTokens(flaglessTokens)) {
+      sawWrite = true;
+      return found;
+    }
+    return null;
+  }
+  if (NODE_BINS.has(bin) || bin === 'nodejs') {
+    const code = shellInlineEvalCode(args, ['-e', '--eval']);
+    if (code && SHELL_WRITE_NODE_RE.test(code)) {
+      return [SHELL_WRITE_UNKNOWN];
+    }
+    return null;
+  }
+  if (/^(?:python(?:\d+(?:\.\d+)?)?|py)$/.test(bin)) {
+    const code = shellInlineEvalCode(args, ['-c']);
+    if (code && SHELL_WRITE_PY_RE.test(code)) {
+      return [SHELL_WRITE_UNKNOWN];
+    }
+    return null;
+  }
+  return null;
+}
+
+function shellWriteTargets(rawCmd, depth = 0, shellMode = '') {
+  if (depth > 2) return [SHELL_WRITE_UNKNOWN];
+  const modes = shellMode ? [shellMode] : ['posix', 'powershell'];
+  const seen = new Set();
+  let sawAny = false;
+  for (const mode of modes) {
+    const prepared = prepareShellForWriteScan(rawCmd, mode);
+    if (!prepared || !prepared.trim()) continue;
+    if (prepared.includes('__RG_HERESTRING__') && /\|\s*(?:bash|sh|zsh|dash|pwsh|powershell|cmd|node|python\d*|py)\b/i.test(prepared)) {
+      sawAny = true;
+      seen.add(SHELL_WRITE_UNKNOWN);
+    }
+    for (const red of shellRedirectWriteTargets(prepared, mode)) {
+      if (red.force) { sawAny = true; seen.add(SHELL_WRITE_UNKNOWN); continue; }
+      const t = String(red.target || '').trim().replace(/^['"]+|['"]+$/g, '');
+      if (!t) continue;
+      if (!red.quoted && SHELL_WRITE_SINK_RE.test(t)) continue;
+      sawAny = true;
+      seen.add(t);
+    }
+    let stmts = [];
+    try {
+      stmts = splitShellStatements(prepared, mode, true);
+    } catch {
+      stmts = [];
+    }
+    if (!Array.isArray(stmts) || stmts.length === 0) continue;
+    for (const stmt of stmts) {
+      const res = shellWriteTargetsFromStatement(stmt, depth, mode);
+      if (res !== null) {
+        sawAny = true;
+        for (const t of res) seen.add(t);
+      }
+    }
+  }
+  return sawAny ? [...seen] : null;
+}
+
+function detectActiveSessionModel(transcriptPath) {
+  if (transcriptPath && fs.existsSync(transcriptPath)) {
+    try {
+      const lines = fs.readFileSync(transcriptPath, 'utf8').split(/\r?\n/).filter(Boolean);
+      const steps = [];
+      for (const line of lines) {
+        try { steps.push(JSON.parse(line)); } catch {}
+      }
+      let start = 0;
+      for (let i = steps.length - 1; i >= 0; i--) {
+        if (isRealUserTurnStart(steps[i])) { start = i; break; }
+      }
+      for (let i = steps.length - 1; i >= start; i--) {
+        const step = steps[i];
+        if (step?.isSidechain === true) continue;
+        const m = step?.message?.model || step?.model;
+        if (typeof m === 'string' && m.trim()) return m.trim();
+      }
+    } catch {}
+  }
+  return String(process.env.ANTHROPIC_MODEL || process.env.CLAUDE_MODEL || '').trim();
+}
+
+function modelAliasFor(modelLabel) {
+  const s = String(modelLabel || '').toLowerCase();
+  if (!s || s === 'inherit') return '';
+  if (s.includes('opus')) return 'opus';
+  if (s.includes('sonnet')) return 'sonnet';
+  if (s.includes('haiku')) return 'haiku';
+  if (s.includes('fable')) return 'fable';
+  return '';
+}
+
 function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let lastEditSeq = -1;
   let lastReviewSeq = -1;
   let seq = 0;
   const editedPathsAfterReview = [];
-  let hasUnreviewedUnknownEdit = false;
+  let lastUnknownEditSeq = -1;
   const configModels = getConfigModels(config);
   const hasInherit = configModels.some((m) => m.toLowerCase() === 'inherit');
   const expectedModelsLower = hasInherit
@@ -782,20 +1388,40 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
     if (step?.isSidechain === true) continue;
     for (const call of extractToolCalls(step)) {
       seq += 1;
+      const isReviewTool = REVIEW_TOOLS.has(call.name);
+      const isCliReview = !isReviewTool && isCliReviewCall(call, expectedModelsLower);
+      let shellWriteHandled = false;
       if (EDIT_TOOLS.has(call.name)) {
         lastEditSeq = seq;
         const p = extractEditedPath(call.input);
         if (p) editedPathsAfterReview.push({ seq, path: p });
-        else hasUnreviewedUnknownEdit = true;
+        else lastUnknownEditSeq = seq;
+      } else if (SHELL_TOOLS.has(call.name)) {
+        const cmd = String(call.input?.command || call.input?.CommandLine || call.input?.cmd || '');
+        const nameLower = String(call.name || '').toLowerCase();
+        const shellMode = nameLower.includes('powershell') || nameLower.includes('pwsh')
+          ? 'powershell'
+          : (nameLower.includes('bash') || nameLower === 'sh' || nameLower.includes('zsh') ? 'posix' : '');
+        const targets = shellWriteTargets(cmd, 0, shellMode);
+        if (targets !== null) {
+          shellWriteHandled = true;
+          lastEditSeq = seq;
+          const unknown = targets.includes(SHELL_WRITE_UNKNOWN);
+          const paths = targets.filter((p) => p !== SHELL_WRITE_UNKNOWN);
+          if (paths.length) {
+            for (const p of paths) editedPathsAfterReview.push({ seq, path: p });
+          }
+          if (unknown || paths.length === 0) lastUnknownEditSeq = seq;
+        }
       }
-      if (REVIEW_TOOLS.has(call.name)) {
+      if (isReviewTool) {
         const subType = String(call.input?.subagent_type || '').trim().toLowerCase();
         const subModel = String(call.input?.model || '').trim().toLowerCase();
         const modelMatches = !expectedModelsLower || expectedModelsLower.has(subModel);
         if (READONLY_SUBAGENT_TYPES.has(subType) && modelMatches) {
           lastReviewSeq = seq;
         }
-      } else if (isCliReviewCall(call, expectedModelsLower)) {
+      } else if (isCliReview && !shellWriteHandled) {
         lastReviewSeq = seq;
       }
     }
@@ -810,7 +1436,7 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
     .map((item) => item.path);
   const uniqueFiles = [...new Set(pendingPaths)];
 
-  if (!hasUnreviewedUnknownEdit && uniqueFiles.length === 1) {
+  if (lastUnknownEditSeq <= lastReviewSeq && uniqueFiles.length === 1) {
     const ext = path.extname(uniqueFiles[0]).toLowerCase();
     if (DOC_ONLY_EXTS.has(ext)) {
       return { needsReview: false, files: uniqueFiles };
@@ -2643,15 +3269,15 @@ async function runCliReview(opts) {
         const enableClaudeMcpTools = effMcp.mode !== 'off' && (effMcp.keepAllServers || filteredMcpNames.length > 0);
         const claudeArgs = [
           '--print',
-          '--tools', enableClaudeMcpTools ? 'Read,Grep,Glob,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool' : 'Read,Grep,Glob',
-          '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task,Skill,TodoWrite,EnterPlanMode,ExitPlanMode,AskUserQuestion,CronCreate,CronDelete,ScheduleWakeup',
+          '--tools', enableClaudeMcpTools ? 'Read,Grep,Glob,Skill,ToolSearch,ListMcpResourcesTool,ReadMcpResourceTool' : 'Read,Grep,Glob,Skill',
+          '--disallowedTools', 'Edit,Write,MultiEdit,NotebookEdit,Bash,PowerShell,WebFetch,WebSearch,Agent,Task,TodoWrite,EnterPlanMode,ExitPlanMode,AskUserQuestion,CronCreate,CronDelete,ScheduleWakeup',
           '--permission-mode', 'plan',
           '--output-format', 'stream-json',
           '--include-partial-messages',
           '--verbose'
         ];
         if (enableClaudeMcpTools) {
-          const allowedTools = ['Read', 'Grep', 'Glob', 'ToolSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool'];
+          const allowedTools = ['Read', 'Grep', 'Glob', 'Skill', 'ToolSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool'];
           if (effMcp.keepAllServers) {
             allowedTools.push('mcp__*');
             for (const id of Object.keys(accel.getFilteredClaudeMcpServers({ mode: 'readonly', keepAllServers: true }, effectiveCwd))) {
@@ -3399,7 +4025,7 @@ async function main() {
     const steps = getCurrentTurnSteps(transcriptPath);
     const analysis = analyzeTurn(steps, config);
     if (analysis.needsReview) {
-      const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
+      const targetHint = analysis.files.length ? ` (${analysis.files.join(', ')})` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
       const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'claude');
@@ -3451,13 +4077,20 @@ async function main() {
           }
         }
       }
+      const detectedModel = activePrimary === 'inherit'
+        ? (detectActiveSessionModel(transcriptPath) || 'inherit')
+        : activePrimary;
+      const detectedAlias = activePrimary === 'inherit' ? modelAliasFor(detectedModel) : '';
+      const agentModelHint = activePrimary === 'inherit'
+        ? `model đang dùng: \`${detectedModel}\` (cấu hình \`inherit\` → kế thừa model phiên hiện tại${detectedAlias ? `; truyền \`model: "${detectedAlias}"\`` : ''})`
+        : `\`model: "${activePrimary}"\``;
       const invokeHint = !useCliMultiModel
-        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${activePrimary === 'inherit' ? 'truyền đúng model đang active của phiên hiện tại (`inherit`, tránh tự hạ xuống model nhỏ)' : `\`model: "${activePrimary}"\``}, có thể đổi qua \`/advisor\`)${parallelTierHint} — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
+        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${agentModelHint}, có thể đổi qua \`/advisor\`; ghi model vào \`description\` — vd \`description: "Independent review · model: ${detectedModel}"\` — để dòng hiển thị advisor-readonly có model như agy)${parallelTierHint} — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
         : `Hãy chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${activePrimary}\`${fallbackNote} với lệnh \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
       const effMcpMode = accel.resolveEffectiveMcpConfig(config.mcp).mode;
       const mcpStopRule = effMcpMode !== 'off'
-        ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'
-        : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP/web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;';
+        ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff`, gọi MCP tool CHỈ ĐỌC trên TẤT CẢ MCP server đã cấu hình (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search`, browser tool chỉ đọc, ... bất kỳ tool chỉ đọc nào) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay WebFetch/WebSearch. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'
+        : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP/WebFetch/WebSearch. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;';
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [
