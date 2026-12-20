@@ -1274,9 +1274,11 @@ export function mergeOmpConfigYaml(existingText, templateText) {
   }
 
   for (const liveBlock of existing.blocks) {
-    if (!tplKeys.has(liveBlock.key)) {
-      mergedBlocks.push(...liveBlock.lines);
-    }
+    if (tplKeys.has(liveBlock.key)) continue;
+    // Invalid OMP value (warned every start); the template retired it. Drop only
+    // this known-bad form so a user-provided snapcompact block still survives.
+    if (liveBlock.key === 'snapcompact' && /^\s*systemPrompt:\s*["']?agents-md,rules-md["']?\s*$/m.test(liveBlock.lines.join('\n'))) continue;
+    mergedBlocks.push(...liveBlock.lines);
   }
 
   const preamble = existing.preamble.some((l) => l.trim()) ? existing.preamble : template.preamble;

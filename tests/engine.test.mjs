@@ -100,6 +100,11 @@ test('non-JSON placeholders stay verbatim (markdown backslashes preserved)', () 
   assert.equal(out, 'path=C:\\a\\b');
 });
 
+test('OpenCode template has no invisible zero-width characters in model ids', () => {
+  const raw = fs.readFileSync(path.join(ROOT, 'templates', 'opencode', 'opencode.json'), 'utf8');
+  assert.equal(/[\u200b-\u200f\u2060\ufeff]/.test(raw), false);
+});
+
 test('TOML MCP blocks contain command/args/env for every server', () => {
   const blocks = R.tomlMcpBlocks([
     { id: 'a', spec: { command: 'node', args: ['x.js'], env: { K: 'v' } } },
@@ -383,6 +388,41 @@ test('doctor verifies an installed home without writing', () => {
   const payload = JSON.parse(res.stdout);
   assert.equal(payload.mode, 'doctor');
   assert.ok(payload.counts.PASS > 0);
+});
+
+test('doctor and dry-run never write files into the home tree', () => {
+  const snapshotTree = (root) => {
+    const rows = [];
+    const walk = (dir, rel = '') => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        const key = rel ? `${rel}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          rows.push(`D:${key}`);
+          walk(full, key);
+        } else {
+          rows.push(`F:${key}:${fs.readFileSync(full).toString('base64')}`);
+        }
+      }
+    };
+    walk(root);
+    return rows.sort().join('\n');
+  };
+
+  const doctorHome = tempHome();
+  runEngine(['--target', 'omp', '--yes', '--skip-install', '--force', '--mcp', 'none', '--quiet'], doctorHome);
+  const beforeDoctor = snapshotTree(doctorHome);
+  const doctorRes = runEngine(['--target', 'omp', '--doctor', '--json'], doctorHome);
+  assert.equal(doctorRes.status, 0, doctorRes.stderr);
+  assert.equal(snapshotTree(doctorHome), beforeDoctor, 'doctor must not create or modify files');
+
+  const dryHome = tempHome();
+  fs.mkdirSync(path.join(dryHome, 'temp'), { recursive: true });
+  fs.writeFileSync(path.join(dryHome, 'empty.env'), '');
+  const beforeDry = snapshotTree(dryHome);
+  const dryRes = runEngine(['--target', 'all', '--dry-run', '--json'], dryHome);
+  assert.equal(dryRes.status, 0, dryRes.stderr);
+  assert.equal(snapshotTree(dryHome), beforeDry, 'dry-run must not create or modify files');
 });
 test('goose re-run with mcp none and mcp all preserves non-managed extensions and avoids duplicate keys', () => {
   const home = tempHome();

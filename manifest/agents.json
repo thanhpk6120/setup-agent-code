@@ -963,19 +963,19 @@
           "win": [
             {
               "type": "npm",
-              "package": "@deepseek-ai/dsh"
+              "package": "@deepseek-ai/dsh@latest"
             }
           ],
           "unix": [
             {
               "type": "npm",
-              "package": "@deepseek-ai/dsh"
+              "package": "@deepseek-ai/dsh@latest"
             }
           ]
         },
         "optional": true,
         "installGuidance": [
-          "npm install -g @deepseek-ai/dsh",
+          "npm install -g @deepseek-ai/dsh@latest",
           "hoac cai DSH Desktop tu trang chu DeepSeek"
         ]
       },
@@ -1475,12 +1475,16 @@
         "versionArgs": [
           "--version"
         ],
+        "binDir": {
+          "win": "%LOCALAPPDATA%\\Microsoft\\WinGet\\Packages\\AgenticAIFoundation.gooseCLI_Microsoft.Winget.Source_8wekyb3d8bbwe\\goose-package",
+          "unix": "~/.local/bin"
+        },
         "optional": true,
         "install": {
           "win": [
             {
               "type": "powershell",
-              "script": "winget install Block.Goose --accept-source-agreements --accept-package-agreements"
+              "script": "winget install AgenticAIFoundation.gooseCLI --accept-source-agreements --accept-package-agreements"
             }
           ],
           "unix": [
@@ -1491,7 +1495,7 @@
           ]
         },
         "installGuidance": [
-          "Windows: winget install Block.Goose",
+          "Windows: winget install AgenticAIFoundation.gooseCLI",
           "macOS/Linux: curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash",
           "hoac tai release tu: https://github.com/block/goose/releases"
         ]
@@ -1556,6 +1560,10 @@
         "versionArgs": [
           "--version"
         ],
+        "binDir": {
+          "win": "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\bin",
+          "unix": "/usr/local/bin"
+        },
         "optional": true,
         "install": {
           "win": [

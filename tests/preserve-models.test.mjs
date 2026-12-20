@@ -410,6 +410,18 @@ test('mergeOmpConfigYaml unit tests: empty/null/placeholder scalars, fail-closed
   assert.equal(R.mergeOmpConfigYaml(invalid, template), invalid);
 });
 
+test('mergeOmpConfigYaml drops retired invalid snapcompact.systemPrompt but keeps a custom snapcompact block', () => {
+  const template = 'setupVersion: 3\nupdate:\n  auto: false\n';
+  const retired = `setupVersion: 2\nsnapcompact:\n  systemPrompt: "agents-md,rules-md"\nupdate:\n  auto: true\n`;
+  const cleaned = R.mergeOmpConfigYaml(retired, template);
+  assert.doesNotMatch(cleaned, /snapcompact:/);
+  assert.match(cleaned, /^  auto: false$/m);
+
+  const custom = 'snapcompact:\n  systemPrompt: "custom-value"\n';
+  const kept = R.mergeOmpConfigYaml(custom, template);
+  assert.match(kept, /^snapcompact:\n  systemPrompt: "custom-value"$/m);
+});
+
 test('mergeOmpModelsYaml preserves IDs containing # and ignores nested id fields', () => {
   const existing = [
     'providers:',

@@ -1473,8 +1473,10 @@ test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refr
 
     const ompConfigTpl = fs.readFileSync(path.join(ROOT, 'templates', 'omp', 'config.yml'), 'utf8');
     assert.match(ompConfigTpl, /statusLine:\s*\r?\n\s*preset:\s*custom/);
-    assert.match(ompConfigTpl, /-\s*token_rate/);
+    assert.match(ompConfigTpl, /-\s*context_pct/);
     assert.match(ompConfigTpl, /-\s*hostname/);
+    assert.doesNotMatch(ompConfigTpl, /-\s*token_rate/);
+    assert.doesNotMatch(ompConfigTpl, /snapcompact:/);
 
     const codexConfigTpl = fs.readFileSync(path.join(ROOT, 'templates', 'codex', 'config.toml'), 'utf8');
     assert.match(codexConfigTpl, /\[tui\]\s*\r?\nstatus_line\s*=\s*\[/);

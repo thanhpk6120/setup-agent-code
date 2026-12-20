@@ -32,4 +32,22 @@ providers:
         thinking:
           mode: effort
           efforts: [minimal, low, medium, high, xhigh]
+      - id: deepseek-v4-pro
+        name: DeepSeek V4 Pro
+        contextWindow: 1000000
+        maxTokens: 64000
+        reasoning: true
+        input: [text, image]
+        thinking:
+          mode: effort
+          efforts: [minimal, low, medium, high, xhigh]
+      - id: deepseek-flash
+        name: DeepSeek Flash
+        contextWindow: 1000000
+        maxTokens: 64000
+        reasoning: true
+        input: [text, image]
+        thinking:
+          mode: effort
+          efforts: [minimal, low, medium, high, xhigh]
     disableStrictTools: true

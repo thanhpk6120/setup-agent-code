@@ -77,6 +77,7 @@ STOP and ask the user if any of these is true:
 |---|---|
 | `docs/features/<TICKET-ID>/plan.md` | Implementation design, using the template in Step 6 |
 | `docs/features/<TICKET-ID>/tasks.md` | Task checklist split by service, using the template in Step 7 |
+| `docs/features/<TICKET-ID>/checklist.json` | Machine-readable JSON checklist grouped by workstream (`{"<TICKET-ID>": {"<WS>": ["..."]}}`) |
 | `docs/features/<TICKET-ID>/impact.md` | First draft of the impact assessment, **if the project uses it** (see `{{EXTRA_RULES}}`) |
 | Feature status | Set to `plan-review`, with the affected services recorded |
 
@@ -319,12 +320,12 @@ Self-review checklist before submitting:
 - [ ] Risks, mitigation, rollback and deployment implications are documented.
 - [ ] i18n is covered, if `{{I18N_REQUIRED}}` is true.
 - [ ] The "Proposed docs updates (Gate 2)" section is filled in.
-- [ ] `plan.md` and `tasks.md` are written inside `docs/features/<TICKET-ID>/`.
+- [ ] `plan.md`, `tasks.md`, and `checklist.json` are written inside `docs/features/<TICKET-ID>/`.
 - [ ] **No code has been written.**
 
 Then:
 
-1. Write `plan.md` and `tasks.md` into `docs/features/<TICKET-ID>/`.
+1. Write `plan.md`, `tasks.md`, and `checklist.json` (`{"<TICKET-ID>": {"<Workstream>": ["item 1", "..."]}}`) into `docs/features/<TICKET-ID>/`.
 2. Draft `impact.md` if the project uses it.
 3. Set the feature status to `plan-review` and record the affected services.
 4. Summarize for the user: the main design decisions, the assumptions awaiting confirmation, and the remaining open questions.

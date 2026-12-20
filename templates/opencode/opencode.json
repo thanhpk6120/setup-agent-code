@@ -3,7 +3,7 @@
   "instructions": [
     "AGENTS.md"
   ],
-  "model": "custom/cl​aude-sonnet-5",
+  "model": "custom/claude-sonnet-5",
   "providers": {
     "custom": {
       "name": "Custom AI",
@@ -16,29 +16,29 @@
         "apiKey": "__AI_API_KEY__"
       },
       "models": {
-        "cl​aude-sonnet-5": {
-          "name": "Cl​aude Sonnet 5",
+        "claude-sonnet-5": {
+          "name": "Claude Sonnet 5",
           "limit": {
             "context": 1000000,
             "output": 128000
           }
         },
-        "cl​aude-opus-5": {
-          "name": "Cl​aude Opus 5",
+        "claude-opus-5": {
+          "name": "Claude Opus 5",
           "limit": {
             "context": 1000000,
             "output": 128000
           }
         },
-        "cl​aude-fable-5": {
-          "name": "Cl​aude Fable 5",
+        "claude-fable-5": {
+          "name": "Claude Fable 5",
           "limit": {
             "context": 1000000,
             "output": 128000
           }
         },
-        "cl​aude-haiku-4-5-20251001": {
-          "name": "Cl​aude Haiku 4.5",
+        "claude-haiku-4-5-20251001": {
+          "name": "Claude Haiku 4.5",
           "limit": {
             "context": 200000,
             "output": 66000

@@ -1,7 +1,5 @@
 # Setup Agent Code — Bộ Cài Đặt AI Coding Agents
 
-> **Cảnh báo:** Installer đang được sửa sau sự cố ghi đè cấu hình. Không chạy trên cấu hình thật cho đến khi các kiểm thử bảo toàn dữ liệu và chạy thực tế trong môi trường cách ly hoàn tất. `--doctor` và `--dry-run` hiện chưa được xác nhận là chỉ đọc.
-
 > **Một lệnh duy nhất** để cài đặt, cấu hình và **kiểm chứng** **8 AI Coding Agent** trên **Windows**, **macOS** và **Linux**: **OMP**, **Claude Code**, **OpenCode**, **Codex CLI**, **DSH (DeepSeek Harness)**, **Antigravity CLI**, **Goose**, **Roo Code**.
 
 Từ v1.0, cả 3 hệ điều hành chạy **cùng một engine** (`core/engine.mjs`) với **cùng thứ tự 13 phase** và **cùng bộ option**; khác biệt giữa các agent chỉ nằm trong `manifest/` và `templates/`.
