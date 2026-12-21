@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mergeKeepExisting, mergeToml, mergeYamlLayer, readJsonIfExists } from '../core/lib/render.mjs';
+import { applyMergePreserveRules, mergeKeepExisting, mergeToml, mergeYamlLayer, readJsonIfExists } from '../core/lib/render.mjs';
 
 test('invalid existing JSON fails closed while missing JSON returns null', () => {
   assert.throws(() => readJsonIfExists(fileURLToPath(new URL('../core/lib/render.mjs', import.meta.url))), SyntaxError);
@@ -70,4 +70,38 @@ test('block scalar keys and sequence block scalars fail closed', () => {
     assert.throws(() => mergeYamlLayer('', `${plain}${scalar}`), /Cannot safely merge/);
   }
   assert.match(mergeYamlLayer(plain, '- id: keep\n  value: added\n'), /value: live/);
+});
+
+test('applyMergePreserveRules unions permission arrays and preserves default-only UI keys', () => {
+  const existing = {
+    permissions: {
+      allow: ['Read(src/**)'],
+      deny: ['Bash(git push --force*)', 'Read(**/.env)']
+    },
+    verbosity: 'high',
+    showTips: true
+  };
+  const merged = mergeKeepExisting(existing, {
+    permissions: {
+      allow: [],
+      deny: ['Read(**/.env)', 'Read(**/*.pem)', 'Read(**/id_rsa)']
+    },
+    verbosity: 'low',
+    showTips: false,
+    copyOnSelect: true
+  });
+  applyMergePreserveRules(existing, merged, {
+    unionArrayKeys: ['permissions.allow', 'permissions.deny'],
+    preserveDefaultKeys: ['verbosity', 'showTips', 'copyOnSelect']
+  });
+  assert.deepEqual(merged.permissions.allow, ['Read(src/**)']);
+  assert.deepEqual(merged.permissions.deny, [
+    'Bash(git push --force*)',
+    'Read(**/.env)',
+    'Read(**/*.pem)',
+    'Read(**/id_rsa)'
+  ]);
+  assert.equal(merged.verbosity, 'high');
+  assert.equal(merged.showTips, true);
+  assert.equal(merged.copyOnSelect, true);
 });

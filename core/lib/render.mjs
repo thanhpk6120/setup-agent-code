@@ -47,6 +47,34 @@ export function mergeKeepExisting(base, overlay) {
   return overlay;
 }
 
+/**
+ * Post-process a merged JSON config to preserve user choices that plain
+ * mergeKeepExisting would overwrite:
+ * - unionArrayKeys: merge existing + template string/primitive arrays (deduped, user order first).
+ * - preserveDefaultKeys: keep existing defined value instead of template default.
+ */
+export function applyMergePreserveRules(existing, merged, { unionArrayKeys = [], preserveDefaultKeys = [] } = {}) {
+  for (const dotted of unionArrayKeys) {
+    const liveVal = getByPath(existing, dotted);
+    const tplVal = getByPath(merged, dotted);
+    if (!Array.isArray(liveVal) || !Array.isArray(tplVal)) continue;
+    const seen = new Set();
+    const out = [];
+    for (const item of [...liveVal, ...tplVal]) {
+      const key = typeof item === 'object' && item !== null ? JSON.stringify(item) : `${typeof item}:${String(item)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    setByPath(merged, dotted, out);
+  }
+  for (const dotted of preserveDefaultKeys) {
+    const liveVal = getByPath(existing, dotted);
+    if (liveVal !== undefined) setByPath(merged, dotted, liveVal);
+  }
+  return merged;
+}
+
 export function getByPath(obj, dotted) {
   const parts = dotted.split('.');
   let cursor = obj;

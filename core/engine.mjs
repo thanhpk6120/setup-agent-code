@@ -520,6 +520,12 @@ const PHASE_IMPL = {
         // Merge whenever a live file exists: `--overwrite-all` must not delete
         // user data (hooks, MCP servers) the template does not know about.
         if (existing) obj = R.mergeKeepExisting(existing, obj);
+        if (existing && (cfg.unionArrayKeys?.length || cfg.preserveDefaultKeys?.length)) {
+          R.applyMergePreserveRules(existing, obj, {
+            unionArrayKeys: cfg.unionArrayKeys,
+            preserveDefaultKeys: cfg.preserveDefaultKeys
+          });
+        }
         if (existing && cfg.preserveFromExisting) {
           for (const [dotted, varName] of Object.entries(cfg.preserveFromExisting)) {
             if (ctx.explicitVars.has(varName)) continue;

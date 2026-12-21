@@ -258,6 +258,14 @@
           "preserveFromExisting": {
             "env.ANTHROPIC_BASE_URL": "AI_BASE_URL"
           },
+          "unionArrayKeys": [
+            "permissions.allow",
+            "permissions.deny"
+          ],
+          "preserveDefaultKeys": [
+            "prefersReducedMotion",
+            "env.BASH_MAX_OUTPUT_LENGTH"
+          ],
           "stripKeysUnix": [
             "env.CLAUDE_CODE_USE_POWERSHELL_TOOL"
           ],
@@ -1208,6 +1216,11 @@
             "agentMode": "AGY_AGENT_MODE",
             "pickerGrouping": "AGY_PICKER_GROUPING"
           },
+          "preserveDefaultKeys": [
+            "verbosity",
+            "showTips",
+            "copyOnSelect"
+          ],
           "stripKeys": [
             "sandbox",
             "telemetry",

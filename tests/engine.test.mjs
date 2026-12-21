@@ -2188,3 +2188,54 @@ test('omp and opencode install memorix-recall.mjs under hooks/, flag misplaced l
   }
 });
 
+test('manifest unionArrayKeys and preserveDefaultKeys survive --overwrite-all re-runs for claude-code and antigravity-cli', () => {
+  const home = tempHome();
+  const claudeDir = path.join(home, '.claude');
+  const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+  fs.mkdirSync(claudeDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+
+  fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({
+    env: { BASH_MAX_OUTPUT_LENGTH: '12345' },
+    prefersReducedMotion: false,
+    permissions: {
+      allow: ['Read(src/**)'],
+      deny: ['Bash(git push --force*)', 'Read(**/.env)']
+    }
+  }, null, 2));
+
+  fs.writeFileSync(path.join(agyDir, 'settings.json'), JSON.stringify({
+    verbosity: 'high',
+    showTips: true
+  }, null, 2));
+
+  const claudeRes1 = runEngine(['--target', 'claude-code', '--overwrite-all', '--skip-install', '--mcp', 'none', '--yes'], home);
+  assert.equal(claudeRes1.status, 0, claudeRes1.stderr || claudeRes1.stdout);
+  const claudeSettings1 = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
+
+  assert.deepEqual(claudeSettings1.permissions.allow, ['Read(src/**)']);
+  assert.equal(claudeSettings1.permissions.deny[0], 'Bash(git push --force*)', 'user deny rules must stay first');
+  assert.ok(claudeSettings1.permissions.deny.includes('Read(**/*.pem)'), 'template-only deny rule must be merged in');
+  assert.ok(claudeSettings1.permissions.deny.includes('Read(**/secrets/**)'), 'template-only deny rule must be merged in');
+  assert.equal(claudeSettings1.permissions.deny.filter((r) => r === 'Read(**/.env)').length, 1, 'duplicate deny rule must be deduped');
+  assert.equal(claudeSettings1.prefersReducedMotion, false, 'user prefersReducedMotion must survive re-run');
+  assert.equal(claudeSettings1.env.BASH_MAX_OUTPUT_LENGTH, '12345', 'user BASH_MAX_OUTPUT_LENGTH must survive re-run');
+
+  const claudeRes2 = runEngine(['--target', 'claude-code', '--overwrite-all', '--skip-install', '--mcp', 'none', '--yes'], home);
+  assert.equal(claudeRes2.status, 0, claudeRes2.stderr || claudeRes2.stdout);
+  const claudeSettings2 = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
+  assert.deepEqual(claudeSettings2, claudeSettings1, 'claude settings must be idempotent across repeated --overwrite-all runs');
+
+  const agyRes1 = runEngine(['--target', 'antigravity-cli', '--overwrite-all', '--skip-install', '--mcp', 'none', '--yes'], home);
+  assert.equal(agyRes1.status, 0, agyRes1.stderr || agyRes1.stdout);
+  const agySettings1 = JSON.parse(fs.readFileSync(path.join(agyDir, 'settings.json'), 'utf8'));
+  assert.equal(agySettings1.verbosity, 'high', 'user verbosity must survive re-run');
+  assert.equal(agySettings1.showTips, true, 'user showTips must survive re-run');
+  assert.equal(agySettings1.copyOnSelect, true, 'missing default key should be filled from template');
+
+  const agyRes2 = runEngine(['--target', 'antigravity-cli', '--overwrite-all', '--skip-install', '--mcp', 'none', '--yes'], home);
+  assert.equal(agyRes2.status, 0, agyRes2.stderr || agyRes2.stdout);
+  const agySettings2 = JSON.parse(fs.readFileSync(path.join(agyDir, 'settings.json'), 'utf8'));
+  assert.deepEqual(agySettings2, agySettings1, 'antigravity settings must be idempotent across repeated --overwrite-all runs');
+});
+

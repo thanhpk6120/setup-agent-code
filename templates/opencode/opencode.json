@@ -3,6 +3,9 @@
   "instructions": [
     "AGENTS.md"
   ],
+  "compaction": {
+    "auto": true
+  },
   "model": "custom/claude-sonnet-5",
   "providers": {
     "custom": {
