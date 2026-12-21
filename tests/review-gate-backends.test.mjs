@@ -1418,7 +1418,11 @@ test('runBackendChain short-circuits all extended 429/quota formats without call
     '{"statusCode":429,"message":"Too many requests"}',
     'Failed: quota has been exceeded',
     'ACP RPC error (429): too busy',
-    'ACP RPC error (-32603): Internal error | data={"status":"RESOURCE_EXHAUSTED","code":429}'
+    'ACP RPC error (-32603): Internal error | data={"status":"RESOURCE_EXHAUSTED","code":429}',
+    'ACP RPC error (-32603): 429: model overloaded',
+    'ACP process exited (code=1, signal=null): 429: model overloaded',
+    'ACP returned empty output: ⚠ 429 Too Busy',
+    'Orca worker ended with state=failed: ⚠ 429 Too Busy'
   ];
   for (const fallbackReason of quotaErrors) {
     const res = await runBackendChain({
@@ -1633,6 +1637,42 @@ test('runViaOrca rejects quota text on succeeded state and preserves error detai
     assert.equal(rFailedQuota.handled, false);
     assert.equal(rFailedQuota.rateLimited, true);
     assert.match(rFailedQuota.rateLimitReason, /HTTP 429 RESOURCE_EXHAUSTED/i);
+
+    // Case 3: failed worker with structured object result.error preserves code/status even when message is generic
+    const rFailedObjQuota = await runBackendChain({
+      config: { backends: ['orca', 'cli'], allowUnenforcedOrca: true },
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'orca-q-3',
+      model: 'claude-opus-5-5-high',
+      prompt: 'review',
+      orcaRunner: (opts) => runViaOrca({
+        ...opts,
+        checkReady: false,
+        timeoutMs: 5_000,
+        pollMs: 10,
+        execOrcaFn: (args) => {
+          if (args[1] === 'worker-start') return { status: 0, stdout: 'dispatchId=ctx_q3 taskId=t3 runId=r3 state=ready\n', stderr: '' };
+          if (args[1] === 'worker-show') {
+            return {
+              status: 0,
+              stdout: JSON.stringify({
+                result: {
+                  state: 'failed',
+                  updatedAt: 't3',
+                  error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Upstream request failed' }
+                }
+              }),
+              stderr: ''
+            };
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        }
+      })
+    });
+    assert.equal(rFailedObjQuota.handled, false);
+    assert.equal(rFailedObjQuota.rateLimited, true);
+    assert.match(rFailedObjQuota.rateLimitReason, /RESOURCE_EXHAUSTED/i);
   } finally {
     if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
     else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;

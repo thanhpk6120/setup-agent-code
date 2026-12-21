@@ -635,9 +635,11 @@ function extractWorkerVerdict(workerShowData) {
   if (typeof result.error === 'string') {
     rawErr = result.error;
   } else if (result.error && typeof result.error === 'object') {
-    rawErr = typeof result.error.message === 'string' && result.error.message.trim()
-      ? result.error.message
-      : (() => { try { return JSON.stringify(result.error); } catch { return ''; } })();
+    try {
+      rawErr = JSON.stringify(result.error);
+    } catch {
+      rawErr = typeof result.error.message === 'string' ? result.error.message : '';
+    }
   }
   const errorText = String(
     rawErr || result.errorMessage || result.reason || result.message || reportText || ''
@@ -1135,10 +1137,17 @@ export async function runViaOrca(opts) {
  */
 const RATE_LIMIT_QUOTA_RE = /^(?:⚠\s*)?429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b|\b(?:HTTP\s+\[?429\]?|[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*(?:HTTP\s+)?\[?\s*429\s*\]?)\b|\[\s*429\s*\]|"(?:type|code|status)"\s*:\s*(?:429\b|"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)")|"(?:statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)|ACP\s+RPC\s+error\s*\(\s*429\s*\)/i;
 
+const BACKEND_ERROR_WRAPPER_PREFIX_RE = /^(?:ACP\s+(?:RPC\s+error\s*\([^)]*\)|process\s+exited\s*\([^)]*\)|returned\s+empty\s+output|stopped\s+with\s+non-complete\s+reason:\s*[^:]+)|Orca\s+worker\s+ended\s+with\s+state=[a-z0-9_-]+)\s*:\s*/i;
+
 function isRateLimitQuotaError(reason) {
   const s = String(reason || '').trim();
   if (!s) return false;
-  return RATE_LIMIT_QUOTA_RE.test(s) || isQuotaErrorResponse(s);
+  if (RATE_LIMIT_QUOTA_RE.test(s) || isQuotaErrorResponse(s)) return true;
+  const unwrapped = s.replace(BACKEND_ERROR_WRAPPER_PREFIX_RE, '').trim();
+  if (unwrapped && unwrapped !== s) {
+    return RATE_LIMIT_QUOTA_RE.test(unwrapped) || isQuotaErrorResponse(unwrapped);
+  }
+  return false;
 }
 
 export async function runBackendChain(opts) {
