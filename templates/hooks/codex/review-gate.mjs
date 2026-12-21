@@ -2640,8 +2640,34 @@ async function runCliReview(opts) {
     }
     if (!opts.dryRun) {
       pruneStalePackets(getPacketTempRoot({ create: false }));
+      pruneStaleReports();
     }
   }
+}
+
+function pruneStaleReports() {
+  try {
+    const tmpDir = os.tmpdir();
+    const re = new RegExp(`^${REPORT_FILE_PREFIX}-[0-9a-f]{12}-[0-9a-f]{12}\\.json$`);
+    const now = Date.now();
+    const pruneAgeMs = Math.max(REPORT_TTL_MS * 4, 60 * 60_000);
+    const stale = [];
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (!re.test(name)) continue;
+      const fullPath = path.join(tmpDir, name);
+      try {
+        if (!isOwnedRegularFile(fullPath)) continue;
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || now - st.mtimeMs <= pruneAgeMs) continue;
+        const retiredPath = `${fullPath}.retired.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+        fs.renameSync(fullPath, retiredPath);
+        try { fs.writeFileSync(retiredPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+        stale.push(retiredPath);
+        if (stale.length >= 20) break;
+      } catch {}
+    }
+    for (const retiredPath of stale) trashFileSafe(retiredPath);
+  } catch {}
 }
 
 const SAFE_SED_LINE_RANGE_RE = /^\s*\d+(?:\s*,\s*(?:\d+|\$))?\s*p(?:\s*;\s*\d+\s*q)?\s*$/;
