@@ -758,6 +758,20 @@ export class AcpStdioClient {
           deniedTools: [...this.deniedTools]
         };
       }
+      const isShortQuotaErr = combined.length <= 500
+        && /^(?:⚠\s*)?(?:RESOURCE_EXHAUSTED|quota exceeded|rate.?limit(?:ed)?|too many requests)\b|\(\s*code\s+429\s*\)/i.test(combined)
+        && !/\bOK\s*(?:—|--|-)\s*no issues\b/i.test(combined);
+      if (isShortQuotaErr) {
+        return {
+          ok: false,
+          error: combined,
+          sessionId,
+          reused,
+          rounds: this.rounds,
+          stopReason,
+          deniedTools: [...this.deniedTools]
+        };
+      }
       return {
         ok: true,
         text: combined,
