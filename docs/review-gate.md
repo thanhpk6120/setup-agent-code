@@ -29,7 +29,8 @@ Cấu hình mặc định:
     "denyServers": ["cloakbrowser", "agy-powertools_external"]
   },
   "sessionPersistence": "none",
-  "backends": ["acp", "cli"],
+  "backends": ["acp", "orca", "cli"],
+  "allowUnenforcedOrca": true,
   "sessionReuse": {
     "enabled": true,
     "maxRounds": 20,
@@ -169,7 +170,7 @@ Trong trường `models` của `review-gate.json`, có thể dùng tiền tố a
 - **File ghi nguyên tử & report theo session:** `writeFileAtomic` dùng `flag: 'wx'`, kiểm tra `lstatSync` (chặn symlink, kiểm tra chủ sở hữu), và chỉ fallback ghi trực tiếp trên Windows khi `EPERM`/`EBUSY`. Report file được tách theo `sessionId` (có fallback đọc định dạng cũ).
 - **Ranh giới bảo mật của shared broker:** Mặc định `allowCustomCommand: false`; shared broker bỏ qua `body.acpBin` từ HTTP client và `runViaAcp` bỏ qua `opts.acpBin` / `REVIEW_GATE_ACP_BIN_*` trừ khi chạy isolated broker (`REVIEW_GATE_ACP_BROKER_STATE`).
 - **Template mặc định & HUD hiển thị trực tiếp:**
-  - `templates/antigravity/review-gate.json` và `templates/claude/review-gate.json` bật sẵn `"backends": ["acp", "cli"]` và `"sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 20 }`; `codex`/`opencode` giữ `inherit` subagent mặc định (có sẵn `sessionReuse.maxRounds = 20`, thêm `"backends": ["acp", "cli"]` khi muốn bật ACP cho same-agent).
+  - `templates/{antigravity,claude,codex,opencode}/review-gate.json` bật sẵn `"backends": ["acp", "orca", "cli"]`, `"allowUnenforcedOrca": true` và `"sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 20 }` (mặc định runtime nếu bỏ trống `backends` vẫn là `["acp", "cli"]` và `allowUnenforcedOrca: false`).
   - HUD (`~/.gemini/antigravity-cli/hud/hud.mjs` và `~/.claude/hud/hud.mjs`) hiển thị chính xác phương thức trên cả badge và dòng live (`[ACP]`, `[Orca]`, `[CLI]`, `[sub]`, `[blocked]`).
   - ACP broker (`protocolVersion: 2`, `capabilities: { streamProgress: true }`) stream tiến độ **NDJSON real-time** (`reads`, `lastActivity`, `lastThinking`) lên HUD; `ensureBroker()` tự phát hiện và nâng cấp các daemon cũ chạy nền thiếu capability này.
 
