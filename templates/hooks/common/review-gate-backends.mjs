@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import {
   acquireFileLockWait,
@@ -28,7 +29,7 @@ const EFFORT_SUFFIXES = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const DEFAULT_SESSION_REUSE = Object.freeze({
   enabled: true,
   idleTimeoutMinutes: 20,
-  maxRounds: 6
+  maxRounds: 20
 });
 
 function splitModelEffort(rawModel) {
@@ -123,7 +124,7 @@ export function resolveBackendsConfig(cfg) {
   };
 }
 
-function httpRequestJson({ port, token, method, urlPath, body, timeoutMs = 15_000 }) {
+function httpRequestJson({ port, token, method, urlPath, body, timeoutMs = 15_000, onNdjsonLine = null }) {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? JSON.stringify(body) : null;
     const req = http.request({
@@ -137,7 +138,23 @@ function httpRequestJson({ port, token, method, urlPath, body, timeoutMs = 15_00
         ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
       }
     }, (res) => {
+      const contentType = String(res.headers['content-type'] || '').toLowerCase();
+      const isNdjson = Boolean(onNdjsonLine && contentType.includes('application/x-ndjson'));
+      const decoder = isNdjson ? new StringDecoder('utf8') : null;
       const chunks = [];
+      let lineBuf = '';
+      let finalResult = null;
+      const processLine = (rawLine) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        try {
+          const obj = JSON.parse(line);
+          if (obj?.type === 'result') finalResult = obj;
+          else if (onNdjsonLine) onNdjsonLine(obj);
+        } catch {
+          // ignore malformed progress line
+        }
+      };
       res.on('error', reject);
       res.on('close', () => {
         if (!res.complete) {
@@ -146,8 +163,26 @@ function httpRequestJson({ port, token, method, urlPath, body, timeoutMs = 15_00
           reject(truncErr);
         }
       });
-      res.on('data', (c) => chunks.push(c));
+      res.on('data', (c) => {
+        if (!isNdjson) {
+          chunks.push(c);
+          return;
+        }
+        lineBuf += decoder.write(c);
+        let idx = lineBuf.indexOf('\n');
+        while (idx !== -1) {
+          processLine(lineBuf.slice(0, idx));
+          lineBuf = lineBuf.slice(idx + 1);
+          idx = lineBuf.indexOf('\n');
+        }
+      });
       res.on('end', () => {
+        if (isNdjson) {
+          lineBuf += decoder.end();
+          if (lineBuf.trim()) processLine(lineBuf);
+          resolve({ status: finalResult?.ok ? 200 : (res.statusCode && res.statusCode !== 200 ? res.statusCode : 502), data: finalResult || { ok: false, error: 'ACP stream ended without result' } });
+          return;
+        }
         const text = Buffer.concat(chunks).toString('utf8');
         try {
           resolve({ status: res.statusCode || 0, data: text ? JSON.parse(text) : {} });
@@ -174,14 +209,24 @@ function readBrokerState() {
   return null;
 }
 
-async function isBrokerHealthy(state) {
-  if (!state) return false;
+async function probeBrokerStatus(state) {
+  if (!state) return 'down';
   try {
     const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
-    return res.status === 200 && res.data?.ok === true;
+    if (res.status === 200 && res.data?.ok === true) {
+      if (res.data?.capabilities?.streamProgress === true || Number(res.data?.protocolVersion) >= 2) {
+        return 'healthy';
+      }
+      return 'outdated';
+    }
+    return 'down';
   } catch {
-    return false;
+    return 'down';
   }
+}
+
+async function isBrokerHealthy(state) {
+  return (await probeBrokerStatus(state)) === 'healthy';
 }
 
 const SAFE_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
@@ -240,8 +285,9 @@ function pruneStaleOrcaSpecs(maxAgeMs = 60 * 60_000) {
 
 async function ensureBroker({ idleTimeoutMinutes = 20 } = {}) {
   const existing = readBrokerState();
-  if (await isBrokerHealthy(existing)) return existing;
-  if (existing && isPidAlive(existing.pid)) {
+  const existingStatus = await probeBrokerStatus(existing);
+  if (existingStatus === 'healthy') return existing;
+  if (existingStatus === 'down' && existing && isPidAlive(existing.pid)) {
     const waitExistingDeadline = Date.now() + 2_000;
     while (Date.now() < waitExistingDeadline) {
       await new Promise((r) => setTimeout(r, 150));
@@ -310,12 +356,18 @@ export async function runViaAcp(opts) {
     }
     const attemptTimeoutMs = attempt === 0 ? timeoutMs : Math.max(5_000, remainingMs);
     try {
+      const hasProgressCb = typeof opts.onProgress === 'function';
       const res = await httpRequestJson({
         port: activeBroker.port,
         token: activeBroker.token,
         method: 'POST',
         urlPath: '/prompt',
         timeoutMs: attemptTimeoutMs + 10_000,
+        onNdjsonLine: hasProgressCb ? (evt) => {
+          if (evt?.type === 'progress') {
+            try { opts.onProgress(evt); } catch { /* ignore */ }
+          }
+        } : null,
         body: {
           targetAgent,
           cwd: path.resolve(opts.cwd || process.cwd()),
@@ -327,6 +379,7 @@ export async function runViaAcp(opts) {
           maxRounds: reuseCfg.maxRounds,
           timeoutMs: attemptTimeoutMs,
           readOnly: true,
+          streamProgress: hasProgressCb,
           mcpPolicy: opts.mcpPolicy || null,
           acpBin: isolatedBroker ? (opts.acpBin || (!opts.customCommand ? cmdSpec.resolvedPath : undefined)) : undefined,
           customCommand: opts.customCommand,
@@ -1081,7 +1134,15 @@ export async function runBackendChain(opts) {
       return { handled: false, timedOut: Boolean(ranCount > 0 && deadline - Date.now() <= 0), attempts };
     }
     const passTimeoutMs = ranCount === 0 ? overallTimeoutMs : Math.max(5_000, remainingMs);
+    const allowOrca = Boolean(opts.allowUnenforcedOrca || opts.config?.allowUnenforcedOrca);
+    if (backend === 'orca' && !allowOrca) {
+      attempts.push({ backend: 'orca', ok: false, reason: 'Orca backend cannot enforce runtime read-only/mcpPolicy on --worktree current (set allowUnenforcedOrca: true to opt in)' });
+      continue;
+    }
     ranCount += 1;
+    if (typeof opts.onBackendStart === 'function') {
+      try { opts.onBackendStart(backend); } catch { /* ignore observer error */ }
+    }
     if (backend === 'acp') {
       const r = await acpRunner({ ...opts, timeoutMs: passTimeoutMs, sessionReuse });
       attempts.push({ backend: 'acp', ok: r.ok, reason: r.fallbackReason || null });
@@ -1091,7 +1152,7 @@ export async function runBackendChain(opts) {
     if (backend === 'orca') {
       const r = await orcaRunner({
         ...opts,
-        allowUnenforcedOrca: Boolean(opts.allowUnenforcedOrca || opts.config?.allowUnenforcedOrca),
+        allowUnenforcedOrca: allowOrca,
         timeoutMs: passTimeoutMs,
         sessionReuse
       });

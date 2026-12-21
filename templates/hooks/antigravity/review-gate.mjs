@@ -2164,7 +2164,7 @@ function writeLiveFileAtomic(filePath, body) {
   return { ok: directOk, permanentError, failedTmpPath: tmpPath };
 }
 
-function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '', sessionId = '' } = {}) {
+function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoot = '', model = '', sessionId = '', backend = '' } = {}) {
   const targetFiles = [];
   const seenKeys = new Set();
   for (const dir of [cwd, gitRoot]) {
@@ -2182,6 +2182,7 @@ function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoo
     sessionId: String(sessionId || '').trim(),
     cwd: cwd ? realPathOrResolve(cwd) : process.cwd(),
     model: model || 'unknown',
+    backend: String(backend || '').trim().toLowerCase(),
     startedAt: Date.now(),
     updatedAt: Date.now(),
     reads: 0,
@@ -3436,16 +3437,29 @@ async function runCliReview(opts) {
           }
           liveTracker.cleanup?.();
         }
+        const runnableBackends = backendCfg.backends.filter((b) => {
+          if (b === 'orca' && cfg.allowUnenforcedOrca !== true) return false;
+          if (b === 'cli' && spec.isCrossAgent) return false;
+          return true;
+        });
+        let activeBackend = runnableBackends[0] || '';
+        const lastProgress = {
+          reads: 0,
+          lastActivity: `reviewing via ${spec.targetAgent}`,
+          lastThinking: '',
+          thinkingStep: ''
+        };
         liveTracker = createLiveStatusTracker({
           prefix: LIVE_STATUS_PREFIX,
           cwd: effectiveCwd,
           gitRoot: changes.gitRoot,
           model: activeModel,
-          sessionId: parentSessionId === 'default' ? '' : parentSessionId
+          sessionId: parentSessionId === 'default' ? '' : parentSessionId,
+          backend: activeBackend
         });
-        liveTracker.update({ status: 'running', lastActivity: `reviewing via ${spec.targetAgent}` });
+        liveTracker.update({ status: 'running', backend: activeBackend, ...lastProgress });
         const liveTick = setInterval(() => {
-          liveTracker?.update({ status: 'running', lastActivity: `reviewing via ${spec.targetAgent}` });
+          liveTracker?.update({ status: 'running', backend: activeBackend, ...lastProgress });
         }, LIVE_TICK_MS);
         liveTick.unref?.();
         const hbMs = resolveHeartbeatMs();
@@ -3472,7 +3486,22 @@ async function runCliReview(opts) {
             prompt,
             timeoutMs: passTimeoutMs,
             agentName: spec.isCrossAgent ? undefined : agentName,
-            mcpPolicy: effMcp
+            mcpPolicy: effMcp,
+            onBackendStart: (b) => {
+              activeBackend = String(b || '').trim().toLowerCase() || activeBackend;
+              lastProgress.reads = 0;
+              lastProgress.lastActivity = `reviewing via ${spec.targetAgent}`;
+              lastProgress.lastThinking = '';
+              lastProgress.thinkingStep = '';
+              liveTracker?.update({ status: 'running', backend: activeBackend, ...lastProgress });
+            },
+            onProgress: (evt) => {
+              if (Number.isFinite(evt?.reads)) lastProgress.reads = evt.reads;
+              if (typeof evt?.lastActivity === 'string' && evt.lastActivity.trim()) lastProgress.lastActivity = evt.lastActivity.trim();
+              if (typeof evt?.lastThinking === 'string') lastProgress.lastThinking = evt.lastThinking;
+              if (typeof evt?.thinkingStep === 'string') lastProgress.thinkingStep = evt.thinkingStep;
+              liveTracker?.update({ status: 'running', backend: activeBackend, ...lastProgress });
+            }
           });
         } finally {
           clearInterval(liveTick);
@@ -3482,7 +3511,7 @@ async function runCliReview(opts) {
           const outText = String(chainRes.text).trim();
           const verdict = summarizeReviewVerdict(outText);
           accel.clearModelCooldown('antigravity', activeModel);
-          liveTracker?.finish({ status: 'done', verdict, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 });
+          liveTracker?.finish({ status: 'done', backend: chainRes.backend || 'acp', verdict, reads: lastProgress.reads, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 });
           const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
           if (useCache && !hasUnreadableSnapshot) {
             accel.saveCheckpoint(ckptPath, {
@@ -3503,7 +3532,7 @@ async function runCliReview(opts) {
             gitRoot: changes.gitRoot,
             conversationId: parentSessionId === 'default' ? '' : parentSessionId,
             model: activeModel,
-            reads: 0,
+            reads: lastProgress.reads,
             durationSec: Math.round((Date.now() - runStartedAt) / 1000),
             status: 'done',
             verdict,
@@ -3573,7 +3602,8 @@ async function runCliReview(opts) {
         cwd: effectiveCwd,
         gitRoot: changes.gitRoot,
         model: activeModel,
-        sessionId: scopedConvId
+        sessionId: scopedConvId,
+        backend: 'cli'
       });
 
       const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {

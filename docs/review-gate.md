@@ -152,7 +152,7 @@ Trong trường `models` của `review-gate.json`, có thể dùng tiền tố a
 |---|---|---|---|
 | `backends` | `string[]` | `["acp", "cli"]` | Thứ tự thử backend (`acp`, `orca`, `cli`). Mặc định tự áp dụng cho model cross-agent; với same-agent cần khai báo tường minh để bật ACP. |
 | `sessionReuse.enabled` | `boolean` | `true` | Tái sử dụng phiên ACP/Orca khi có `parentSessionId` rõ ràng (tự tắt nếu `parentSessionId` rỗng hoặc `"default"`). |
-| `sessionReuse.maxRounds` | `integer` | `6` | Số vòng review tối đa trên 1 phiên trước khi xoay vòng phiên mới. |
+| `sessionReuse.maxRounds` | `integer` | `20` | Số vòng review tối đa trên 1 phiên trước khi xoay vòng phiên mới. |
 | `sessionReuse.idleTimeoutMinutes` | `number` | `20` | Thời gian chờ tối đa trước khi broker tự đóng phiên rảnh. |
 | `allowUnenforcedOrca` | `boolean` | `false` | Cho phép opt-in backend `orca` dù Orca daemon không ép được read-only/`mcpPolicy` runtime trên `--worktree current`. |
 

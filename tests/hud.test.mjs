@@ -2093,3 +2093,55 @@ test('antigravity & claude hud: display active and recently finished job-monitor
     U.trash(tmpHome);
   }
 });
+
+test('antigravity & claude hud: renders exact Review Gate method tags ([ACP]/[Orca]/[CLI]/[sub]) accurately', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-rg-method-'));
+  try {
+    const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
+    const claudeDir = path.join(tmpHome, '.claude');
+    fs.mkdirSync(agyDir, { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const agyPayload = { session_id: 'rg-m', agent_state: 'idle', model: { display_name: 'Gemini 4 Neon (High)' }, workspace: { current_dir: tmpHome } };
+    const claudePayload = { session_id: 'rg-m', model: { display_name: 'Claude Opus 5' }, workspace: { current_dir: tmpHome } };
+
+    // 1. Antigravity: subagent-only tier `pro` with explicit `acp` backend still shows [sub]
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify({
+      enabled: true, backends: ['acp', 'cli'], models: ['pro', 'inherit']
+    }));
+    assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /RG:pro\[sub\]/);
+
+    // 2. Antigravity: inherit with explicit `acp` backend shows [ACP] and is not hidden
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify({
+      enabled: true, backends: ['acp', 'cli'], models: ['inherit']
+    }));
+    assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /RG:inherit\[ACP\]/);
+
+    // 3. Antigravity: cross-agent with ['cli', 'acp'] skips cli and displays [ACP]
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify({
+      enabled: true, backends: ['cli', 'acp'], models: ['claude:claude-opus-5-high']
+    }));
+    assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /\[ACP\]/);
+
+    // 4. Antigravity & Claude: ['orca', 'acp', 'cli'] without allowUnenforcedOrca skips orca and shows [ACP]
+    const orcaCfg = { enabled: true, backends: ['orca', 'acp', 'cli'], models: ['gemini-4-neon-high'] };
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify(orcaCfg));
+    assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /\[ACP\]/);
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify(orcaCfg));
+    assert.match(runHud(CLAUDE_HUD, claudePayload, tmpHome), /\[ACP\]/);
+
+    // 5. With allowUnenforcedOrca: true, displays [Orca]
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify({ ...orcaCfg, allowUnenforcedOrca: true }));
+    assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /\[Orca\]/);
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify({ ...orcaCfg, allowUnenforcedOrca: true }));
+    assert.match(runHud(CLAUDE_HUD, claudePayload, tmpHome), /\[Orca\]/);
+
+    // 6. Explicit backends with no runnable backend shows [blocked] instead of lying [ACP]/[CLI]
+    const blockedCfg = { enabled: true, backends: ['orca'], models: ['gemini-4-neon-high'] };
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify(blockedCfg));
+    assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /\[blocked\]/);
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify(blockedCfg));
+    assert.match(runHud(CLAUDE_HUD, claudePayload, tmpHome), /\[blocked\]/);
+  } finally {
+    U.trash(tmpHome);
+  }
+});

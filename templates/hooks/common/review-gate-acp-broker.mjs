@@ -11,7 +11,7 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_IDLE_TIMEOUT_MINUTES = 20;
-const DEFAULT_MAX_ROUNDS = 6;
+const DEFAULT_MAX_ROUNDS = 20;
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 
@@ -611,6 +611,9 @@ export class AcpStdioClient {
         this.lastUsedAt = Date.now();
         const text = extractTextFromUpdate(msg.params);
         if (text) this.activeTextChunks.push(text);
+        if (typeof this.activeOnUpdate === 'function') {
+          try { this.activeOnUpdate(msg.params?.update || msg.params); } catch { /* ignore observer error */ }
+        }
       }
       return;
     }
@@ -719,9 +722,10 @@ export class AcpStdioClient {
     return next;
   }
 
-  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS }) {
+  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, onUpdate = null }) {
     if (mcpPolicy !== undefined) this.mcpPolicy = mcpPolicy;
     this.activeTextChunks = [];
+    this.activeOnUpdate = typeof onUpdate === 'function' ? onUpdate : null;
     this.deniedTools = [];
     this.lastUsedAt = Date.now();
     const deadline = Date.now() + Math.max(1_000, timeoutMs);
@@ -769,6 +773,7 @@ export class AcpStdioClient {
       throw err;
     } finally {
       this.activeTextChunks = null;
+      this.activeOnUpdate = null;
     }
   }
 
@@ -1061,7 +1066,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
         if (res.statusCode !== 200) { done(false); return; }
         try {
           const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          done(data?.ok === true);
+          done(data?.ok === true && (data?.capabilities?.streamProgress === true || Number(data?.protocolVersion) >= 2));
         } catch {
           done(false);
         }
@@ -1175,6 +1180,8 @@ export async function startBrokerServer({
         }
         sendJson(res, 200, {
           ok: true,
+          protocolVersion: 2,
+          capabilities: { streamProgress: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
@@ -1307,7 +1314,79 @@ export async function startBrokerServer({
           if (!res.writableEnded) entry.client.close();
         };
         res.once('close', onResClose);
+        const streamProgress = body.streamProgress === true;
+        let ndjsonStarted = false;
+        const writeNdjson = (obj) => {
+          if (res.destroyed || res.writableEnded) return;
+          if (!ndjsonStarted) {
+            ndjsonStarted = true;
+            res.writeHead(200, { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-cache' });
+          }
+          try { res.write(`${JSON.stringify(obj)}\n`); } catch { /* ignore */ }
+        };
+        let reads = 0;
+        const countedReadToolCalls = new Set();
+        let lastActivity = `reviewing via ${targetAgent}`;
+        let lastThinking = '';
+        let thinkingStep = '';
+        let lastEmitAt = 0;
+        const emitProgress = (force = false) => {
+          if (!streamProgress) return;
+          const now = Date.now();
+          if (!force && now - lastEmitAt < 400) return;
+          lastEmitAt = now;
+          writeNdjson({ type: 'progress', reads, lastActivity, lastThinking: lastThinking.trim(), thinkingStep });
+        };
+        const onUpdate = streamProgress ? (update) => {
+          if (!update || typeof update !== 'object') return;
+          const kind = String(update.sessionUpdate || update.type || '').toLowerCase();
+          if (kind === 'tool_call' || kind === 'tool_call_update') {
+            const tcId = String(update.toolCallId || update.id || '').trim();
+            const rawTitle = String(update.title || update.name || update.toolName || update.kind || '').replace(/[\r\n]+/g, ' ').trim();
+            const matchesRead = /read|view|grep|search|glob|find|list|outline|slice|detail|inspect/i.test(`${rawTitle} ${String(update.kind || '')}`);
+            let incremented = false;
+            if (matchesRead) {
+              if (tcId) {
+                if (!countedReadToolCalls.has(tcId)) {
+                  countedReadToolCalls.add(tcId);
+                  reads += 1;
+                  incremented = true;
+                }
+              } else if (kind === 'tool_call') {
+                reads += 1;
+                incremented = true;
+              }
+            }
+            const prevActivity = lastActivity;
+            if (rawTitle) lastActivity = rawTitle.slice(0, 48);
+            emitProgress(incremented || lastActivity !== prevActivity);
+            return;
+          }
+          if (kind === 'agent_thought_chunk') {
+            const rawContent = update.content;
+            let chunk = '';
+            if (typeof rawContent === 'string') chunk = rawContent;
+            else if (Array.isArray(rawContent)) chunk = rawContent.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('');
+            else if (typeof rawContent?.text === 'string') chunk = rawContent.text;
+            else if (typeof update.text === 'string') chunk = update.text;
+            const hadThinking = Boolean(lastThinking.trim());
+            if (chunk) {
+              const merged = `${lastThinking}${chunk}`.replace(/\s+/g, ' ');
+              lastThinking = merged.length > 200 ? merged.slice(-200) : merged;
+            }
+            const changedState = lastActivity !== 'thinking' || (!hadThinking && Boolean(lastThinking.trim()));
+            lastActivity = 'thinking';
+            emitProgress(changedState);
+            return;
+          }
+          if (kind === 'agent_message_chunk') {
+            const changedState = lastActivity !== 'writing review';
+            lastActivity = 'writing review';
+            emitProgress(changedState);
+          }
+        } : null;
         try {
+          if (streamProgress) emitProgress(true);
           const result = await entry.client.prompt({
             text: body.prompt || '',
             cwd,
@@ -1315,16 +1394,27 @@ export async function startBrokerServer({
             mcpPolicy: body.mcpPolicy,
             model,
             effort,
-            timeoutMs
+            timeoutMs,
+            onUpdate
           });
           lastActivityAt = Date.now();
           resultOk = Boolean(result.ok);
+          if (streamProgress) {
+            writeNdjson({ type: 'result', ...result, key });
+            if (!res.writableEnded) res.end();
+            return;
+          }
           if (!result.ok) {
             sendJson(res, 502, { ...result, key });
             return;
           }
           sendJson(res, 200, { ...result, key });
         } catch (err) {
+          if (streamProgress && ndjsonStarted) {
+            writeNdjson({ type: 'result', ok: false, error: err?.message || String(err), key });
+            if (!res.writableEnded) res.end();
+            return;
+          }
           sendJson(res, 500, { ok: false, error: err?.message || String(err), key });
         } finally {
           res.off('close', onResClose);

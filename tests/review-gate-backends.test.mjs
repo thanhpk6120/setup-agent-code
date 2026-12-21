@@ -415,6 +415,53 @@ test('Broker persists ACP session across HTTP /prompt calls and rotates on model
   }
 });
 
+test('runViaAcp streams live NDJSON progress events (reads, lastActivity, lastThinking) from broker', async () => {
+  const tmpDir = mkTestDir('rg-acp-stream-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const mockScript = path.join(tmpDir, 'mock-acp-stream.mjs');
+  fs.writeFileSync(mockScript, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  else if (msg.method === 'session/new') send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'stream-s1' } });
+  else if (msg.method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'stream-s1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc1', title: 'read_file hud.mjs', kind: 'read' } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'stream-s1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Checking live stream' } } } });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'stream-s1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.id !== undefined) {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+`, 'utf8');
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'stream-tok', forceReadOnly: true, allowCustomCommand: true });
+  try {
+    const events = [];
+    const res = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'stream-sess',
+      model: 'gemini-4-neon-high',
+      prompt: 'stream test',
+      customCommand: [process.execPath, mockScript],
+      brokerState: broker.state,
+      onProgress: (evt) => events.push(evt),
+      timeoutMs: 10_000
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.text, 'OK — no issues');
+    assert.ok(events.length >= 1, 'Expected at least one progress event');
+    assert.ok(events.some((e) => e.reads >= 1 && /read_file hud\.mjs/.test(e.lastActivity || '')), `Got events: ${JSON.stringify(events)}`);
+    assert.ok(events.some((e) => /Checking live stream/.test(e.lastThinking || '')), `Expected lastThinking in: ${JSON.stringify(events)}`);
+    assert.ok(events.some((e) => e.lastActivity === 'writing review'), `Expected writing review in: ${JSON.stringify(events)}`);
+  } finally {
+    await broker.stop();
+  }
+});
+
 test('runViaOrca ignores stale round-1 verdict, awaits transition, and drops dead dispatchId', async () => {
   const tmpDir = mkTestDir('rg-orca-test-');
   const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
@@ -665,14 +712,28 @@ test('claude and antigravity review-gate --run succeed via ACP broker without Re
 });
 
 test('runBackendChain falls back cleanly acp -> orca -> cli', async () => {
+  const started = [];
   const res1 = await runBackendChain({
-    config: { backends: ['acp', 'orca', 'cli'] },
+    config: { backends: ['acp', 'orca', 'cli'], allowUnenforcedOrca: true },
+    onBackendStart: (b) => started.push(b),
     acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'no-acp-bin' }),
     orcaRunner: async () => ({ ok: true, backend: 'orca', dispatchId: 'ctx_123', text: 'OK — no issues' })
   });
   assert.equal(res1.handled, true);
   assert.equal(res1.backend, 'orca');
   assert.equal(res1.attempts.length, 2);
+  assert.deepEqual(started, ['acp', 'orca']);
+
+  const skippedStarted = [];
+  const resSkip = await runBackendChain({
+    config: { backends: ['orca', 'acp', 'cli'] },
+    onBackendStart: (b) => skippedStarted.push(b),
+    acpRunner: async () => ({ ok: true, backend: 'acp', text: 'OK — no issues' }),
+    orcaRunner: async () => { throw new Error('should skip unenforced orca'); }
+  });
+  assert.equal(resSkip.handled, true);
+  assert.equal(resSkip.backend, 'acp');
+  assert.deepEqual(skippedStarted, ['acp']);
 
   const res2 = await runBackendChain({
     config: { backends: ['acp', 'orca', 'cli'] },

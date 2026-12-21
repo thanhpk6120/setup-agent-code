@@ -1479,6 +1479,38 @@ function readReviewGateCooldowns(runner) {
   return active;
 }
 
+function formatReviewGateBackendTag(backend) {
+  const b = String(backend || "").trim().toLowerCase();
+  if (!b) return "";
+  if (b === "orca") return "[Orca]";
+  if (b === "sub" || b === "subagent") return "[sub]";
+  return `[${b.toUpperCase()}]`;
+}
+
+function resolveReviewGateMethodTag(cfg, activeModel, rawModels) {
+  const modelStr = String(activeModel || "").trim();
+  const lower = modelStr.toLowerCase().replace(/^flash-lite$/, "flash_lite");
+  const isCrossAgent = /^(?:claude(?:-code)?|codex(?:-cli)?|omp|dsh|opencode):/i.test(modelStr);
+  const validBackends = Array.isArray(cfg?.backends)
+    ? cfg.backends.map((b) => String(b || "").trim().toLowerCase()).filter((b) => b === "acp" || b === "orca" || b === "cli")
+    : [];
+  const hasExplicitNonCli = validBackends.includes("acp") || validBackends.includes("orca");
+  if (lower === "pro" || lower === "flash" || lower === "flash_lite") return "[sub]";
+  if (lower === "inherit" && !hasExplicitNonCli) return "[sub]";
+  if (isCrossAgent || hasExplicitNonCli) {
+    const runnable = validBackends.filter((b) => {
+      if (b === "orca" && cfg?.allowUnenforcedOrca !== true) return false;
+      if (b === "cli" && isCrossAgent) return false;
+      return true;
+    });
+    if (runnable.length === 0) {
+      return validBackends.length > 0 ? "[blocked]" : (isCrossAgent ? "[ACP]" : "[CLI]");
+    }
+    return formatReviewGateBackendTag(runnable[0]);
+  }
+  return "[CLI]";
+}
+
 function readReviewGateBadge() {
   const cfgPath = join(homedir(), ".gemini", "antigravity-cli", "review-gate.json");
   const cfg = readJsonSafe(cfgPath);
@@ -1497,9 +1529,10 @@ function readReviewGateBadge() {
     ? available[0]
     : [...rawModels].sort((a, b) => Number(cooldowns[a]?.blockedUntil || 0) - Number(cooldowns[b]?.blockedUntil || 0))[0];
   const lockedCount = rawModels.length - available.length;
-  if (!activeModel || (activeModel === "inherit" && lockedCount === 0)) return null;
+  const methodTag = resolveReviewGateMethodTag(cfg, activeModel, rawModels);
+  if (!activeModel || (activeModel === "inherit" && lockedCount === 0 && methodTag === "[sub]")) return null;
   const lockSuffix = lockedCount > 0 ? `(${lockedCount}x)` : "";
-  return `${ANSI.dim}RG:${shortenModelName(activeModel)}${lockSuffix}${ANSI.reset}`;
+  return `${ANSI.dim}RG:${shortenModelName(activeModel)}${methodTag}${lockSuffix}${ANSI.reset}`;
 }
 
 function computeLiveWorkspaceKey(dirPath) {
@@ -1595,6 +1628,8 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
     const prefix = isLast ? "└─" : "├─";
     const contPrefix = isLast ? "  " : "│ ";
     const shortModel = shortenModelName(run.model) || "review";
+    const backendTag = formatReviewGateBackendTag(run.backend);
+    const modelLabel = backendTag ? `${shortModel}${backendTag}` : shortModel;
 
     if (run.status === "running") {
       const elapsed = formatRequestDuration(Math.max(0, now - (Number(run.startedAt) || now)));
@@ -1607,7 +1642,7 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
         : (thinkChars > 0 ? `think:${thinkChars}c` : "");
       const activity = String(run.lastActivity || "analyzing").replace(/[\r\n]+/g, " ").trim().slice(0, 48);
       const segments = [
-        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.magenta}🔍 RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.red}${pulse}${ANSI.reset}`,
+        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.magenta}🔍 RG${ANSI.reset} ${ANSI.cyan}${modelLabel}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.red}${pulse}${ANSI.reset}`,
         `reads:${reads}`,
       ];
       if (thinkStr) segments.push(`${ANSI.cyan}${thinkStr}${ANSI.reset}`);
@@ -1626,7 +1661,7 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
       const verdict = String(run.verdict || (run.status === "error" ? "Error" : "Done")).replace(/[\r\n]+/g, " ").trim().slice(0, 80);
       const isOk = run.status === "done" && /^OK\s*(?:—|--|-)\s*no issues/i.test(verdict);
       const icon = run.status === "error" ? `${ANSI.red}✖${ANSI.reset}` : (isOk ? `${ANSI.green}✓${ANSI.reset}` : `${ANSI.yellow}⚠${ANSI.reset}`);
-      lines.push(`${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.magenta}RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.dim}${dur} │${ANSI.reset} ${verdict}`);
+      lines.push(`${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.magenta}RG${ANSI.reset} ${ANSI.cyan}${modelLabel}${ANSI.reset} ${ANSI.dim}${dur} │${ANSI.reset} ${verdict}`);
     }
   });
 

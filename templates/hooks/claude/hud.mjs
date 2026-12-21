@@ -1540,6 +1540,38 @@ function resolveHudSessionModel(data, stdinCache) {
   ).trim();
 }
 
+function formatReviewGateBackendTag(backend) {
+  const b = String(backend || "").trim().toLowerCase();
+  if (!b) return "";
+  if (b === "orca") return "[Orca]";
+  if (b === "sub" || b === "subagent") return "[sub]";
+  return `[${b.toUpperCase()}]`;
+}
+
+function resolveReviewGateMethodTag(cfg, pickedModel, rawModels) {
+  const modelStr = String(pickedModel || "").trim();
+  const isCrossAgent = /^(?:antigravity(?:-cli)?|agy|codex(?:-cli)?|omp|dsh|opencode):/i.test(modelStr);
+  const validBackends = Array.isArray(cfg?.backends)
+    ? cfg.backends.map((b) => String(b || "").trim().toLowerCase()).filter((b) => b === "acp" || b === "orca" || b === "cli")
+    : [];
+  const hasExplicitNonCli = validBackends.includes("acp") || validBackends.includes("orca");
+  if (isCrossAgent || hasExplicitNonCli) {
+    const runnable = validBackends.filter((b) => {
+      if (b === "orca" && cfg?.allowUnenforcedOrca !== true) return false;
+      if (b === "cli" && isCrossAgent) return false;
+      return true;
+    });
+    if (runnable.length === 0) {
+      return validBackends.length > 0 ? "[blocked]" : (isCrossAgent ? "[ACP]" : "[CLI]");
+    }
+    return formatReviewGateBackendTag(runnable[0]);
+  }
+  const lower = modelStr.toLowerCase();
+  const isSubAlias = lower === "inherit" || lower === "haiku" || lower === "sonnet" || lower === "opus";
+  if (isSubAlias && (!Array.isArray(rawModels) || rawModels.length <= 1)) return "[sub]";
+  return "[CLI]";
+}
+
 function readReviewGateBadge(data = null, stdinCache = null) {
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   const cfg = readJson(join(configDir, "review-gate.json"));
@@ -1561,9 +1593,10 @@ function readReviewGateBadge(data = null, stdinCache = null) {
   const activeModel = pickedModel === "inherit"
     ? (resolveHudSessionModel(data, stdinCache) || pickedModel)
     : pickedModel;
-  if (!activeModel || (activeModel === "inherit" && lockedCount === 0)) return null;
+  const methodTag = resolveReviewGateMethodTag(cfg, pickedModel, rawModels);
+  if (!activeModel || (activeModel === "inherit" && lockedCount === 0 && methodTag === "[sub]")) return null;
   const lockSuffix = lockedCount > 0 ? `(${lockedCount}x)` : "";
-  return `${ANSI.dim}RG:${shortenModelName(activeModel)}${lockSuffix}${ANSI.reset}`;
+  return `${ANSI.dim}RG:${shortenModelName(activeModel)}${methodTag}${lockSuffix}${ANSI.reset}`;
 }
 
 function computeLiveWorkspaceKey(dirPath) {
@@ -1659,6 +1692,8 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
     const prefix = isLast ? "└─" : "├─";
     const contPrefix = isLast ? "  " : "│ ";
     const shortModel = shortenModelName(run.model) || "review";
+    const backendTag = formatReviewGateBackendTag(run.backend);
+    const modelLabel = backendTag ? `${shortModel}${backendTag}` : shortModel;
 
     if (run.status === "running") {
       const elapsed = formatRequestDuration(Math.max(0, now - (Number(run.startedAt) || now)));
@@ -1671,7 +1706,7 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
         : (thinkChars > 0 ? `think:${thinkChars}c` : "");
       const activity = String(run.lastActivity || "analyzing").replace(/[\r\n]+/g, " ").trim().slice(0, 48);
       const segments = [
-        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.magenta}🔍 RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.red}${pulse}${ANSI.reset}`,
+        `${ANSI.dim}${prefix}${ANSI.reset} ${ANSI.magenta}🔍 RG${ANSI.reset} ${ANSI.cyan}${modelLabel}${ANSI.reset} ${ANSI.yellow}${elapsed}${ANSI.reset} ${ANSI.red}${pulse}${ANSI.reset}`,
         `reads:${reads}`,
       ];
       if (thinkStr) segments.push(`${ANSI.cyan}${thinkStr}${ANSI.reset}`);
@@ -1690,7 +1725,7 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
       const verdict = String(run.verdict || (run.status === "error" ? "Error" : "Done")).replace(/[\r\n]+/g, " ").trim().slice(0, 80);
       const isOk = run.status === "done" && /^OK\s*(?:—|--|-)\s*no issues/i.test(verdict);
       const icon = run.status === "error" ? `${ANSI.red}✖${ANSI.reset}` : (isOk ? `${ANSI.green}✓${ANSI.reset}` : `${ANSI.yellow}⚠${ANSI.reset}`);
-      lines.push(`${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.magenta}RG${ANSI.reset} ${ANSI.cyan}${shortModel}${ANSI.reset} ${ANSI.dim}${dur} │${ANSI.reset} ${verdict}`);
+      lines.push(`${ANSI.dim}${prefix}${ANSI.reset} ${icon} ${ANSI.magenta}RG${ANSI.reset} ${ANSI.cyan}${modelLabel}${ANSI.reset} ${ANSI.dim}${dur} │${ANSI.reset} ${verdict}`);
     }
   });
 
