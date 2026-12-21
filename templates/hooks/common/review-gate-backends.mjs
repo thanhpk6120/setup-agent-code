@@ -1109,6 +1109,8 @@ export async function runViaOrca(opts) {
  * Returns `{ handled: true, ... }` when ACP or Orca succeeded with a real verdict,
  * or `{ handled: false, attempts }` when execution should continue with the host's native CLI runner.
  */
+const RATE_LIMIT_QUOTA_RE = /\b(?:RESOURCE_EXHAUSTED|quota exceeded|rate.?limit(?:ed)?|too many requests)\b|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)/i;
+
 export async function runBackendChain(opts) {
   const { backends, sessionReuse } = resolveBackendsConfig(opts.config);
   const attempts = [];
@@ -1147,6 +1149,9 @@ export async function runBackendChain(opts) {
       const r = await acpRunner({ ...opts, timeoutMs: passTimeoutMs, sessionReuse });
       attempts.push({ backend: 'acp', ok: r.ok, reason: r.fallbackReason || null });
       if (r.ok) return { handled: true, ...r, attempts };
+      if (RATE_LIMIT_QUOTA_RE.test(r.fallbackReason || '')) {
+        return { handled: false, rateLimited: true, rateLimitReason: r.fallbackReason, attempts };
+      }
       continue;
     }
     if (backend === 'orca') {
@@ -1158,6 +1163,9 @@ export async function runBackendChain(opts) {
       });
       attempts.push({ backend: 'orca', ok: r.ok, reason: r.fallbackReason || null });
       if (r.ok) return { handled: true, ...r, attempts };
+      if (RATE_LIMIT_QUOTA_RE.test(r.fallbackReason || '')) {
+        return { handled: false, rateLimited: true, rateLimitReason: r.fallbackReason, attempts };
+      }
       continue;
     }
   }

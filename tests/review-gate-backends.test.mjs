@@ -735,6 +735,15 @@ test('runBackendChain falls back cleanly acp -> orca -> cli', async () => {
   assert.equal(resSkip.backend, 'acp');
   assert.deepEqual(skippedStarted, ['acp']);
 
+  const resQuota = await runBackendChain({
+    config: { backends: ['acp', 'orca', 'cli'], allowUnenforcedOrca: true },
+    acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: '⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted' }),
+    orcaRunner: async () => { throw new Error('must short-circuit on 429 quota error'); }
+  });
+  assert.equal(resQuota.handled, false);
+  assert.equal(resQuota.rateLimited, true);
+  assert.equal(resQuota.attempts.length, 1);
+
   const res2 = await runBackendChain({
     config: { backends: ['acp', 'orca', 'cli'] },
     acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'acp-fail' }),

@@ -3547,6 +3547,21 @@ async function runCliReview(opts) {
           return;
         }
         const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+        if (chainRes.rateLimited) {
+          const reasonDetail = String(chainRes.rateLimitReason || detail).trim();
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: false, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+          failed = true;
+          hasAgyStderrError = false;
+          emptyOutput = true;
+          if (cfg.cooldownMinutes > 0) {
+            accel.markModelCooldown('antigravity', activeModel, { reason: 'quota', detail: reasonDetail, cooldownMinutes: cfg.cooldownMinutes });
+          }
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail}); locked for ${cfg.cooldownMinutes}m. Falling back to next model...\n`);
+          }
+          if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+          continue;
+        }
         if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
           const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
           res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
