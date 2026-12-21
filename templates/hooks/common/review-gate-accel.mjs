@@ -2248,7 +2248,10 @@ export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', va
       cooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
       parallel: { ...DEFAULT_PARALLEL_CONFIG },
       mcp: normalizeMcpConfig(null),
-      sessionPersistence: DEFAULT_SESSION_PERSISTENCE
+      sessionPersistence: DEFAULT_SESSION_PERSISTENCE,
+      backends: null,
+      sessionReuse: null,
+      allowUnenforcedOrca: false
     };
   }
   const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : true;
@@ -2290,7 +2293,10 @@ export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', va
   if (models.length === 0) {
     models.push(fallbackModel);
   }
-  return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
+  const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
+  const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' && !Array.isArray(parsed.sessionReuse) ? parsed.sessionReuse : null;
+  const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
+  return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
 }
 
 export function getModelCooldownPath(runner = 'default') {

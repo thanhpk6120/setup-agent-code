@@ -116,3 +116,50 @@ Biến môi trường override (ưu tiên cao hơn `review-gate.json`):
 - `REVIEW_GATE_MCP=readonly|off`: Ghi đè chế độ MCP trong `review-gate.json`.
 - `REVIEW_GATE_KEEP_MCP=1`: Giữ bật toàn bộ MCP server (vẫn qua bộ lọc read-only khi `REVIEW_GATE_READONLY=1`).
 - `REVIEW_GATE_SESSION_PERSISTENCE=none|archive|keep`: Ghi đè chính sách lưu/dọn phiên review tạm (`REVIEW_GATE_ARCHIVE_SESSIONS=1` / `REVIEW_GATE_KEEP_SESSIONS=1`).
+- `REVIEW_GATE_ACP_BROKER_STATE=<path>`: Tùy chọn chỉ định file state riêng cho ACP broker (dùng để cô lập hoàn toàn khi test hoặc chạy nhiều môi trường riêng biệt; chỉ khi đặt biến này broker mới nhận `REVIEW_GATE_ACP_BIN_<AGENT>`).
+- `REVIEW_GATE_ACP_BIN_<AGENT>=<path>`: Override đường dẫn binary ACP cho từng agent (vd `REVIEW_GATE_ACP_BIN_ANTIGRAVITY`, `REVIEW_GATE_ACP_BIN_OMP`) khi chạy với isolated broker (`REVIEW_GATE_ACP_BROKER_STATE`).
+- `REVIEW_GATE_ORCA_SESSIONS=<dir|file>`: Override thư mục shard registry (mặc định `<cacheDir>/orca-sessions/<sha1>.json`) hoặc file JSON đơn legacy cho Orca backend.
+
+---
+
+## 5. Kiến trúc 3 tầng đa agent (`ACP → Orca (opt-in) → CLI`) & Chạy song song cùng workspace
+
+Review Gate hỗ trợ định tuyến chéo agent (vd **Claude Code** gọi **Antigravity** hoặc **OMP** review) thông qua 2 module dùng chung:
+- `templates/hooks/common/review-gate-acp-broker.mjs` — Persistent ACP stdio broker chạy cục bộ (`127.0.0.1`, token xác thực).
+- `templates/hooks/common/review-gate-backends.mjs` — Bộ định tuyến 3 tầng, quản lý session reuse, lock đa tiến trình và registry Orca theo shard.
+
+Đã tích hợp đầy đủ trên 4 host runner: **Claude Code**, **Antigravity CLI**, **Codex CLI**, và **OpenCode** (`review-gate-run.mjs`).
+
+### Thứ tự ưu tiên backend (`backends`)
+- **Mặc định:** `["acp", "cli"]` (tự động chạy qua `runBackendChain` cho model cross-agent `<otherAgent>:<model>`; với model same-agent, cần khai báo tường minh `"backends": ["acp", "cli"]` hoặc `["acp"]` để đi qua ACP thay vì CLI/subagent gốc).
+  1. **`acp` (ưu tiên số 1):** Giữ phiên ACP sống theo `(agent, cwd, parentSessionId, model, effort, mcpHash)` trong broker cục bộ để tái sử dụng context/cache giữa các vòng review mà không tốn cold-start. Hỗ trợ native ACP cho `agy` (`agy acp --stdio --agent advisor-readonly`), `omp` (`omp --mode acp --tools read,grep,glob`), `dsh`, `opencode`; và adapter ACP rời cho `claude` (`claude-code-acp`) và `codex` (`codex-acp`).
+  2. **`orca` (opt-in, fail-closed):** Tầng **Orca Orchestration** bị từ chối mặc định vì daemon của Orca hiện chưa thể ép sandbox read-only/`mcpPolicy` runtime cho worker chạy trực tiếp trên `--worktree current`. Chỉ kích hoạt khi người dùng bật rõ cả `"backends": ["acp", "orca", "cli"]` **và** `"allowUnenforcedOrca": true`.
+  3. **`cli` (fallback cuối):** Quay về CLI runner gốc của chính host agent (bỏ qua nếu model là cross-agent `<otherAgent>:...`).
+
+### Cú pháp model chéo agent (`<agent>:<model>`)
+Trong trường `models` của `review-gate.json`, có thể dùng tiền tố agent:
+- `antigravity:gemini-4-neon-high`
+- `claude:claude-opus-4-6[1m]` (hoặc `claude:claude-opus-5-high`)
+- `omp:custom/claude-opus-5:high`
+- `opencode:anthropic/claude-sonnet-4#high`
+- `codex:gpt-5.4`
+
+> Các model cross-agent dùng `SAFE_MODEL_RE` hỗ trợ đầy đủ ký tự `.`, `_`, `:`, `/`, `[`, `]`, `#`, `-`.
+
+### Trường cấu hình mới trong `review-gate.json`
+
+| Trường | Kiểu | Mặc định | Ý nghĩa |
+|---|---|---|---|
+| `backends` | `string[]` | `["acp", "cli"]` | Thứ tự thử backend (`acp`, `orca`, `cli`). Mặc định tự áp dụng cho model cross-agent; với same-agent cần khai báo tường minh để bật ACP. |
+| `sessionReuse.enabled` | `boolean` | `true` | Tái sử dụng phiên ACP/Orca khi có `parentSessionId` rõ ràng (tự tắt nếu `parentSessionId` rỗng hoặc `"default"`). |
+| `sessionReuse.maxRounds` | `integer` | `6` | Số vòng review tối đa trên 1 phiên trước khi xoay vòng phiên mới. |
+| `sessionReuse.idleTimeoutMinutes` | `number` | `20` | Thời gian chờ tối đa trước khi broker tự đóng phiên rảnh. |
+| `allowUnenforcedOrca` | `boolean` | `false` | Cho phép opt-in backend `orca` dù Orca daemon không ép được read-only/`mcpPolicy` runtime trên `--worktree current`. |
+
+### Bảo vệ khi nhiều phiên / session chạy song song trên cùng workspace
+- **Khởi động broker an toàn (cold-start election):** Dùng `tryAcquireFileLock` (`wx` + `.reap` guard chống TOCTOU); nếu nhiều tiến trình cùng khởi chạy broker một lúc, chỉ đúng 1 tiến trình thắng và các tiến trình còn lại kết nối vào broker đó.
+- **Exclusive lease trong ACP broker:** Hai lời gọi song song có cùng `(cwd, parentSessionId)` không ghi đè lẫn nhau; broker giữ `maxSessions = 8` (LRU eviction chỉ dọn entry rảnh, không bao giờ đóng `activeEntries`), hỗ trợ `draining`/`stopping` trả HTTP `503` để client tự retry sang broker mới.
+- **Sharded Orca registry & deadline chung:** Trạng thái Orca lưu theo shard `<sha1>.json` (thay vì 1 file chung), giới hạn dọn tombstone (`maxPrune = 5`, `deadlineMs`, tách `trashFileSafe` khỏi lock), và cô lập worker phụ khi slot đang `inFlight`.
+- **File ghi nguyên tử & report theo session:** `writeFileAtomic` dùng `flag: 'wx'`, kiểm tra `lstatSync` (chặn symlink, kiểm tra chủ sở hữu), và chỉ fallback ghi trực tiếp trên Windows khi `EPERM`/`EBUSY`. Report file được tách theo `sessionId` (có fallback đọc định dạng cũ).
+- **Ranh giới bảo mật của shared broker:** Mặc định `allowCustomCommand: false`; shared broker bỏ qua `body.acpBin` từ HTTP client và `runViaAcp` bỏ qua `opts.acpBin` / `REVIEW_GATE_ACP_BIN_*` trừ khi chạy isolated broker (`REVIEW_GATE_ACP_BROKER_STATE`).
+

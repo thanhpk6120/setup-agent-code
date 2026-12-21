@@ -12,12 +12,21 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const _SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
 const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
+const _BACKENDS_LOCAL = path.join(_SELF_DIR, 'review-gate-backends.mjs');
+const _BACKENDS_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-backends.mjs');
 let _accelPromise = null;
+let _backendsPromise = null;
 async function getAccel() {
   if (!_accelPromise) {
     _accelPromise = import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
   }
   return _accelPromise;
+}
+async function getBackends() {
+  if (!_backendsPromise) {
+    _backendsPromise = import(pathToFileURL(fs.existsSync(_BACKENDS_LOCAL) ? _BACKENDS_LOCAL : _BACKENDS_COMMON).href);
+  }
+  return _backendsPromise;
 }
 
 const DEFAULT_PARALLEL_CONFIG = Object.freeze({
@@ -38,8 +47,10 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const SUBAGENT_TIERS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
+const SUBAGENT_ONLY_TIERS = new Set(['flash_lite', 'flash', 'pro']);
 const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
-const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
+const AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|omp|dsh|opencode):/i;
 const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$/;
 const AGY_BINS = new Set(['agy', 'agy.exe', 'agy.cmd', 'agy.ps1']);
 const NODE_BINS = new Set(['node', 'node.exe']);
@@ -172,7 +183,7 @@ function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
     const parallel = normalizeParallelConfigLocal(parsed.parallel);
     let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
@@ -201,9 +212,12 @@ function loadConfig() {
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
     const mcp = parsed.mcp !== undefined ? parsed.mcp : null;
     const sessionPersistence = parsed.sessionPersistence !== undefined ? parsed.sessionPersistence : 'none';
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
+    const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
+    const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' ? parsed.sessionReuse : null;
+    const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none' };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
   }
 }
 
@@ -537,6 +551,18 @@ function getExactModelsFromConfig(config) {
   return getConfigModels(config).filter((m) => Boolean(m) && !SUBAGENT_TIERS.has(m));
 }
 
+function hasExplicitNonCliBackends(config) {
+  if (!Array.isArray(config?.backends)) return false;
+  return config.backends.some((b) => {
+    const s = String(b || '').trim().toLowerCase();
+    return s === 'acp' || s === 'orca';
+  });
+}
+
+function stripSameAgentPrefix(rawModel) {
+  return String(rawModel || '').trim().replace(/^(?:antigravity(?:-cli)?|agy):/i, '');
+}
+
 function isExactModelConfig(config) {
   const models = getConfigModels(config);
   return models.length > 0 && models.every((m) => Boolean(m) && !SUBAGENT_TIERS.has(m));
@@ -751,7 +777,7 @@ function parseReviewGateCliArgs(argv) {
   return out;
 }
 
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS|REVIEW_GATE_ORPHAN_LEDGER';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|ANTIGRAVITY_CONVERSATION_ID|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS|REVIEW_GATE_ORPHAN_LEDGER|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -767,7 +793,7 @@ function matchesWithUnescapedIdent(text, re) {
   return re.test(text) || re.test(stripIdentEscapes(text));
 }
 
-function isCliReviewCall(call, expectedExactModel = null) {
+function isCliReviewCall(call, expectedExactModel = null, { allowDirectAgyCli = true } = {}) {
   const name = String(call?.name || call?.toolName || '').toLowerCase();
   if (!SHELL_TOOLS.has(name)) return false;
   const args = call?.args || call?.arguments || {};
@@ -933,7 +959,7 @@ function isCliReviewCall(call, expectedExactModel = null) {
         : (Array.isArray(expectedExactModel)
           ? new Set(expectedExactModel.filter(Boolean))
           : (expectedExactModel ? new Set([expectedExactModel]) : null));
-      if (hasPrint && (!expectedSet || expectedSet.has(modelVal)) && hasReadOnlyLock) {
+      if (hasPrint && allowDirectAgyCli && !AGENT_PREFIX_RE.test(modelVal) && (!expectedSet || expectedSet.has(modelVal)) && hasReadOnlyLock) {
         return true;
       }
     } else if (NODE_BINS.has(bin) && idx + 1 < stmt.length) {
@@ -975,8 +1001,11 @@ function isCliReviewCall(call, expectedExactModel = null) {
 }
 
 function isReviewCall(call, config = DEFAULT_CONFIG) {
+  const configModels = getConfigModels(config);
   const exactModels = getExactModelsFromConfig(config);
-  const exactOnly = isExactModelConfig(config);
+  const exactOnly = hasExplicitNonCliBackends(config)
+    ? (configModels.length > 0 && configModels.every((m) => Boolean(m) && !SUBAGENT_ONLY_TIERS.has(m)))
+    : isExactModelConfig(config);
   if (!exactOnly) {
     const name = call?.name || call?.toolName || '';
     if (REVIEW_TOOLS.has(name)) {
@@ -985,7 +1014,11 @@ function isReviewCall(call, config = DEFAULT_CONFIG) {
       return READONLY_SUBAGENT_TYPES.has(subType);
     }
   }
-  return isCliReviewCall(call, exactModels.length > 0 ? new Set(exactModels) : null);
+  const allowDirectAgyCli = !hasExplicitNonCliBackends(config);
+  const expectedCliModels = hasExplicitNonCliBackends(config)
+    ? getConfigModels(config).filter((m) => !SUBAGENT_ONLY_TIERS.has(m))
+    : exactModels;
+  return isCliReviewCall(call, expectedCliModels.length > 0 ? new Set(expectedCliModels) : null, { allowDirectAgyCli });
 }
 
 function extractEditedPath(call) {
@@ -2235,6 +2268,36 @@ function deriveConversationIdFromTranscript(transcriptPath) {
   return m ? m[1] : '';
 }
 
+function resolveEnvConversationId() {
+  const raw = String(process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+  return SAFE_CONVERSATION_ID_RE.test(raw) ? raw : '';
+}
+
+function pruneStaleReports() {
+  try {
+    const tmpDir = os.tmpdir();
+    const re = new RegExp(`^${REPORT_FILE_PREFIX}-[0-9a-f]{12}-[0-9a-f]{12}\\.json$`);
+    const now = Date.now();
+    const pruneAgeMs = Math.max(REPORT_TTL_MS * 4, 60 * 60_000);
+    const stale = [];
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (!re.test(name)) continue;
+      const fullPath = path.join(tmpDir, name);
+      try {
+        if (!isOwnedRegularFile(fullPath)) continue;
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || now - st.mtimeMs <= pruneAgeMs) continue;
+        const retiredPath = `${fullPath}.retired.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+        fs.renameSync(fullPath, retiredPath);
+        try { fs.writeFileSync(retiredPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+        stale.push(retiredPath);
+        if (stale.length >= 20) break;
+      } catch {}
+    }
+    if (stale.length > 0) trashFilesSafe(stale);
+  } catch {}
+}
+
 function writePendingReviewReport({ cwd = '', gitRoot = '', conversationId = '', model = '', reads = 0, durationSec = 0, status = 'done', verdict = '', text = '' } = {}) {
   const now = Date.now();
   const rawTrimmed = String(text || '').trim();
@@ -2257,7 +2320,9 @@ function writePendingReviewReport({ cwd = '', gitRoot = '', conversationId = '',
     const key = computeLiveWorkspaceKey(dir);
     if (!key || seenKeys.has(key)) continue;
     seenKeys.add(key);
-    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
+    const normConvId = String(conversationId || '').trim();
+    const convSuffix = normConvId ? `-${crypto.createHash('sha1').update(normConvId).digest('hex').slice(0, 12)}` : '';
+    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}${convSuffix}.json`);
     let reports = [];
     try {
       if (isOwnedRegularFile(reportPath)) {
@@ -2431,7 +2496,7 @@ async function runReportHook() {
 
   const transcriptPath = payload.transcriptPath || payload.transcript_path || '';
   const payloadConvId = String(
-    payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || ''
+    payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || resolveEnvConversationId()
   ).trim();
   const convKey = payloadConvId || String(transcriptPath || payload.cwd || 'default');
   const convHash = crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 12);
@@ -2475,18 +2540,26 @@ async function runReportHook() {
       const key = computeLiveWorkspaceKey(rDir);
       if (!key || seenKeys.has(key)) continue;
       seenKeys.add(key);
-      const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
-      try {
-        if (!isOwnedRegularFile(reportPath)) continue;
-        const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-        if (!parsed || !Array.isArray(parsed.reports)) continue;
-        for (const r of parsed.reports) {
-          if (!r || typeof r !== 'object' || !r.id || !Number.isFinite(r.createdAt)) continue;
-          if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < sessionFloorMs) continue;
-          if (r.conversationId && r.conversationId !== payloadConvId) continue;
-          if (!shownSet.has(r.id)) pendingReports.push(r);
-        }
-      } catch {}
+      const convSuffix = payloadConvId ? `-${crypto.createHash('sha1').update(payloadConvId).digest('hex').slice(0, 12)}` : '';
+      const candidateReportPaths = payloadConvId
+        ? [
+            path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}${convSuffix}.json`),
+            path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`)
+          ]
+        : [path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`)];
+      for (const reportPath of candidateReportPaths) {
+        try {
+          if (!isOwnedRegularFile(reportPath)) continue;
+          const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+          if (!parsed || !Array.isArray(parsed.reports)) continue;
+          for (const r of parsed.reports) {
+            if (!r || typeof r !== 'object' || !r.id || !Number.isFinite(r.createdAt)) continue;
+            if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < sessionFloorMs) continue;
+            if (r.conversationId && r.conversationId !== payloadConvId) continue;
+            if (!shownSet.has(r.id)) pendingReports.push(r);
+          }
+        } catch {}
+      }
     }
   }
 
@@ -3059,7 +3132,8 @@ async function runCliReview(opts) {
   let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
   if (opts.hasModelFlag) {
     const explicit = (opts.model || '').trim();
-    if (!isValidExactModelId(explicit)) {
+    const allowInherit = explicit.toLowerCase() === 'inherit' && hasExplicitNonCliBackends(cfg);
+    if (!allowInherit && !isValidExactModelId(explicit)) {
       process.stderr.write(`[Review Gate] Invalid exact model for --run: "${explicit}"\n`);
       process.exitCode = 2;
       return;
@@ -3067,7 +3141,9 @@ async function runCliReview(opts) {
     candidateModels = [explicit];
     modelPlan = accel.planModelCandidates([explicit], 'antigravity', { explicitModel: explicit });
   } else {
-    const exactModels = getExactModelsFromConfig(cfg);
+    const exactModels = hasExplicitNonCliBackends(cfg)
+      ? getConfigModels(cfg).filter((m) => !SUBAGENT_ONLY_TIERS.has(m))
+      : getExactModelsFromConfig(cfg);
     if (exactModels.length === 0) {
       process.stderr.write(`[Review Gate] Invalid exact model for --run: "${cfg.model || ''}"\n`);
       process.exitCode = 2;
@@ -3161,15 +3237,18 @@ async function runCliReview(opts) {
         diffText: changes.rawDiffText
       })
     : null;
+  const parentSessionId = String(opts.sessionId || packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript) || resolveEnvConversationId()).trim() || 'default';
+  const scopedConvId = parentSessionId === 'default' ? '' : parentSessionId;
+  const ckptRunner = scopedConvId ? `antigravity:${scopedConvId}` : 'antigravity';
   const scopeKey = accel.normalizeScopeKey(effectiveFiles, effectiveCwd);
-  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: 'antigravity' });
+  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: ckptRunner });
   const useCache = !opts.noCache && process.env.REVIEW_GATE_NO_CACHE !== '1' && process.env.REVIEW_GATE_NO_CACHE !== 'true';
   const forceFull = opts.full || process.env.REVIEW_GATE_FULL === '1' || process.env.REVIEW_GATE_FULL === 'true';
   const resetCkpt = opts.resetCheckpoint || process.env.REVIEW_GATE_RESET_CHECKPOINT === '1' || process.env.REVIEW_GATE_RESET_CHECKPOINT === 'true';
   const priorCkpt = accel.resolvePriorCheckpoint({
     cwd: effectiveCwd,
     gitRoot: changes.gitRoot,
-    runner: 'antigravity',
+    runner: ckptRunner,
     scopeKey,
     currentFiles: changes.changedFiles,
     useCache,
@@ -3315,6 +3394,9 @@ async function runCliReview(opts) {
     );
 
     const overallDeadline = runStartedAt + timeoutMs;
+    const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
+    const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+    const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
     const createdChildConvIds = new Set();
     const protectedConvIds = new Set(
       [
@@ -3336,26 +3418,162 @@ async function runCliReview(opts) {
     try {
     for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
       const remainingMs = overallDeadline - Date.now();
-      if (candIdx > 0 && remainingMs <= 5_000) {
+      if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
         process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
         break;
       }
-      const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
-      const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-      activeModel = candidateModels[candIdx];
+      let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+      let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      const rawCandidateModel = candidateModels[candIdx];
+      const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'antigravity') : { targetAgent: 'antigravity', model: rawCandidateModel, effort: '', isCrossAgent: false };
+      activeModel = rawCandidateModel;
+
+      // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration -> CLI fallback.
+      if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
+        if (liveTracker) {
+          if (!liveTracker.isFinished()) {
+            liveTracker.finish({ status: 'error', verdict: 'Fallback' });
+          }
+          liveTracker.cleanup?.();
+        }
+        liveTracker = createLiveStatusTracker({
+          prefix: LIVE_STATUS_PREFIX,
+          cwd: effectiveCwd,
+          gitRoot: changes.gitRoot,
+          model: activeModel,
+          sessionId: parentSessionId === 'default' ? '' : parentSessionId
+        });
+        liveTracker.update({ status: 'running', lastActivity: `reviewing via ${spec.targetAgent}` });
+        const liveTick = setInterval(() => {
+          liveTracker?.update({ status: 'running', lastActivity: `reviewing via ${spec.targetAgent}` });
+        }, LIVE_TICK_MS);
+        liveTick.unref?.();
+        const hbMs = resolveHeartbeatMs();
+        const hbTimer = (!quiet && hbMs > 0) ? setInterval(() => {
+          const elapsed = Math.floor((Date.now() - runStartedAt) / 1000);
+          const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
+          const ss = String(elapsed % 60).padStart(2, '0');
+          process.stderr.write(`[Review Gate] [${mm}:${ss}] Still reviewing via backend (${spec.targetAgent})...\n`);
+        }, hbMs) : null;
+        hbTimer?.unref?.();
+        const effectiveBackendConfig = parentSessionId === 'default'
+          ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
+          : cfg;
+        let chainRes;
+        try {
+          chainRes = await backendsMod.runBackendChain({
+            config: effectiveBackendConfig,
+            targetAgent: spec.targetAgent,
+            isCrossAgent: spec.isCrossAgent,
+            model: spec.model,
+            effort: spec.effort,
+            cwd: effectiveCwd,
+            parentSessionId,
+            prompt,
+            timeoutMs: passTimeoutMs,
+            agentName: spec.isCrossAgent ? undefined : agentName,
+            mcpPolicy: effMcp
+          });
+        } finally {
+          clearInterval(liveTick);
+          if (hbTimer) clearInterval(hbTimer);
+        }
+        if (chainRes.handled && String(chainRes.text || '').trim()) {
+          const outText = String(chainRes.text).trim();
+          const verdict = summarizeReviewVerdict(outText);
+          accel.clearModelCooldown('antigravity', activeModel);
+          liveTracker?.finish({ status: 'done', verdict, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 });
+          const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
+          if (useCache && !hasUnreadableSnapshot) {
+            accel.saveCheckpoint(ckptPath, {
+              status: 'done',
+              headCommit: changes.headCommit,
+              model: activeModel,
+              round: incrementalPlan.round,
+              verdict,
+              findings: outText.slice(0, 12_000),
+              sessionId: '',
+              backend: chainRes.backend,
+              backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
+              files: currentSnapshots
+            });
+          }
+          writePendingReviewReport({
+            cwd: effectiveCwd,
+            gitRoot: changes.gitRoot,
+            conversationId: parentSessionId === 'default' ? '' : parentSessionId,
+            model: activeModel,
+            reads: 0,
+            durationSec: Math.round((Date.now() - runStartedAt) / 1000),
+            status: 'done',
+            verdict,
+            text: outText
+          });
+          process.stdout.write(`${outText}\n`);
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
+            process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+          }
+          process.exitCode = 0;
+          return;
+        }
+        const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+        if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
+          const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+          failed = true;
+          hasAgyStderrError = false;
+          emptyOutput = true;
+          const cls = accel.classifyModelFailure(res);
+          if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+            accel.markModelCooldown('antigravity', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
+          }
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
+          }
+          if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+          continue;
+        }
+        const cliFallbackModel = stripSameAgentPrefix(spec.model || activeModel);
+        if (cliFallbackModel && SUBAGENT_ONLY_TIERS.has(cliFallbackModel.toLowerCase())) {
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for tier model ${activeModel} (${detail})`, error: null, timedOut: Boolean(chainRes.timedOut), stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+          failed = true;
+          hasAgyStderrError = false;
+          emptyOutput = true;
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Skipping agy CLI fallback for tier model ${activeModel} (${detail})\n`);
+          }
+          continue;
+        }
+        const cliRemainingMs = overallDeadline - Date.now();
+        if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+          failed = true;
+          hasAgyStderrError = false;
+          emptyOutput = true;
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
+          }
+          break;
+        }
+        passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
+        passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+        if (!quiet && detail) {
+          process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
+        }
+      }
       if (liveTracker) {
         if (!liveTracker.isFinished()) {
           liveTracker.finish({ status: 'error', verdict: 'Fallback' });
         }
         liveTracker.cleanup?.();
       }
-      const runSessionId = String(opts.sessionId || packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript) || '').trim();
       liveTracker = createLiveStatusTracker({
         prefix: LIVE_STATUS_PREFIX,
         cwd: effectiveCwd,
         gitRoot: changes.gitRoot,
         model: activeModel,
-        sessionId: runSessionId
+        sessionId: scopedConvId
       });
 
       const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {
@@ -3369,8 +3587,11 @@ async function runCliReview(opts) {
           for (const d of addDirs) agyArgs.push('--add-dir', d);
           if (agentName) agyArgs.push('--agent', agentName);
           if (convId) agyArgs.push('--conversation', convId);
+          const cliModel = stripSameAgentPrefix(activeModel);
+          if (cliModel && cliModel.toLowerCase() !== 'inherit' && !SUBAGENT_TIERS.has(cliModel.toLowerCase())) {
+            agyArgs.push('--model', cliModel);
+          }
           agyArgs.push(
-            '--model', activeModel,
             '--disable-slash-commands',
             '--settings', settingsInfo.arg,
             '--print-timeout', `${DEFAULT_PRINT_TIMEOUT_SEC}s`,
@@ -3631,7 +3852,8 @@ async function runCliReview(opts) {
     }
 
     if (failed && !opts.hasModelFlag) {
-      const tierFallback = getConfigModels(cfg).find((m) => SUBAGENT_TIERS.has(m));
+      const fallbackTierSet = hasExplicitNonCliBackends(cfg) ? SUBAGENT_ONLY_TIERS : SUBAGENT_TIERS;
+      const tierFallback = getConfigModels(cfg).find((m) => fallbackTierSet.has(m));
       if (tierFallback) {
         process.stderr.write(`[Review Gate] All exact model(s) failed; fallback tier "${tierFallback}" is configured — call invoke_subagent with TypeName: "research", Model: "${tierFallback}", Role: "Independent Reviewer".\n`);
       }
@@ -3650,7 +3872,7 @@ async function runCliReview(opts) {
               : (res.parsedError
                 ? 'Review error'
                 : (emptyOutput ? 'Empty output' : summarizeReviewVerdict(res.parsedText)))))));
-    liveTracker.finish({
+    liveTracker?.finish({
       status: failed ? 'error' : 'done',
       verdict,
       reads: res.reads,
@@ -3681,7 +3903,7 @@ async function runCliReview(opts) {
     writePendingReviewReport({
       cwd: effectiveCwd,
       gitRoot: changes.gitRoot,
-      conversationId: String(opts.sessionId || packetData?.conversationId || deriveConversationIdFromTranscript(effectiveTranscript) || '').trim(),
+      conversationId: scopedConvId,
       model: activeModel,
       reads: res.reads,
       durationSec: Math.round((Date.now() - runStartedAt) / 1000),
@@ -3769,6 +3991,7 @@ async function runCliReview(opts) {
     }
     if (!opts.dryRun) {
       pruneStalePackets(getPacketTempRoot({ create: false }));
+      pruneStaleReports();
     }
   }
 }
@@ -4100,7 +4323,7 @@ async function main() {
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
       const packetConvId = String(
-        payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || ''
+        payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || resolveEnvConversationId()
       ).trim();
       const packetCwd = (typeof payload.cwd === 'string' && payload.cwd.trim())
         || (Array.isArray(payload.workspacePaths) && typeof payload.workspacePaths[0] === 'string' && payload.workspacePaths[0].trim())
@@ -4108,7 +4331,7 @@ async function main() {
       const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'antigravity');
       const activePrimary = modelPlan.candidates[0] || config.model;
-      const isTierPrimary = SUBAGENT_TIERS.has(activePrimary);
+      const isTierPrimary = SUBAGENT_ONLY_TIERS.has(activePrimary) || (activePrimary === 'inherit' && !hasExplicitNonCliBackends(config));
       const packetPath = !isTierPrimary
         ? writeReviewRequestPacket({
             cwd: packetCwd,
@@ -4176,7 +4399,7 @@ async function main() {
     }
     if (analysis.hadReviewAfterEdit) {
       const payloadConvId = String(
-        payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || ''
+        payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || resolveEnvConversationId()
       ).trim();
       const convKey = payloadConvId || String(transcriptPath || payload.cwd || 'default');
       const convHash = crypto.createHash('sha1').update(convKey).digest('hex').slice(0, 12);
@@ -4224,19 +4447,27 @@ async function main() {
           const key = computeLiveWorkspaceKey(rDir);
           if (!key || seenKeys.has(key)) continue;
           seenKeys.add(key);
-          const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
-          try {
-            if (!isOwnedRegularFile(reportPath)) continue;
-            const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-            if (!parsed || !Array.isArray(parsed.reports)) continue;
-            for (const r of parsed.reports) {
-              if (!r || typeof r !== 'object' || !r.id || !Number.isFinite(r.createdAt) || seenReportIds.has(r.id)) continue;
-              if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < effectiveFloorMs) continue;
-              if (r.conversationId && r.conversationId !== payloadConvId) continue;
-              seenReportIds.add(r.id);
-              allReports.push(r);
-            }
-          } catch {}
+          const convSuffix = payloadConvId ? `-${crypto.createHash('sha1').update(payloadConvId).digest('hex').slice(0, 12)}` : '';
+          const candidateReportPaths = payloadConvId
+            ? [
+                path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}${convSuffix}.json`),
+                path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`)
+              ]
+            : [path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`)];
+          for (const reportPath of candidateReportPaths) {
+            try {
+              if (!isOwnedRegularFile(reportPath)) continue;
+              const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+              if (!parsed || !Array.isArray(parsed.reports)) continue;
+              for (const r of parsed.reports) {
+                if (!r || typeof r !== 'object' || !r.id || !Number.isFinite(r.createdAt) || seenReportIds.has(r.id)) continue;
+                if (now - r.createdAt > REPORT_TTL_MS || r.createdAt < effectiveFloorMs) continue;
+                if (r.conversationId && r.conversationId !== payloadConvId) continue;
+                seenReportIds.add(r.id);
+                allReports.push(r);
+              }
+            } catch {}
+          }
         }
       }
       allReports.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));

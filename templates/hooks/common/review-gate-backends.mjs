@@ -1,0 +1,1104 @@
+// Three-tier cross-agent Review Gate backend router: ACP Adapter (persistent broker) -> Orca Orchestration -> CLI Runner.
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  acquireFileLockWait,
+  buildSpawnSpec,
+  getBrokerStatePath,
+  getPrivateCacheDir,
+  normalizeAgentName,
+  resolveAcpCommand,
+  resolveBinary,
+  trashFileSafe,
+  tryAcquireFileLock,
+  writeFileAtomic
+} from './review-gate-acp-broker.mjs';
+
+const _SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
+const BROKER_SCRIPT = path.join(_SELF_DIR, 'review-gate-acp-broker.mjs');
+
+export const KNOWN_AGENTS = Object.freeze(['antigravity', 'claude', 'codex', 'omp', 'dsh', 'opencode']);
+const VALID_BACKENDS = new Set(['acp', 'orca', 'cli']);
+const EFFORT_SUFFIXES = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+const DEFAULT_SESSION_REUSE = Object.freeze({
+  enabled: true,
+  idleTimeoutMinutes: 20,
+  maxRounds: 6
+});
+
+function splitModelEffort(rawModel) {
+  const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!raw) return { model: '', effort: '' };
+  const m = raw.match(/^(.*?)-(low|medium|high|xhigh|max)$/i);
+  if (!m || !m[1]) return { model: raw, effort: '' };
+  const effort = m[2].toLowerCase();
+  return { model: m[1], effort: EFFORT_SUFFIXES.has(effort) ? effort : '' };
+}
+
+/**
+ * Parses `<agent>:<model>` specs (e.g. `antigravity:gemini-4-neon-high`, `omp:custom/claude-opus-5:high`).
+ * Specs without a known agent prefix default to `defaultAgent` and are treated as same-agent.
+ */
+export function parseAgentModelSpec(rawSpec, defaultAgent = 'claude') {
+  const raw = typeof rawSpec === 'string' ? rawSpec.trim() : '';
+  const normDefault = normalizeAgentName(defaultAgent);
+  let targetAgent = normDefault;
+  let rest = raw;
+  let isCrossAgent = false;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const maybePrefix = normalizeAgentName(raw.slice(0, colonIdx));
+    const afterColon = raw.slice(colonIdx + 1).trim();
+    if (KNOWN_AGENTS.includes(maybePrefix) && afterColon) {
+      targetAgent = maybePrefix;
+      rest = afterColon;
+      isCrossAgent = maybePrefix !== normDefault;
+    }
+  }
+  if (rest.toLowerCase() === 'inherit') {
+    return {
+      raw,
+      targetAgent,
+      model: '',
+      baseModel: '',
+      effort: '',
+      isCrossAgent
+    };
+  }
+  // Only Claude uses synthetic -low/-medium/-high/-xhigh/-max suffixes; Antigravity/OMP/Codex keep exact IDs.
+  if (targetAgent === 'claude') {
+    const { model, effort } = splitModelEffort(rest);
+    if (model.toLowerCase() === 'inherit') {
+      return {
+        raw,
+        targetAgent,
+        model: '',
+        baseModel: '',
+        effort,
+        isCrossAgent
+      };
+    }
+    return {
+      raw,
+      targetAgent,
+      model: model || rest,
+      baseModel: model || rest,
+      effort,
+      isCrossAgent
+    };
+  }
+  return {
+    raw,
+    targetAgent,
+    model: rest,
+    baseModel: rest,
+    effort: '',
+    isCrossAgent
+  };
+}
+
+export function resolveBackendsConfig(cfg) {
+  const rawBackends = Array.isArray(cfg?.backends) ? cfg.backends : null;
+  const backends = rawBackends
+    ? rawBackends.map((b) => String(b || '').trim().toLowerCase()).filter((b) => VALID_BACKENDS.has(b))
+    : ['acp', 'cli'];
+  const effectiveBackends = backends.length > 0 ? [...new Set(backends)] : ['acp', 'cli'];
+
+  const rawReuse = cfg?.sessionReuse && typeof cfg.sessionReuse === 'object' ? cfg.sessionReuse : {};
+  const sessionReuse = {
+    enabled: rawReuse.enabled !== false,
+    idleTimeoutMinutes: Math.max(1, Number(rawReuse.idleTimeoutMinutes) || DEFAULT_SESSION_REUSE.idleTimeoutMinutes),
+    maxRounds: Math.max(1, Number(rawReuse.maxRounds) || DEFAULT_SESSION_REUSE.maxRounds)
+  };
+  return {
+    backends: effectiveBackends,
+    explicitBackends: Boolean(rawBackends && backends.length > 0),
+    hasNonCliBackend: effectiveBackends.some((b) => b === 'acp' || b === 'orca'),
+    sessionReuse
+  };
+}
+
+function httpRequestJson({ port, token, method, urlPath, body, timeoutMs = 15_000 }) {
+  return new Promise((resolve, reject) => {
+    const payload = body !== undefined ? JSON.stringify(body) : null;
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method,
+      path: urlPath,
+      timeout: timeoutMs,
+      headers: {
+        'X-Broker-Token': token,
+        ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {})
+      }
+    }, (res) => {
+      const chunks = [];
+      res.on('error', reject);
+      res.on('close', () => {
+        if (!res.complete) {
+          const truncErr = new Error('Broker HTTP response truncated');
+          truncErr.code = 'ECONNRESET';
+          reject(truncErr);
+        }
+      });
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        try {
+          resolve({ status: res.statusCode || 0, data: text ? JSON.parse(text) : {} });
+        } catch {
+          resolve({ status: res.statusCode || 0, data: { ok: false, error: text.slice(0, 500) } });
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error(`Broker HTTP timeout after ${timeoutMs}ms`)));
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+function readBrokerState() {
+  try {
+    const raw = fs.readFileSync(getBrokerStatePath(), 'utf8');
+    const state = JSON.parse(raw);
+    if (state && !state.stopped && Number.isInteger(state.port) && state.token) return state;
+  } catch {
+    // not running
+  }
+  return null;
+}
+
+async function isBrokerHealthy(state) {
+  if (!state) return false;
+  try {
+    const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
+    return res.status === 200 && res.data?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+const SAFE_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
+
+function buildSanitizedChildEnv({ forBroker = false } = {}) {
+  const hasCustomBrokerState = Boolean(String(process.env.REVIEW_GATE_ACP_BROKER_STATE || '').trim());
+  const out = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    const lower = k.toLowerCase();
+    if (
+      lower === 'node_options' ||
+      lower === 'node_extra_ca_certs' ||
+      lower === 'claude_config_dir' ||
+      lower === 'codex_home' ||
+      lower.startsWith('opencode_config') ||
+      lower.startsWith('antigravity_') ||
+      lower === 'omp_review_gate_config' ||
+      lower === 'opencode_review_gate_config'
+    ) {
+      continue;
+    }
+    if (lower.startsWith('review_gate_')) {
+      if (forBroker && lower === 'review_gate_acp_broker_state') {
+        out[k] = v;
+      } else if (forBroker && hasCustomBrokerState && lower.startsWith('review_gate_acp_bin_')) {
+        out[k] = v;
+      }
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function pruneStaleOrcaSpecs(maxAgeMs = 60 * 60_000) {
+  try {
+    const dir = getPrivateCacheDir();
+    const now = Date.now();
+    let count = 0;
+    for (const name of fs.readdirSync(dir)) {
+      if (!/^orca-spec-[A-Za-z0-9._-]+\.md$/.test(name)) continue;
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || now - st.mtimeMs <= maxAgeMs) continue;
+        const retiredPath = `${fullPath}.retired.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+        fs.renameSync(fullPath, retiredPath);
+        try { fs.writeFileSync(retiredPath, '', { encoding: 'utf8', mode: 0o600 }); } catch { /* ignore */ }
+        trashFileSafe(retiredPath);
+        count += 1;
+        if (count >= 10) break;
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+async function ensureBroker({ idleTimeoutMinutes = 20 } = {}) {
+  const existing = readBrokerState();
+  if (await isBrokerHealthy(existing)) return existing;
+  if (existing && isPidAlive(existing.pid)) {
+    const waitExistingDeadline = Date.now() + 2_000;
+    while (Date.now() < waitExistingDeadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const cur = readBrokerState();
+      if (await isBrokerHealthy(cur)) return cur;
+      if (!cur || !isPidAlive(cur.pid)) break;
+    }
+  }
+
+  const brokerEnv = buildSanitizedChildEnv({ forBroker: true });
+  let child;
+  try {
+    child = spawn(process.execPath, [BROKER_SCRIPT, '--serve', '--idle-minutes', String(idleTimeoutMinutes)], {
+      cwd: getPrivateCacheDir(),
+      detached: true,
+      stdio: 'ignore',
+      env: brokerEnv,
+      windowsHide: true
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    return null;
+  }
+
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 150));
+    const state = readBrokerState();
+    if (await isBrokerHealthy(state)) return state;
+  }
+  return null;
+}
+
+export async function runViaAcp(opts) {
+  const targetAgent = normalizeAgentName(opts.targetAgent);
+  const isolatedBroker = Boolean(opts.brokerState || process.env.REVIEW_GATE_ACP_BROKER_STATE);
+  const cmdSpec = resolveAcpCommand(targetAgent, {
+    bin: isolatedBroker ? opts.acpBin : undefined,
+    ignoreEnvBin: !isolatedBroker,
+    customCommand: opts.customCommand,
+    agentName: opts.agentName,
+    model: opts.model
+  });
+  if (!cmdSpec) {
+    return { ok: false, backend: 'acp', fallbackReason: `No ACP binary found for agent "${targetAgent}"` };
+  }
+
+  const reuseCfg = opts.sessionReuse || DEFAULT_SESSION_REUSE;
+  const rawParent = String(opts.parentSessionId || '').trim();
+  const hasExplicitParent = Boolean(rawParent && rawParent !== 'default');
+  const effectiveReuse = Boolean(reuseCfg.enabled !== false && hasExplicitParent);
+  const broker = opts.brokerState || await ensureBroker({ idleTimeoutMinutes: reuseCfg.idleTimeoutMinutes });
+  if (!broker) {
+    return { ok: false, backend: 'acp', fallbackReason: 'Failed to start local ACP broker' };
+  }
+
+  const timeoutMs = Math.max(5_000, Number(opts.timeoutMs) || 180_000);
+  const deadline = Date.now() + timeoutMs;
+  const canRetryBroker = !opts.brokerState;
+  let activeBroker = broker;
+  for (let attempt = 0; attempt < (canRetryBroker ? 2 : 1); attempt++) {
+    const remainingMs = deadline - Date.now();
+    if (attempt > 0 && remainingMs < 5_000) {
+      return { ok: false, backend: 'acp', fallbackReason: 'ACP timeout budget exhausted before retry' };
+    }
+    const attemptTimeoutMs = attempt === 0 ? timeoutMs : Math.max(5_000, remainingMs);
+    try {
+      const res = await httpRequestJson({
+        port: activeBroker.port,
+        token: activeBroker.token,
+        method: 'POST',
+        urlPath: '/prompt',
+        timeoutMs: attemptTimeoutMs + 10_000,
+        body: {
+          targetAgent,
+          cwd: path.resolve(opts.cwd || process.cwd()),
+          parentSessionId: hasExplicitParent ? rawParent : `ephemeral-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+          prompt: opts.prompt || '',
+          model: opts.model || '',
+          effort: opts.effort || '',
+          reuse: effectiveReuse,
+          maxRounds: reuseCfg.maxRounds,
+          timeoutMs: attemptTimeoutMs,
+          readOnly: true,
+          mcpPolicy: opts.mcpPolicy || null,
+          acpBin: isolatedBroker ? (opts.acpBin || (!opts.customCommand ? cmdSpec.resolvedPath : undefined)) : undefined,
+          customCommand: opts.customCommand,
+          agentName: opts.agentName,
+          mcpServers: opts.mcpServers || []
+        }
+      });
+      if (res.status === 503 && canRetryBroker && attempt === 0) {
+        const nextBroker = await ensureBroker({ idleTimeoutMinutes: reuseCfg.idleTimeoutMinutes });
+        if (nextBroker) { activeBroker = nextBroker; continue; }
+      }
+      const text = String(res.data?.text || '').trim();
+      if (res.status === 200 && res.data?.ok && text) {
+        return {
+          ok: true,
+          backend: 'acp',
+          text,
+          sessionId: res.data.sessionId || null,
+          reused: Boolean(res.data.reused),
+          rounds: res.data.rounds || 1,
+          deniedTools: res.data.deniedTools || []
+        };
+      }
+      return {
+        ok: false,
+        backend: 'acp',
+        fallbackReason: res.data?.error || (!text ? 'ACP returned empty output' : `ACP HTTP ${res.status}`)
+      };
+    } catch (err) {
+      const code = err?.code || '';
+      if (canRetryBroker && attempt === 0 && (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EPIPE' || /response truncated/i.test(err?.message || ''))) {
+        const nextBroker = await ensureBroker({ idleTimeoutMinutes: reuseCfg.idleTimeoutMinutes });
+        if (nextBroker) { activeBroker = nextBroker; continue; }
+      }
+      return { ok: false, backend: 'acp', fallbackReason: err?.message || String(err) };
+    }
+  }
+  return { ok: false, backend: 'acp', fallbackReason: 'ACP broker unavailable after retry' };
+}
+
+function getOrcaSessionsPath() {
+  return process.env.REVIEW_GATE_ORCA_SESSIONS || path.join(getPrivateCacheDir(), 'orca-sessions');
+}
+
+function isSingleOrcaSessionsFile(targetPath) {
+  return String(targetPath || '').toLowerCase().endsWith('.json');
+}
+
+function orcaSessionFilePath(dirPath, sessionKey) {
+  const hash = crypto.createHash('sha1').update(String(sessionKey)).digest('hex');
+  return path.join(dirPath, `${hash}.json`);
+}
+
+function orcaSessionLockPath(target, sessionKey) {
+  const hash = crypto.createHash('sha1').update(String(sessionKey)).digest('hex');
+  const dir = isSingleOrcaSessionsFile(target) ? path.dirname(target) : target;
+  return path.join(dir, `${hash}.lock`);
+}
+
+function readOrcaSessions({ pruneTombstoneMs = 60 * 60_000, maxPrune = 5, deadlineMs = 0 } = {}) {
+  const target = getOrcaSessionsPath();
+  if (isSingleOrcaSessionsFile(target)) {
+    try {
+      return JSON.parse(fs.readFileSync(target, 'utf8')) || {};
+    } catch {
+      return {};
+    }
+  }
+  const map = {};
+  let entries;
+  try {
+    entries = fs.readdirSync(target);
+  } catch {
+    return map;
+  }
+  const now = Date.now();
+  let pruned = 0;
+  const retiredPaths = [];
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    const fullPath = path.join(target, name);
+    try {
+      const data = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+      if (!data || data.stopped || !data.dispatchId) {
+        const withinPruneBudget = pruned < maxPrune && (!deadlineMs || Date.now() < deadlineMs);
+        if (withinPruneBudget && data?.stopped && data.sessionKey && pruneTombstoneMs > 0 && now - (Number(data.updatedAt) || 0) > pruneTombstoneMs) {
+          const pruneLock = tryAcquireFileLock(orcaSessionLockPath(target, data.sessionKey), { staleMs: 15_000 });
+          if (pruneLock) {
+            try {
+              const latest = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+              if (latest?.stopped) {
+                const retiredPath = `${fullPath}.retired.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+                fs.renameSync(fullPath, retiredPath);
+                retiredPaths.push(retiredPath);
+                pruned += 1;
+              }
+            } catch { /* ignore */ } finally {
+              pruneLock.release();
+            }
+          }
+        }
+        continue;
+      }
+      const key = data.sessionKey || name.slice(0, -5);
+      map[key] = data;
+    } catch {
+      // ignore corrupt or in-flight shard
+    }
+  }
+  for (const retiredPath of retiredPaths) {
+    if (deadlineMs && Date.now() >= deadlineMs) break;
+    trashFileSafe(retiredPath);
+  }
+  return map;
+}
+
+function readOrcaSessionEntry(sessionKey) {
+  const target = getOrcaSessionsPath();
+  if (isSingleOrcaSessionsFile(target)) {
+    return readOrcaSessions()[sessionKey] || null;
+  }
+  try {
+    const data = JSON.parse(fs.readFileSync(orcaSessionFilePath(target, sessionKey), 'utf8'));
+    if (!data || data.stopped || !data.dispatchId) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function writeOrcaSessions(map) {
+  try {
+    writeFileAtomic(getOrcaSessionsPath(), JSON.stringify(map, null, 2), 0o600);
+  } catch {
+    // ignore
+  }
+}
+
+function updateOrcaSession(sessionKey, updater) {
+  const target = getOrcaSessionsPath();
+  if (isSingleOrcaSessionsFile(target)) {
+    const fileLockPath = `${target}.lock`;
+    let lock = null;
+    const deadline = Date.now() + 2_000;
+    while (!lock && Date.now() < deadline) {
+      lock = tryAcquireFileLock(fileLockPath, { staleMs: 10_000 });
+      if (!lock) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    if (!lock) return {};
+    try {
+      const map = readOrcaSessions();
+      const next = updater(map[sessionKey] || null);
+      if (next === null || next === undefined) {
+        delete map[sessionKey];
+      } else {
+        map[sessionKey] = next;
+      }
+      writeOrcaSessions(map);
+      return map;
+    } finally {
+      lock.release();
+    }
+  }
+  const cur = readOrcaSessionEntry(sessionKey);
+  const next = updater(cur);
+  if (next === cur) return cur ? { [sessionKey]: cur } : {};
+  const filePath = orcaSessionFilePath(target, sessionKey);
+  try {
+    if (next === null || next === undefined) {
+      writeFileAtomic(filePath, JSON.stringify({ stopped: true, sessionKey, updatedAt: Date.now() }), 0o600);
+    } else {
+      writeFileAtomic(filePath, JSON.stringify({ ...next, sessionKey }), 0o600);
+    }
+  } catch {
+    // ignore
+  }
+  return next ? { [sessionKey]: next } : {};
+}
+
+function resolveOrcaBin(overrideBin) {
+  const candidate = overrideBin || process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : (process.platform === 'linux' ? 'orca-ide' : 'orca'));
+  return resolveBinary(candidate);
+}
+
+function execOrca(args, timeoutMs = 30_000, overrideBin = null, cwd = undefined) {
+  const bin = resolveOrcaBin(overrideBin);
+  if (!bin) {
+    return { status: 127, stdout: '', stderr: 'orca binary not found' };
+  }
+  const spec = buildSpawnSpec(bin, args);
+  return spawnSync(spec.cmd, spec.args, {
+    cwd,
+    encoding: 'utf8',
+    shell: spec.shell,
+    windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    windowsHide: true,
+    timeout: timeoutMs,
+    env: {
+      ...buildSanitizedChildEnv({ forBroker: false }),
+      REVIEW_GATE_WORKER: '1',
+      REVIEW_GATE_SKIP: '1',
+      REVIEW_GATE_READONLY: '1'
+    }
+  });
+}
+
+function isOrcaReady(overrideBin = null, execFn = null, cwd = undefined, timeoutMs = 8_000) {
+  try {
+    const tm = Math.min(8_000, Math.max(1_000, Number(timeoutMs) || 8_000));
+    const res = execFn
+      ? execFn(['status', '--json'], tm)
+      : execOrca(['status', '--json'], tm, overrideBin, cwd);
+    if (res.status !== 0 || !res.stdout) return false;
+    const data = JSON.parse(res.stdout);
+    return data?.ok === true && data?.result?.runtime?.state === 'ready';
+  } catch {
+    return false;
+  }
+}
+
+function parseDispatchReceipt(stdout) {
+  const text = String(stdout || '');
+  const dMatch = text.match(/dispatchId=([^\s]+)/);
+  const tMatch = text.match(/taskId=([^\s]+)/);
+  const rMatch = text.match(/runId=([^\s]+)/);
+  const safeIdRe = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+  const rawD = dMatch ? dMatch[1] : '';
+  const rawT = tMatch ? tMatch[1] : '';
+  const rawR = rMatch ? rMatch[1] : '';
+  return {
+    dispatchId: safeIdRe.test(rawD) ? rawD : null,
+    taskId: safeIdRe.test(rawT) ? rawT : null,
+    runId: safeIdRe.test(rawR) ? rawR : null
+  };
+}
+
+function extractWorkerVerdict(workerShowData) {
+  if (workerShowData?.ok === false) {
+    return { ok: false, status: '', reportText: '', signature: '' };
+  }
+  const result = workerShowData?.result || workerShowData || {};
+  const status = String(result.state || result.status || result.outcome || '').toLowerCase();
+  const reportText = String(
+    result.report || result.summary || result.message || result.output || ''
+  ).trim();
+  const updatedAt = result.updatedAt || result.updated_at || result.completedAt || result.completed_at || result.finishedAt || result.finished_at || result.lastMessageAt || result.turnCount || '';
+  let resultHash = '';
+  try {
+    resultHash = crypto.createHash('sha1').update(JSON.stringify(result)).digest('hex').slice(0, 12);
+  } catch { /* ignore */ }
+  const signature = status ? `${status}|${updatedAt}|${resultHash}|${reportText}` : '';
+  return { ok: true, status, reportText, signature };
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execFn, previousSignature = '' }) {
+  const numericTimeout = Number(timeoutMs) || 0;
+  if (numericTimeout <= 0) {
+    return { ok: false, error: 'Orca worker timed out (budget exhausted)' };
+  }
+  const deadline = Date.now() + Math.max(1_000, numericTimeout);
+  let sawTransition = !previousSignature;
+  let consecutiveErrors = 0;
+  while (Date.now() < deadline) {
+    const showTimeout = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
+    const show = execFn(['orchestration', 'worker-show', '--dispatch', dispatchId, '--json'], showTimeout);
+    if (show.status === 0 && show.stdout) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(show.stdout);
+      } catch {
+        parsed = null;
+      }
+      if (parsed && parsed.ok !== false) {
+        consecutiveErrors = 0;
+        const { status, reportText, signature } = extractWorkerVerdict(parsed);
+        if (previousSignature && signature && signature !== previousSignature) {
+          sawTransition = true;
+        }
+        if (['succeeded', 'completed', 'done'].includes(status)) {
+          if (!sawTransition) {
+            const wait = Math.min(pollMs, Math.max(50, deadline - Date.now()));
+            await new Promise((r) => setTimeout(r, wait));
+            continue;
+          }
+          if (reportText) return { ok: true, text: reportText };
+          const readTimeout = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
+          const read = execFn(['orchestration', 'worker-read', '--dispatch', dispatchId], readTimeout);
+          if (read.status === 0) {
+            const readText = String(read.stdout || '').trim();
+            if (readText) return { ok: true, text: readText };
+          }
+          return { ok: false, error: 'Orca worker succeeded with empty output' };
+        }
+        if (['failed', 'lost', 'exited', 'stopped', 'cancelled'].includes(status)) {
+          return { ok: false, error: `Orca worker ended with state=${status}` };
+        }
+      } else {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          return { ok: false, error: `Orca worker-show returned invalid/error response ${consecutiveErrors} times` };
+        }
+      }
+    } else {
+      consecutiveErrors += 1;
+      if (consecutiveErrors >= 5) {
+        return { ok: false, error: `Orca worker-show failed ${consecutiveErrors} consecutive times` };
+      }
+    }
+    const wait = Math.min(pollMs, Math.max(50, deadline - Date.now()));
+    await new Promise((r) => setTimeout(r, wait));
+  }
+  return { ok: false, error: `Orca worker timed out after ${timeoutMs}ms` };
+}
+
+export async function runViaOrca(opts) {
+  if (opts.allowUnenforcedOrca !== true) {
+    return {
+      ok: false,
+      backend: 'orca',
+      fallbackReason: 'Orca backend cannot enforce runtime read-only/mcpPolicy on --worktree current (set allowUnenforcedOrca: true to opt in)'
+    };
+  }
+  const orcaBin = opts.orcaBin || null;
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const execFn = opts.execOrcaFn || ((args, tm) => execOrca(args, tm, orcaBin, cwd));
+  const orcaBudgetMs = Math.max(1_000, Number(opts.timeoutMs) || 180_000);
+  const orcaDeadline = Date.now() + orcaBudgetMs;
+  const remMs = (cap) => {
+    const rem = orcaDeadline - Date.now();
+    return rem <= 0 ? 0 : Math.min(cap, Math.max(1_000, rem));
+  };
+
+  if (opts.checkReady !== false && !isOrcaReady(orcaBin, execFn, cwd, remMs(8_000))) {
+    return { ok: false, backend: 'orca', fallbackReason: 'Orca runtime is not ready' };
+  }
+
+  const targetAgent = normalizeAgentName(opts.targetAgent);
+  const model = String(opts.model || '').trim();
+  const effort = String(opts.effort || '').trim();
+  if (!KNOWN_AGENTS.includes(targetAgent)) {
+    return { ok: false, backend: 'orca', fallbackReason: `Unsupported Orca target agent: "${targetAgent}"` };
+  }
+  if (model && !SAFE_ARG_RE.test(model)) {
+    return { ok: false, backend: 'orca', fallbackReason: `Unsafe model identifier rejected for Orca: "${model.slice(0, 64)}"` };
+  }
+  if (effort && !EFFORT_SUFFIXES.has(effort.toLowerCase())) {
+    return { ok: false, backend: 'orca', fallbackReason: `Invalid effort value rejected for Orca: "${effort.slice(0, 32)}"` };
+  }
+  const reuseCfg = opts.sessionReuse || DEFAULT_SESSION_REUSE;
+  const rawParent = String(opts.parentSessionId || '').trim();
+  const hasExplicitParent = Boolean(rawParent && rawParent !== 'default');
+  const effectiveReuse = Boolean(reuseCfg.enabled !== false && hasExplicitParent);
+  const idleMs = Math.max(1, Number(reuseCfg.idleTimeoutMinutes) || DEFAULT_SESSION_REUSE.idleTimeoutMinutes) * 60_000;
+  const minCleanupReserveMs = Math.min(5_000, Math.max(500, Math.floor(orcaBudgetMs / 4)));
+  pruneStaleOrcaSpecs(Math.max(idleMs, 60 * 60_000));
+  const normCwd = process.platform === 'win32' ? cwd.toLowerCase() : cwd;
+  const mcpHash = crypto.createHash('sha1').update(JSON.stringify(opts.mcpPolicy || {})).digest('hex').slice(0, 8);
+  const sessionKey = `${targetAgent}::${normCwd}::${hasExplicitParent ? rawParent : `ephemeral-${process.pid}-${crypto.randomBytes(4).toString('hex')}`}::${model}::${effort}::${mcpHash}`;
+  const sessionsTarget = getOrcaSessionsPath();
+  const sessions = readOrcaSessions({ deadlineMs: orcaDeadline - minCleanupReserveMs });
+  const now = Date.now();
+  let cleanupCount = 0;
+  for (const [k, entry] of Object.entries(sessions)) {
+    if (cleanupCount >= 5 || orcaDeadline - Date.now() < minCleanupReserveMs) break;
+    if (!entry || !entry.dispatchId) continue;
+    const orphaned = Boolean(entry.inFlight && !isPidAlive(entry.ownerPid));
+    if (entry.inFlight && !orphaned) continue;
+    const entryIdleMs = entry.idleMs || idleMs;
+    const entryMaxRounds = entry.maxRounds || reuseCfg.maxRounds;
+    const expired = now - (entry.updatedAt || 0) > entryIdleMs;
+    const maxed = (entry.rounds || 0) >= entryMaxRounds;
+    if (orphaned || expired || maxed || (!effectiveReuse && k === sessionKey)) {
+      cleanupCount += 1;
+      const cleanupLock = tryAcquireFileLock(orcaSessionLockPath(sessionsTarget, k), { staleMs: 60_000 });
+      if (!cleanupLock) continue; // Another process holds lease for this sessionKey
+      try {
+        const latest = readOrcaSessionEntry(k);
+        if (!latest || latest.dispatchId !== entry.dispatchId) continue;
+        if (latest.inFlight && isPidAlive(latest.ownerPid)) continue;
+        const latestNow = Date.now();
+        const latestOrphaned = Boolean(latest.inFlight && !isPidAlive(latest.ownerPid));
+        const latestExpired = latestNow - (latest.updatedAt || 0) > (latest.idleMs || idleMs);
+        const latestMaxed = (latest.rounds || 0) >= (latest.maxRounds || reuseCfg.maxRounds);
+        if (!(latestOrphaned || latestExpired || latestMaxed || (!effectiveReuse && k === sessionKey))) continue;
+        if (latest.async === true) {
+          let confirmedSafeToStop = false;
+          try {
+            const snap = execFn(['orchestration', 'worker-show', '--dispatch', latest.dispatchId, '--json'], remMs(8_000) || 1_000);
+            if (snap.status === 0 && snap.stdout) {
+              const parsed = extractWorkerVerdict(JSON.parse(snap.stdout));
+              const safeStates = new Set(['succeeded', 'completed', 'done', 'idle', 'failed', 'lost', 'exited', 'stopped', 'cancelled']);
+              const stillPreTransition = Boolean(latest.sentFromSignature && parsed.signature === latest.sentFromSignature);
+              if (parsed.ok && !stillPreTransition && safeStates.has(parsed.status)) confirmedSafeToStop = true;
+            }
+          } catch { /* fail-safe: keep running async worker */ }
+          if (!confirmedSafeToStop) continue;
+        }
+        try { execFn(['orchestration', 'worker-stop', '--dispatch', latest.dispatchId], 10_000); } catch { /* ignore */ }
+        updateOrcaSession(k, (cur) => (cur?.dispatchId === latest.dispatchId ? null : cur));
+        delete sessions[k];
+      } finally {
+        cleanupLock.release();
+      }
+    }
+  }
+
+  let sessionLock = null;
+  if (effectiveReuse) {
+    sessionLock = tryAcquireFileLock(orcaSessionLockPath(sessionsTarget, sessionKey), { staleMs: 60_000 });
+  }
+  const rawPrev = effectiveReuse ? readOrcaSessionEntry(sessionKey) : null;
+  const hasActiveInFlight = Boolean(
+    effectiveReuse && (!sessionLock || (rawPrev?.dispatchId && rawPrev.inFlight && isPidAlive(rawPrev.ownerPid)))
+  );
+  let shouldPersistSession = Boolean(effectiveReuse && sessionLock && !hasActiveInFlight);
+  let keepOpen = Boolean(shouldPersistSession && reuseCfg.maxRounds > 1);
+  if (!shouldPersistSession && sessionLock) {
+    sessionLock.release();
+    sessionLock = null;
+  }
+  let prev = rawPrev && rawPrev.dispatchId && shouldPersistSession ? rawPrev : null;
+  if (prev) {
+    const effIdleMs = Math.min(prev.idleMs || idleMs, idleMs);
+    const effMaxRounds = Math.min(prev.maxRounds || reuseCfg.maxRounds, reuseCfg.maxRounds);
+    const prevOrphaned = Boolean(prev.inFlight && !isPidAlive(prev.ownerPid));
+    const prevExpired = Date.now() - (prev.updatedAt || 0) > effIdleMs;
+    const prevMaxed = (prev.rounds || 0) >= effMaxRounds;
+    if (prevOrphaned || prevExpired || prevMaxed) {
+      let safeToStop = true;
+      if (!prevOrphaned && prev.async === true) {
+        safeToStop = false;
+        try {
+          const snap = execFn(['orchestration', 'worker-show', '--dispatch', prev.dispatchId, '--json'], remMs(8_000) || 1_000);
+          if (snap.status === 0 && snap.stdout) {
+            const parsed = extractWorkerVerdict(JSON.parse(snap.stdout));
+            const safeStates = new Set(['succeeded', 'completed', 'done', 'idle', 'failed', 'lost', 'exited', 'stopped', 'cancelled']);
+            const stillPreTransition = Boolean(prev.sentFromSignature && parsed.signature === prev.sentFromSignature);
+            if (parsed.ok && !stillPreTransition && safeStates.has(parsed.status)) safeToStop = true;
+          }
+        } catch { /* fail-safe: isolate new worker */ }
+      }
+      if (safeToStop) {
+        try { execFn(['orchestration', 'worker-stop', '--dispatch', prev.dispatchId], 10_000); } catch { /* ignore */ }
+        updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === prev.dispatchId ? null : cur));
+      } else {
+        shouldPersistSession = false;
+        keepOpen = false;
+        sessionLock?.release();
+        sessionLock = null;
+      }
+      prev = null;
+    }
+  }
+
+  const specHash = crypto.createHash('sha1').update(sessionKey).digest('hex').slice(0, 12);
+  const specFile = path.join(getPrivateCacheDir(), `orca-spec-${specHash}-${process.pid}-${crypto.randomBytes(4).toString('hex')}.md`);
+  const header = '[STRICT READ-ONLY REVIEWER — DO NOT EDIT, CREATE, OR DELETE ANY FILES. Return your review verdict ("OK — no issues" or full findings) via worker_done.]\n\n';
+  try {
+    writeFileAtomic(specFile, `${header}${opts.prompt || ''}`, 0o600);
+  } catch (err) {
+    sessionLock?.release();
+    return { ok: false, backend: 'orca', fallbackReason: `Failed to write spec file: ${err?.message || err}` };
+  }
+
+  const clearSpec = () => {
+    try { fs.writeFileSync(specFile, '', { encoding: 'utf8', mode: 0o600 }); } catch { /* ignore */ }
+    trashFileSafe(specFile);
+  };
+
+  let keepSpecForAsync = false;
+  try {
+  let res;
+  let reused = false;
+  let dispatchId = null;
+  let previousSignature = '';
+  if (prev) {
+    let canReuse = false;
+    let prevBusy = false;
+    let prevStatus = '';
+    const activeStates = new Set(['running', 'queued', 'starting', 'working', 'busy', 'pending']);
+    try {
+      const snap = execFn(['orchestration', 'worker-show', '--dispatch', prev.dispatchId, '--json'], remMs(8_000) || 1_000);
+      if (snap.status === 0 && snap.stdout) {
+        const parsed = extractWorkerVerdict(JSON.parse(snap.stdout));
+        prevStatus = parsed.status || '';
+        const idleStates = prev.async
+          ? new Set(['succeeded', 'completed', 'done', 'idle'])
+          : new Set(['succeeded', 'completed', 'done', 'idle', 'ready']);
+        const stillPreTransition = Boolean(prev.async && prev.sentFromSignature && parsed.signature === prev.sentFromSignature);
+        if (prev.async && (!parsed.ok || !parsed.status)) {
+          prevBusy = true;
+        } else if (parsed.ok && parsed.status && (stillPreTransition || activeStates.has(parsed.status) || (prev.async && !idleStates.has(parsed.status) && !['failed', 'lost', 'exited', 'stopped', 'cancelled'].includes(parsed.status)))) {
+          prevBusy = true;
+        } else if (parsed.ok && parsed.status && parsed.signature && idleStates.has(parsed.status)) {
+          previousSignature = parsed.signature;
+          canReuse = true;
+        }
+      } else if (prev.async) {
+        prevBusy = true;
+      }
+    } catch {
+      if (prev.async) prevBusy = true;
+      canReuse = false;
+    }
+    if (prevBusy) {
+      // Existing worker (e.g. async) is still running — spawn an isolated non-persistent worker instead of stopping it.
+      shouldPersistSession = false;
+      keepOpen = false;
+      sessionLock?.release();
+      sessionLock = null;
+    } else if (!canReuse) {
+      const terminated = new Set(['failed', 'lost', 'exited', 'stopped', 'cancelled']);
+      if (!terminated.has(prevStatus)) {
+        try { execFn(['orchestration', 'worker-stop', '--dispatch', prev.dispatchId], 10_000); } catch { /* ignore */ }
+      }
+      updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === prev.dispatchId ? null : cur));
+    } else {
+      const sendTimeout = remMs(30_000);
+      if (sendTimeout <= 0) {
+        return { ok: false, backend: 'orca', fallbackReason: 'Orca budget exhausted before send' };
+      }
+      // Mark inFlight: true BEFORE calling send so no concurrent reader mistakes this worker for idle.
+      updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === prev.dispatchId ? { ...cur, inFlight: true, async: false, ownerPid: process.pid, idleMs, maxRounds: reuseCfg.maxRounds, rounds: (prev.rounds || 1) + 1, updatedAt: Date.now() } : cur));
+      try {
+        res = execFn([
+          'orchestration', 'send',
+          '--to', `dispatch:${prev.dispatchId}`,
+          '--subject', `Re-review round ${(prev.rounds || 1) + 1}`,
+          '--body-file', specFile
+        ], sendTimeout);
+      } catch (err) {
+        res = { status: 1, stdout: '', stderr: err?.message || String(err) };
+      }
+      if (res.status === 0) {
+        reused = true;
+        dispatchId = prev.dispatchId;
+      } else {
+        try { execFn(['orchestration', 'worker-stop', '--dispatch', prev.dispatchId], 10_000); } catch { /* ignore */ }
+        updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === prev.dispatchId ? null : cur));
+      }
+    }
+  }
+
+  if (!reused) {
+    previousSignature = '';
+    const startArgs = [
+      'orchestration', 'worker-start',
+      '--environment', 'local',
+      '--worktree', 'current',
+      '--agent', targetAgent,
+      ...(keepOpen ? ['--keep-open'] : []),
+      '--spec-file', specFile
+    ];
+    if (model && targetAgent !== 'dsh') {
+      startArgs.push('--model', model);
+    }
+    if (effort && ['claude', 'codex', 'omp', 'antigravity'].includes(targetAgent)) {
+      startArgs.push('--effort', effort);
+    }
+    const startTimeout = remMs(60_000);
+    if (startTimeout <= 0) {
+      return { ok: false, backend: 'orca', fallbackReason: 'Orca budget exhausted before worker-start' };
+    }
+    res = execFn(startArgs, startTimeout);
+    if (res.status !== 0) {
+      return {
+        ok: false,
+        backend: 'orca',
+        fallbackReason: (res.stderr || res.stdout || `orca exit ${res.status}`).trim().slice(0, 400)
+      };
+    }
+    const receipt = parseDispatchReceipt(res.stdout);
+    dispatchId = receipt.dispatchId;
+    if (dispatchId && shouldPersistSession && !(opts.asyncOrca === true && !keepOpen)) {
+      updateOrcaSession(sessionKey, (cur) => ((!cur || !cur.dispatchId) ? {
+        dispatchId,
+        taskId: receipt.taskId,
+        runId: receipt.runId,
+        inFlight: true,
+        ownerPid: process.pid,
+        idleMs,
+        maxRounds: reuseCfg.maxRounds,
+        rounds: 1,
+        updatedAt: Date.now()
+      } : cur));
+    }
+  }
+
+  if (!dispatchId) {
+    return { ok: false, backend: 'orca', fallbackReason: 'Orca worker-start did not return dispatchId' };
+  }
+
+  if (opts.asyncOrca === true) {
+    keepSpecForAsync = true;
+    if (shouldPersistSession && keepOpen) {
+      updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? { ...cur, inFlight: false, async: true, sentFromSignature: reused ? previousSignature : '', updatedAt: Date.now() } : cur));
+    }
+    return {
+      ok: true,
+      backend: 'orca',
+      dispatched: true,
+      dispatchId,
+      reused,
+      text: `[Review Gate · Orca] ${reused ? 'Re-review sent to existing' : 'Started'} ${targetAgent} worker (dispatchId=${dispatchId}). Orca will notify when worker_done arrives.`
+    };
+  }
+
+  // Release short-lived lock BEFORE blocking on waitForOrcaVerdict; inFlight + ownerPid protects the active worker.
+  sessionLock?.release();
+  sessionLock = null;
+
+  const waitBudgetMs = orcaDeadline - Date.now();
+  if (waitBudgetMs <= 0) {
+    try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+    if (shouldPersistSession || reused) {
+      const errLock = await acquireFileLockWait(orcaSessionLockPath(sessionsTarget, sessionKey), { waitMs: 5_000, staleMs: 15_000 });
+      if (errLock) {
+        try {
+          updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? null : cur));
+        } finally {
+          errLock.release();
+        }
+      }
+    }
+    return { ok: false, backend: 'orca', dispatchId, fallbackReason: 'Orca budget exhausted before waiting for verdict' };
+  }
+  let waited;
+  try {
+    waited = await waitForOrcaVerdict({
+      dispatchId,
+      timeoutMs: waitBudgetMs,
+      pollMs: Number(opts.pollMs) || 2_000,
+      execFn,
+      previousSignature
+    });
+  } catch (err) {
+    try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+    if (shouldPersistSession || reused) {
+      const errLock = await acquireFileLockWait(orcaSessionLockPath(sessionsTarget, sessionKey), { waitMs: 5_000, staleMs: 15_000 });
+      if (errLock) {
+        try {
+          updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? null : cur));
+        } finally {
+          errLock.release();
+        }
+      }
+    }
+    return { ok: false, backend: 'orca', dispatchId, fallbackReason: err?.message || String(err) };
+  }
+  if (!shouldPersistSession && !reused) {
+    if (!waited.ok) {
+      try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error };
+    }
+    return {
+      ok: true,
+      backend: 'orca',
+      dispatched: false,
+      dispatchId,
+      reused: false,
+      text: waited.text
+    };
+  }
+  const finalizeLock = effectiveReuse
+    ? await acquireFileLockWait(orcaSessionLockPath(sessionsTarget, sessionKey), { waitMs: 15_000, staleMs: 15_000 })
+    : null;
+  if (effectiveReuse && !finalizeLock) {
+    if (keepOpen || reused || !waited.ok) {
+      try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+    }
+    if (!waited.ok) {
+      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error };
+    }
+    return {
+      ok: true,
+      backend: 'orca',
+      dispatched: false,
+      dispatchId,
+      reused,
+      text: waited.text
+    };
+  }
+  try {
+    if (!waited.ok) {
+      try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+      updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? null : cur));
+      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error };
+    }
+    const currentEntry = readOrcaSessionEntry(sessionKey);
+    if (currentEntry?.dispatchId === dispatchId && (currentEntry.rounds || 0) >= reuseCfg.maxRounds) {
+      try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+      updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? null : cur));
+    } else if (currentEntry?.dispatchId === dispatchId) {
+      updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? { ...cur, inFlight: false, updatedAt: Date.now() } : cur));
+    } else if (keepOpen || reused) {
+      try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+    }
+  } finally {
+    finalizeLock?.release();
+  }
+  return {
+    ok: true,
+    backend: 'orca',
+    dispatched: false,
+    dispatchId,
+    reused,
+    text: waited.text
+  };
+  } finally {
+    sessionLock?.release();
+    if (!keepSpecForAsync) clearSpec();
+  }
+}
+
+/**
+ * Executes the configured backend fallback chain (`acp` -> `orca` -> `cli`).
+ * Returns `{ handled: true, ... }` when ACP or Orca succeeded with a real verdict,
+ * or `{ handled: false, attempts }` when execution should continue with the host's native CLI runner.
+ */
+export async function runBackendChain(opts) {
+  const { backends, sessionReuse } = resolveBackendsConfig(opts.config);
+  const attempts = [];
+  const acpRunner = opts.acpRunner || runViaAcp;
+  const orcaRunner = opts.orcaRunner || runViaOrca;
+
+  const overallTimeoutMs = Number(opts.timeoutMs) || 180_000;
+  const deadline = Date.now() + overallTimeoutMs;
+  let ranCount = 0;
+
+  for (const backend of backends) {
+    const remainingMs = deadline - Date.now();
+    if (ranCount > 0 && remainingMs <= 0) {
+      attempts.push({ backend, ok: false, reason: 'timeout-budget-exhausted' });
+      return { handled: false, timedOut: true, attempts };
+    }
+    if (backend === 'cli') {
+      if (opts.isCrossAgent) {
+        attempts.push({ backend: 'cli', ok: false, reason: 'skipped-for-cross-agent' });
+        continue;
+      }
+      attempts.push({ backend: 'cli', ok: false, reason: 'delegated-to-cli' });
+      return { handled: false, timedOut: Boolean(ranCount > 0 && deadline - Date.now() <= 0), attempts };
+    }
+    const passTimeoutMs = ranCount === 0 ? overallTimeoutMs : Math.max(5_000, remainingMs);
+    ranCount += 1;
+    if (backend === 'acp') {
+      const r = await acpRunner({ ...opts, timeoutMs: passTimeoutMs, sessionReuse });
+      attempts.push({ backend: 'acp', ok: r.ok, reason: r.fallbackReason || null });
+      if (r.ok) return { handled: true, ...r, attempts };
+      continue;
+    }
+    if (backend === 'orca') {
+      const r = await orcaRunner({
+        ...opts,
+        allowUnenforcedOrca: Boolean(opts.allowUnenforcedOrca || opts.config?.allowUnenforcedOrca),
+        timeoutMs: passTimeoutMs,
+        sessionReuse
+      });
+      attempts.push({ backend: 'orca', ok: r.ok, reason: r.fallbackReason || null });
+      if (r.ok) return { handled: true, ...r, attempts };
+      continue;
+    }
+  }
+  return { handled: false, timedOut: Boolean(ranCount > 0 && deadline - Date.now() <= 0), attempts };
+}

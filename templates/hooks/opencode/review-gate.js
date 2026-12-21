@@ -40,7 +40,7 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
-const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
 const EDIT_TOOLS = new Set(['write', 'edit', 'multiedit', 'patch', 'apply_patch']);
 const REVIEW_TOOLS = new Set(['task', 'agent', 'subagent']);
 const READONLY_SUBAGENT_TYPES = new Set(['explore', 'explorer', 'plan', 'research', 'advisor-readonly']);
@@ -50,7 +50,7 @@ const READONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'ls', 'view', 'f
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'powershell']);
 const NODE_BINS = new Set(['node', 'node.exe']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
 const PACKET_DIR_PREFIX = 'opencode-review-gate-pkt-';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
@@ -300,7 +300,7 @@ function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
       const rawArgs = stmt.slice(scriptIdx + 1).map((t) => t.text);
       const isKnownRunFlag = (tok) => {
         const base = tok.split('=')[0];
-        return base === '--run' || base === '--dry-run' || base === '--model' || base === '--cwd' || base === '--files' || base === '--max-inline-chars' || base === '--transcript' || base === '--task' || base === '--task-file' || base === '--packet' || base === '--full' || base === '--no-cache' || base === '--reset-checkpoint' || base === '--continue' || base === '--no-shard' || base === '--no-precheck' || base === '--';
+        return base === '--run' || base === '--dry-run' || base === '--model' || base === '--cwd' || base === '--files' || base === '--max-inline-chars' || base === '--transcript' || base === '--session' || base === '--session-id' || base === '--task' || base === '--task-file' || base === '--packet' || base === '--full' || base === '--no-cache' || base === '--reset-checkpoint' || base === '--continue' || base === '--no-shard' || base === '--no-precheck' || base === '--';
       };
       const isEscapedFlagTok = (tok) => /^(?:\\|`)*-/.test(tok.split('=')[0]) && /[\\`]/.test(tok.split('=')[0]);
       for (let k = 0; k < rawArgs.length; k++) {
@@ -322,10 +322,10 @@ function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
         } else if (a.startsWith('--packet=') || a.startsWith('--task-file=')) {
           const eqIdx = a.indexOf('=');
           if (!a.slice(eqIdx + 1).trim()) hasInvalidFlagValue = true;
-        } else if (a === '--cwd' || a === '--transcript' || a === '--task' || a === '--max-inline-chars') {
+        } else if (a === '--cwd' || a === '--transcript' || a === '--session' || a === '--session-id' || a === '--task' || a === '--max-inline-chars') {
           const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
           if (nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA)) k += 1;
-        } else if (a.startsWith('--cwd=') || a.startsWith('--transcript=') || a.startsWith('--task=') || a.startsWith('--max-inline-chars=')) {
+        } else if (a.startsWith('--cwd=') || a.startsWith('--transcript=') || a.startsWith('--session=') || a.startsWith('--session-id=') || a.startsWith('--task=') || a.startsWith('--max-inline-chars=')) {
           continue;
         } else if (a === '--files') {
           while (k + 1 < rawArgs.length && !isKnownRunFlag(rawArgs[k + 1]) && !/^(?:\\|`)*-/.test(rawArgs[k + 1])) k += 1;
@@ -389,7 +389,7 @@ function formatShellFileArg(filePath) {
   return `"${filePath.replace(/"/g, '\\"')}"`;
 }
 
-function writeReviewRequestPacket({ cwd = '', files = [] } = {}) {
+function writeReviewRequestPacket({ cwd = '', sessionId = '', files = [] } = {}) {
   try {
     const root = getPacketTempRoot();
     const dir = fs.mkdtempSync(path.join(root, PACKET_DIR_PREFIX));
@@ -401,6 +401,7 @@ function writeReviewRequestPacket({ cwd = '', files = [] } = {}) {
       version: 1,
       createdAt: new Date().toISOString(),
       cwd: cwd || '',
+      sessionId: typeof sessionId === 'string' ? sessionId.trim() : '',
       transcriptPath: '',
       files: Array.isArray(files) ? files : [],
       userRequest: '',
@@ -434,7 +435,7 @@ function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
     const parallel = normalizeParallelConfigLocal(parsed.parallel);
     let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
@@ -464,10 +465,23 @@ function loadConfig() {
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
     const mcp = parsed.mcp !== undefined ? parsed.mcp : null;
     const sessionPersistence = parsed.sessionPersistence !== undefined ? parsed.sessionPersistence : 'none';
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
+    const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
+    const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' && !Array.isArray(parsed.sessionReuse) ? parsed.sessionReuse : null;
+    const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none' };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
   }
+}
+
+const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|opencode|omp|dsh):/i;
+function configRequiresCliReview(config) {
+  if (Array.isArray(config?.backends) && config.backends.some((b) => {
+    const v = String(b || '').trim().toLowerCase();
+    return v === 'acp' || v === 'orca';
+  })) return true;
+  const list = Array.isArray(config?.models) && config.models.length > 0 ? config.models : (config?.model ? [config.model] : []);
+  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(String(m || '').trim()));
 }
 
 const RATE_LIMIT_429_RE = /(?:\b(?:[a-z0-9_]*error|http(?:\/[\d.]+)?(?:[ \t_-]?(?:status|code))?|(?:http[ \t_-]?)?status(?:[ \t_-]?code)?|(?:err(?:or)?[ \t_-]?)?code|err|returned|response|failed(?:[ \t]+with)?)\b(?:\\?["'])?[ \t]*(?:[:=#][ \t]*)?(?:[\(\[][ \t]*)?(?:\\?["'])?429\b|\b429[\]\)]?[ \t]*(?:[:\-][ \t]*)?(?:[\(\[][ \t]*)?(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|error)\b|(?:^|[\r\n])[ \t]*\[?429\]?(?:[ \t]*(?:$|[\r\n])|[ \t]*[:\-][ \t]*(?!\d)|[ \t]*\{)|\\?["']429[ \t]*\{|\b429\b[^\r\n]{0,80}\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b|\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|insufficient[ \t_-]?quota|quota[ \t_-]?exceeded|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b[^\r\n]{0,40}(?:\([ \t]*429[ \t]*\)|\[[ \t]*429[ \t]*\])|\btoo many requests\b)/i;
@@ -852,7 +866,8 @@ export default Plugin.define({
         }
         if (event?.sessionID) {
           const cfg = loadConfig();
-          const isSubagent = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
+          const requireCliOnly = configRequiresCliReview(cfg);
+          const isSubagent = !requireCliOnly && REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
           const isCli = isCliReviewRunCall(tool, event.input, cfg);
           if (isSubagent || isCli) {
             const st = getState(event.sessionID);
@@ -883,7 +898,7 @@ export default Plugin.define({
           trackedRecord = st.pendingReviewById.get(callId);
           st.pendingReviewById.delete(callId);
         }
-        const isSubagentReview = REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
+        const isSubagentReview = !configRequiresCliReview(cfg) && REVIEW_TOOLS.has(tool) && isReadOnlyReviewSubagent(event.input, cfg);
         const isCliReview = isCliReviewRunCall(tool, event.input, cfg);
         if (trackedRecord || isSubagentReview || isCliReview) {
           let recorded = trackedRecord;
@@ -1074,15 +1089,17 @@ export default Plugin.define({
       const modelHint = activePrimary === 'inherit'
         ? `model mặc định (\`inherit\`)${fallbackNote}`
         : `model \`${activePrimary}\`${fallbackNote}`;
-      const packetPath = (activePrimary === 'inherit' && orderedModels.length <= 1)
+      const requireCliOnly = configRequiresCliReview(config);
+      const packetPath = (!requireCliOnly && activePrimary === 'inherit' && orderedModels.length <= 1)
         ? null
-        : writeReviewRequestPacket({ cwd: process.cwd(), files });
+        : writeReviewRequestPacket({ cwd: process.cwd(), sessionId: event.sessionID || '', files });
       const fileArgs = files.map((f) => formatShellFileArg(f)).join(' ');
+      const sessionArg = event.sessionID ? ` --session ${formatShellFileArg(String(event.sessionID))}` : '';
       const cliRunHint = packetPath
         ? `node "${getCliRunnerPath()}" --run --packet ${formatShellFileArg(packetPath.replace(/\\/g, '/'))}`
         : (fileArgs
-            ? `node "${getCliRunnerPath()}" --run --files ${fileArgs}`
-            : `node "${getCliRunnerPath()}" --run`);
+            ? `node "${getCliRunnerPath()}" --run${sessionArg} --files ${fileArgs}`
+            : `node "${getCliRunnerPath()}" --run${sessionArg}`);
       const baseParallel = config.parallel || DEFAULT_PARALLEL_CONFIG;
       const envParallel = String(process.env.REVIEW_GATE_PARALLEL ?? '').trim().toLowerCase();
       const envNoShard = String(process.env.REVIEW_GATE_NO_SHARD ?? '').trim().toLowerCase();
@@ -1123,11 +1140,14 @@ export default Plugin.define({
       const mcpStopRule = !cfgMcpOff
         ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'
         : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP/web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;';
+      const dispatchInstruction = requireCliOnly
+        ? `Hãy chạy \`${cliRunHint}\` (${modelHint}, có thể đổi qua \`/advisor\`, timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
+        : `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelTaskHint} — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`;
       await ctx.session.synthetic({
         sessionID: event.sessionID,
         text: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
-          `Hãy gọi \`task\` (\`subagent_type: "advisor-readonly"\`, fallback \`"explore"\`, chế độ CHỈ ĐỌC, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelTaskHint} — hoặc chạy \`${cliRunHint}\` (timeout 30 phút / \`1800s\`, stream thinking/heartbeat ra \`stderr\`) — với vai trò Independent Reviewer để review thật kỹ và chuẩn:`,
+          dispatchInstruction,
           mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',

@@ -481,6 +481,16 @@
           "template": "hooks/common/review-gate-accel.mjs",
           "dest": "<dir>/hooks/review-gate-accel.mjs",
           "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-acp-broker.mjs",
+          "dest": "<dir>/hooks/review-gate-acp-broker.mjs",
+          "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-backends.mjs",
+          "dest": "<dir>/hooks/review-gate-backends.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -493,6 +503,8 @@
           "<dir>/review-prompt.md",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/review-gate-acp-broker.mjs",
+          "<dir>/hooks/review-gate-backends.mjs",
           "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/workspace-snapshot.mjs",
           "<dir>/hooks/workspace-snapshot-core.mjs",
@@ -638,6 +650,14 @@
           "dest": "<dir>/hooks/review-gate-accel.mjs"
         },
         {
+          "template": "hooks/common/review-gate-acp-broker.mjs",
+          "dest": "<dir>/hooks/review-gate-acp-broker.mjs"
+        },
+        {
+          "template": "hooks/common/review-gate-backends.mjs",
+          "dest": "<dir>/hooks/review-gate-backends.mjs"
+        },
+        {
           "template": "hooks/opencode/workspace-snapshot.js",
           "dest": "<dir>/plugins/workspace-snapshot.js"
         },
@@ -669,6 +689,8 @@
           "<dir>/plugins/review-gate.js",
           "<dir>/hooks/review-gate-run.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/review-gate-acp-broker.mjs",
+          "<dir>/hooks/review-gate-backends.mjs",
           "<dir>/plugins/workspace-snapshot.js",
           "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/skills/advisor/SKILL.md"
@@ -881,6 +903,16 @@
           "register": null
         },
         {
+          "template": "hooks/common/review-gate-acp-broker.mjs",
+          "dest": "<dir>/hooks/review-gate-acp-broker.mjs",
+          "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-backends.mjs",
+          "dest": "<dir>/hooks/review-gate-backends.mjs",
+          "register": null
+        },
+        {
           "whenMcp": "memorix",
           "template": "hooks/codex/memorix-gate.mjs",
           "dest": "<dir>/hooks/memorix-gate.mjs",
@@ -948,6 +980,8 @@
           "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/review-gate-acp-broker.mjs",
+          "<dir>/hooks/review-gate-backends.mjs",
           "<dir>/hooks/workspace-snapshot.mjs",
           "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/hooks.json",
@@ -1452,6 +1486,16 @@
           "template": "hooks/common/review-gate-accel.mjs",
           "dest": "<dir>/hooks/review-gate-accel.mjs",
           "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-acp-broker.mjs",
+          "dest": "<dir>/hooks/review-gate-acp-broker.mjs",
+          "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-backends.mjs",
+          "dest": "<dir>/hooks/review-gate-backends.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -1467,6 +1511,8 @@
           "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/review-gate-acp-broker.mjs",
+          "<dir>/hooks/review-gate-backends.mjs",
           "<dir>/hooks/workspace-snapshot.mjs",
           "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/hud/hud.mjs"

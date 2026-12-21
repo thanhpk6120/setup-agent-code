@@ -81,6 +81,7 @@ function isolatedRunEnv(dir, extraEnv = {}) {
 function runHook(payload, configPath, hookPath = HOOK, extraEnv = null) {
   const env = { ...process.env };
   delete env.REVIEW_GATE_SKIP;
+  delete env.ANTIGRAVITY_CONVERSATION_ID;
   env.REVIEW_GATE_PACKET_DIR = path.join(TMP_ROOT, 'packets');
   env.REVIEW_GATE_COOLDOWN_FILE = configPath
     ? `${configPath}.cooldowns.json`

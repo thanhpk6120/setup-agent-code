@@ -1,0 +1,1287 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import * as U from '../core/lib/util.mjs';
+import {
+  AcpStdioClient,
+  buildSpawnSpec,
+  extractTextFromUpdate,
+  isWritePermissionRequest,
+  pickPermissionOption,
+  startBrokerServer
+} from '../templates/hooks/common/review-gate-acp-broker.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-backends-suite-'));
+after(() => {
+  try {
+    if (fs.existsSync(TMP_ROOT)) U.trash(TMP_ROOT);
+  } catch { /* best-effort soft delete */ }
+});
+
+function mkTestDir(prefix) {
+  return fs.mkdtempSync(path.join(TMP_ROOT, prefix));
+}
+
+function isolatedEnv(tmpDir, extra = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    const lk = k.toLowerCase();
+    if (
+      lk.startsWith('review_gate_') ||
+      lk.startsWith('antigravity_') ||
+      lk === 'claude_config_dir' ||
+      lk === 'orca_cli_command' ||
+      lk === 'orca_dev_repo_root'
+    ) continue;
+    env[k] = v;
+  }
+  const isoTmp = path.join(tmpDir, 'tmp');
+  const isoHome = path.join(tmpDir, 'home');
+  fs.mkdirSync(isoTmp, { recursive: true });
+  fs.mkdirSync(isoHome, { recursive: true });
+  return {
+    ...env,
+    HOME: isoHome,
+    USERPROFILE: isoHome,
+    TMP: isoTmp,
+    TEMP: isoTmp,
+    TMPDIR: isoTmp,
+    XDG_CONFIG_HOME: path.join(tmpDir, 'xdg-config'),
+    XDG_DATA_HOME: path.join(tmpDir, 'xdg-data'),
+    XDG_CACHE_HOME: path.join(tmpDir, 'cache'),
+    LOCALAPPDATA: path.join(tmpDir, 'localappdata'),
+    APPDATA: path.join(tmpDir, 'appdata'),
+    REVIEW_GATE_PACKET_DIR: path.join(tmpDir, 'packets'),
+    REVIEW_GATE_CHECKPOINT_DIR: path.join(tmpDir, 'ckpt'),
+    REVIEW_GATE_ORPHAN_LEDGER: path.join(tmpDir, 'orphans.json'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(tmpDir, 'cooldown.json'),
+    ...extra
+  };
+}
+
+function runNodeAsync(args, { env, input = undefined, timeoutMs = 15_000 } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, {
+      env,
+      stdio: [input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+      windowsHide: true
+    });
+    if (input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      resolve({ status: null, stdout, stderr: `${stderr}\nTIMED OUT` });
+    }, timeoutMs);
+    child.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status: code, stdout, stderr });
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ status: 1, stdout, stderr: err?.message || String(err) });
+    });
+  });
+}
+import {
+  parseAgentModelSpec,
+  resolveBackendsConfig,
+  runBackendChain,
+  runViaAcp,
+  runViaOrca
+} from '../templates/hooks/common/review-gate-backends.mjs';
+
+function createMockAcpServerScript(dir) {
+  const scriptPath = path.join(dir, 'mock-acp-server.mjs');
+  const code = `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let seq = 0;
+let currentSession = null;
+let pendingPrompt = null;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (pendingPrompt && msg.id === 9001 && !msg.method) {
+    const { promptId, sessionId } = pendingPrompt;
+    pendingPrompt = null;
+    const outcome = msg?.result?.outcome?.optionId || msg?.result?.outcome?.outcome || 'unknown';
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { update: { sessionUpdate: 'agent_message_chunk', content: [{ type: 'text', text: 'PERM=' + outcome + ' SESSION=' + sessionId }] } }
+    });
+    send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, serverInfo: { name: 'mock-acp' } } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    currentSession = 'sess-' + process.pid + '-' + (++seq);
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: currentSession } });
+    return;
+  }
+  if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const promptId = msg.id;
+    const text = msg.params?.prompt?.[0]?.text || '';
+    if (text.includes('EMPTY_OUTPUT')) {
+      send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text.includes('CHECK_ENV')) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RO=' + process.env.REVIEW_GATE_READONLY + ' WK=' + process.env.REVIEW_GATE_WORKER } } }
+      });
+      send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (text.includes('REQUEST_WRITE')) {
+      pendingPrompt = { promptId, sessionId: msg.params.sessionId };
+      send({
+        jsonrpc: '2.0',
+        id: 9001,
+        method: 'session/request_permission',
+        params: {
+          sessionId: currentSession,
+          toolCall: { name: 'write_file', kind: 'edit' },
+          options: [
+            { optionId: 'allow_once', kind: 'allow_once' },
+            { optionId: 'reject_once', kind: 'reject_once' }
+          ]
+        }
+      });
+      return;
+    }
+    const delayMatch = text.match(/DELAY_MS=(\\d+)/);
+    const delayMs = delayMatch ? Math.min(2000, Number(delayMatch[1])) : 0;
+    const reply = () => {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues | ' + msg.params.sessionId + ' | ' + text } } }
+      });
+      send({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'end_turn' } });
+    };
+    if (delayMs > 0) {
+      setTimeout(reply, delayMs);
+    } else {
+      reply();
+    }
+  }
+});
+`;
+  fs.writeFileSync(scriptPath, code, 'utf8');
+  return scriptPath;
+}
+
+test('parseAgentModelSpec parses same-agent, cross-agent, aliases, and efforts', () => {
+  const same = parseAgentModelSpec('claude-opus-5-high', 'claude');
+  assert.equal(same.targetAgent, 'claude');
+  assert.equal(same.isCrossAgent, false);
+  assert.equal(same.baseModel, 'claude-opus-5');
+  assert.equal(same.effort, 'high');
+
+  const cross = parseAgentModelSpec('antigravity:gemini-4-neon-high', 'claude');
+  assert.equal(cross.targetAgent, 'antigravity');
+  assert.equal(cross.isCrossAgent, true);
+  assert.equal(cross.model, 'gemini-4-neon-high');
+  assert.equal(cross.effort, '');
+
+  const alias = parseAgentModelSpec('agy:gemini-4-neon-medium', 'claude');
+  assert.equal(alias.targetAgent, 'antigravity');
+  assert.equal(alias.isCrossAgent, true);
+  assert.equal(alias.model, 'gemini-4-neon-medium');
+  assert.equal(alias.effort, '');
+
+  const omp = parseAgentModelSpec('omp:custom/claude-opus-5:high', 'antigravity');
+  assert.equal(omp.targetAgent, 'omp');
+  assert.equal(omp.isCrossAgent, true);
+  assert.equal(omp.model, 'custom/claude-opus-5:high');
+
+  const claudeCross = parseAgentModelSpec('claude:claude-opus-5-high', 'codex');
+  assert.equal(claudeCross.targetAgent, 'claude');
+  assert.equal(claudeCross.isCrossAgent, true);
+  assert.equal(claudeCross.model, 'claude-opus-5');
+  assert.equal(claudeCross.effort, 'high');
+
+  const inh = parseAgentModelSpec('claude:inherit', 'antigravity');
+  assert.equal(inh.targetAgent, 'claude');
+  assert.equal(inh.model, '');
+  assert.equal(inh.effort, '');
+
+  const codex = parseAgentModelSpec('codex:claude-opus-5-high', 'codex');
+  assert.equal(codex.targetAgent, 'codex');
+  assert.equal(codex.isCrossAgent, false);
+});
+
+test('isWritePermissionRequest enforces read-only, blocks fetch, and applies mcpPolicy', () => {
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'read_file', kind: 'read' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'grep_search' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'glob' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__gitnexus__impact' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__memorix__memorix_search' } } }), false);
+
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'write_file', kind: 'edit' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'edit_file' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'bash', kind: 'execute' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'run_command' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'fetch_url', kind: 'fetch' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__memorix__memorix_store' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__cloakbrowser__get_cookies' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__cloakbrowser__get_cookies' } } }, { mode: 'readonly', denyServers: [] }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'call_mcp_tool', kind: 'read' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__gitnexus__impact' } } }, { mode: 'off' }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__gitnexus__impact' } } }, { mode: 'readonly', denyServers: ['gitnexus'] }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { kind: 'read', title: 'mcp__cloakbrowser__get_cookies' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { kind: 'read', title: 'Read D:\\repo\\patch-memorix.mjs' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { kind: 'read' }, toolName: 'bash' } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__agy_powertools_external__external_ask' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp_agy_powertools_external_external_ask' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__company-atlassian__jira_get_issue' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__gitnexus__detect_changes' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__process-tool__proc_search' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__process-tool__proc_checks' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'lsp' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { kind: 'read', title: 'Read https://example.com' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { kind: 'read', title: 'Find and replace foo' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__foo__set_status' } } }), true);
+  assert.equal(isWritePermissionRequest({ params: { toolCall: { name: 'mcp__context7__resolve-library-id' } } }), false);
+  assert.equal(isWritePermissionRequest({ params: {} }), true);
+});
+
+test('buildSpawnSpec quotes comma-separated args for Windows .cmd shims', () => {
+  if (process.platform !== 'win32') return;
+  const spec = buildSpawnSpec('C:\\bin\\omp.cmd', ['--mode', 'acp', '--tools', 'read,grep,glob,lsp']);
+  assert.equal(spec.windowsVerbatimArguments, true);
+  assert.match(spec.args[3], /"read,grep,glob,lsp"/);
+});
+
+test('extractTextFromUpdate handles array content and pickPermissionOption prefers allow_once', () => {
+  const txt = extractTextFromUpdate({
+    update: {
+      sessionUpdate: 'agent_message_chunk',
+      content: [{ type: 'text', text: 'hello ' }, { type: 'text', text: 'world' }]
+    }
+  });
+  assert.equal(txt, 'hello world');
+
+  const perm = pickPermissionOption({
+    options: [
+      { optionId: 'allow_always', kind: 'allow_always' },
+      { optionId: 'allow_once', kind: 'allow_once' }
+    ]
+  }, true);
+  assert.equal(perm.outcome.optionId, 'allow_once');
+});
+
+test('resolveBackendsConfig uses defaults and filters invalid backends', () => {
+  const def = resolveBackendsConfig({});
+  assert.deepEqual(def.backends, ['acp', 'cli']);
+  assert.equal(def.explicitBackends, false);
+  assert.equal(def.hasNonCliBackend, true);
+  assert.equal(def.sessionReuse.enabled, true);
+
+  const custom = resolveBackendsConfig({ backends: ['orca', 'bad', 'cli'], sessionReuse: { maxRounds: 3 } });
+  assert.deepEqual(custom.backends, ['orca', 'cli']);
+  assert.equal(custom.explicitBackends, true);
+  assert.equal(custom.sessionReuse.maxRounds, 3);
+});
+
+test('AcpStdioClient sets REVIEW_GATE_READONLY=1, denies writes, handles array content, and fails closed on empty output', async () => {
+  const tmpDir = mkTestDir('rg-acp-test-');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const client = new AcpStdioClient({
+    command: process.execPath,
+    args: [mockScript],
+    cwd: os.tmpdir(),
+    readOnly: true
+  });
+  try {
+    const rEnv = await client.prompt({ text: 'CHECK_ENV', cwd: tmpDir, timeoutMs: 10_000 });
+    assert.equal(rEnv.ok, true);
+    assert.match(rEnv.text, /RO=1 WK=1/);
+
+    const rWrite = await client.prompt({ text: 'REQUEST_WRITE', cwd: tmpDir, timeoutMs: 10_000 });
+    assert.equal(rWrite.ok, true);
+    assert.equal(rWrite.reused, true);
+    assert.equal(rWrite.sessionId, rEnv.sessionId);
+    assert.match(rWrite.text, /PERM=reject_once/);
+    assert.deepEqual(rWrite.deniedTools, ['write_file']);
+
+    const rEmpty = await client.prompt({ text: 'EMPTY_OUTPUT', cwd: tmpDir, timeoutMs: 10_000 });
+    assert.equal(rEmpty.ok, false);
+    assert.match(rEmpty.error, /empty output/i);
+  } finally {
+    client.close();
+  }
+});
+
+test('Broker persists ACP session across HTTP /prompt calls and rotates on model change', async () => {
+  const tmpDir = mkTestDir('rg-broker-test-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'test-token', forceReadOnly: true, allowCustomCommand: true });
+  try {
+    // Verify forceReadOnly overrides body.readOnly: false via direct HTTP request.
+    const rawResp = await fetch(`http://127.0.0.1:${broker.state.port}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Broker-Token': broker.state.token },
+      body: JSON.stringify({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'force-ro',
+        prompt: 'CHECK_ENV',
+        readOnly: false,
+        customCommand: [process.execPath, mockScript]
+      })
+    });
+    const rawData = await rawResp.json();
+    assert.equal(rawData.ok, true);
+    assert.match(rawData.text, /RO=1/);
+    const r1 = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'first',
+      customCommand: [process.execPath, mockScript],
+      brokerState: broker.state,
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 10_000
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.reused, false);
+
+    const r2 = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'second',
+      customCommand: [process.execPath, mockScript],
+      brokerState: broker.state,
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 10_000
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.reused, true);
+    assert.equal(r2.sessionId, r1.sessionId);
+    assert.equal(r2.rounds, 2);
+
+    const rOtherModel = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'claude-opus-5-5-high',
+      effort: 'high',
+      prompt: 'third',
+      customCommand: [process.execPath, mockScript],
+      brokerState: broker.state,
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 10_000
+    });
+    assert.equal(rOtherModel.ok, true);
+    assert.equal(rOtherModel.reused, false);
+    assert.notEqual(rOtherModel.sessionId, r1.sessionId);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test('runViaOrca ignores stale round-1 verdict, awaits transition, and drops dead dispatchId', async () => {
+  const tmpDir = mkTestDir('rg-orca-test-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  const prevLocal = process.env.LOCALAPPDATA;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  const sessionsPath = path.join(tmpDir, 'orca-sessions.json');
+  process.env.REVIEW_GATE_ORCA_SESSIONS = sessionsPath;
+  process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(tmpDir, 'cache');
+  const calls = [];
+  let showCountAfterSend = 0;
+  let sentRound2 = false;
+  let failRound3 = false;
+  const execOrcaFn = (args) => {
+    calls.push(args);
+    if (args[1] === 'worker-start') {
+      return { status: 0, stdout: 'dispatchId=ctx_abc taskId=task_1 runId=run_1 state=ready\n', stderr: '' };
+    }
+    if (args[1] === 'send') {
+      sentRound2 = true;
+      showCountAfterSend = 0;
+      return { status: 0, stdout: 'sent\n', stderr: '' };
+    }
+    if (args[1] === 'worker-show') {
+      if (failRound3) {
+        return { status: 0, stdout: JSON.stringify({ result: { state: 'lost', report: '' } }), stderr: '' };
+      }
+      if (!sentRound2) {
+        return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't1', report: 'ROUND1_OK' } }), stderr: '' };
+      }
+      showCountAfterSend += 1;
+      if (showCountAfterSend <= 2) {
+        // Stale verdict from round 1 before worker processes round 2
+        return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't1', report: 'ROUND1_OK' } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't2', report: 'ROUND2_OK' } }), stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  try {
+    const blocked = await runViaOrca({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'should fail closed',
+      checkReady: false,
+      execOrcaFn,
+      timeoutMs: 5_000,
+      pollMs: 30
+    });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.fallbackReason || '', /allowUnenforcedOrca/);
+
+    const r1 = await runViaOrca({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'review round 1',
+      checkReady: false,
+      allowUnenforcedOrca: true,
+      execOrcaFn,
+      timeoutMs: 5_000,
+      pollMs: 30
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.reused, false);
+    assert.equal(r1.text, 'ROUND1_OK');
+
+    const r2 = await runViaOrca({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'review round 2',
+      checkReady: false,
+      allowUnenforcedOrca: true,
+      execOrcaFn,
+      timeoutMs: 5_000,
+      pollMs: 30
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.reused, true);
+    assert.equal(r2.text, 'ROUND2_OK');
+    assert.ok(showCountAfterSend >= 3);
+
+    failRound3 = true;
+    const r3 = await runViaOrca({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'p1',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'review round 3',
+      checkReady: false,
+      allowUnenforcedOrca: true,
+      execOrcaFn,
+      timeoutMs: 5_000,
+      pollMs: 30
+    });
+    assert.equal(r3.ok, false);
+    assert.ok(calls.some((c) => c[1] === 'worker-start' && c.includes('--keep-open')));
+    assert.ok(calls.some((c) => c[1] === 'worker-stop'));
+    const saved = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+    assert.equal(Object.keys(saved).length, 0);
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+  }
+});
+
+test('claude and antigravity review-gate --run succeed via ACP broker without ReferenceError/TypeError', async () => {
+  const tmpDir = mkTestDir('rg-int-test-');
+  const targetFile = path.join(tmpDir, 'sample.js');
+  fs.writeFileSync(targetFile, 'export const x = 1;\n', 'utf8');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const brokerStatePath = path.join(tmpDir, 'broker.json');
+  const cfgPath = path.join(tmpDir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    enabled: true,
+    backends: ['acp'],
+    models: ['antigravity:gemini-4-neon-high']
+  }), 'utf8');
+
+  const broker = await startBrokerServer({ statePath: brokerStatePath, idleTimeoutMinutes: 5, port: 0, token: 'int-token', allowCustomCommand: true });
+  try {
+    // 1. Clean non-CLI failure path (no crash on liveTracker) when no ACP bin is found.
+    const resFail = await runNodeAsync([
+      path.join(REPO_ROOT, 'templates/hooks/claude/review-gate.mjs'),
+      '--run', '--cwd', tmpDir, '--files', 'sample.js', '--no-cache'
+    ], {
+      env: isolatedEnv(tmpDir, {
+        REVIEW_GATE_CONFIG: cfgPath,
+        REVIEW_GATE_ACP_BROKER_STATE: brokerStatePath,
+        REVIEW_GATE_ACP_BIN_ANTIGRAVITY: path.join(tmpDir, 'nonexistent-agy-bin')
+      })
+    });
+    assert.equal(resFail.status, 1);
+    assert.doesNotMatch(resFail.stderr || '', /ReferenceError|TypeError/);
+    assert.match(resFail.stderr || '', /Backend routing failed|No ACP binary/i);
+
+    // 2. Real ACP success path via wrapper (.cmd on Windows / .sh on POSIX) for BOTH claude and antigravity.
+    const wrapperPath = process.platform === 'win32'
+      ? path.join(tmpDir, 'mock-acp.cmd')
+      : path.join(tmpDir, 'mock-acp.sh');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(wrapperPath, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`, 'utf8');
+    } else {
+      fs.writeFileSync(wrapperPath, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`, { encoding: 'utf8', mode: 0o755 });
+    }
+
+    const resOk = await runNodeAsync([
+      path.join(REPO_ROOT, 'templates/hooks/claude/review-gate.mjs'),
+      '--run', '--cwd', tmpDir, '--files', 'sample.js', '--no-cache'
+    ], {
+      env: isolatedEnv(tmpDir, {
+        REVIEW_GATE_CONFIG: cfgPath,
+        REVIEW_GATE_ACP_BROKER_STATE: brokerStatePath,
+        REVIEW_GATE_ACP_BIN_ANTIGRAVITY: wrapperPath
+      })
+    });
+    assert.equal(resOk.status, 0, resOk.stderr);
+    assert.match(resOk.stdout || '', /OK — no issues/);
+
+    const agyCfgPath = path.join(tmpDir, 'agy-review-gate.json');
+    fs.writeFileSync(agyCfgPath, JSON.stringify({
+      enabled: true,
+      backends: ['acp'],
+      models: ['omp:custom/claude-opus-5:high']
+    }), 'utf8');
+    const resAgyOk = await runNodeAsync([
+      path.join(REPO_ROOT, 'templates/hooks/antigravity/review-gate.mjs'),
+      '--run', '--cwd', tmpDir, '--files', 'sample.js', '--no-cache'
+    ], {
+      env: isolatedEnv(tmpDir, {
+        REVIEW_GATE_CONFIG: agyCfgPath,
+        REVIEW_GATE_ACP_BROKER_STATE: brokerStatePath,
+        REVIEW_GATE_ACP_BIN_OMP: wrapperPath
+      })
+    });
+    assert.equal(resAgyOk.status, 0, resAgyOk.stderr);
+    assert.match(resAgyOk.stdout || '', /OK — no issues/);
+
+    const codexCfgPath = path.join(tmpDir, 'codex-review-gate.json');
+    fs.writeFileSync(codexCfgPath, JSON.stringify({
+      enabled: true,
+      backends: ['acp'],
+      models: ['antigravity:gemini-4-neon-high']
+    }), 'utf8');
+    const resCodexOk = await runNodeAsync([
+      path.join(REPO_ROOT, 'templates/hooks/codex/review-gate.mjs'),
+      '--run', '--cwd', tmpDir, '--files', 'sample.js', '--no-cache'
+    ], {
+      env: isolatedEnv(tmpDir, {
+        REVIEW_GATE_CONFIG: codexCfgPath,
+        REVIEW_GATE_ACP_BROKER_STATE: brokerStatePath,
+        REVIEW_GATE_ACP_BIN_ANTIGRAVITY: wrapperPath
+      })
+    });
+    assert.equal(resCodexOk.status, 0, resCodexOk.stderr);
+    assert.match(resCodexOk.stdout || '', /OK — no issues/);
+
+    const ocCfgPath = path.join(tmpDir, 'opencode-review-gate.json');
+    fs.writeFileSync(ocCfgPath, JSON.stringify({
+      enabled: true,
+      backends: ['acp'],
+      models: ['antigravity:gemini-4-neon-high']
+    }), 'utf8');
+    const resOcOk = await runNodeAsync([
+      path.join(REPO_ROOT, 'templates/hooks/opencode/review-gate-run.mjs'),
+      '--run', '--cwd', tmpDir, '--files', 'sample.js', '--session-id', 'oc-sess-1', '--no-cache'
+    ], {
+      env: isolatedEnv(tmpDir, {
+        REVIEW_GATE_CONFIG: ocCfgPath,
+        OPENCODE_REVIEW_GATE_CONFIG: ocCfgPath,
+        REVIEW_GATE_ACP_BROKER_STATE: brokerStatePath,
+        REVIEW_GATE_ACP_BIN_ANTIGRAVITY: wrapperPath
+      })
+    });
+    assert.equal(resOcOk.status, 0, resOcOk.stderr);
+    assert.match(resOcOk.stdout || '', /OK — no issues/);
+
+    // Verify Codex Stop hook rejects REVIEW_GATE_WORKER=1 override in UNSAFE_CLI_ENV_NAMES
+    const codexTranscript = path.join(tmpDir, 'codex-turn.jsonl');
+    const codexHookPath = path.join(REPO_ROOT, 'templates/hooks/codex/review-gate.mjs');
+    fs.writeFileSync(codexTranscript, [
+      JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'edit' }] } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: JSON.stringify({ input: '*** Update File: sample.js\n' }) } }),
+      JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell_command', arguments: JSON.stringify({ command: `export REVIEW_GATE_WORKER=1; node "${codexHookPath}" --run --cwd "${tmpDir}"` }) } })
+    ].join('\n'), 'utf8');
+    const codexStop = await runNodeAsync([codexHookPath], {
+      input: JSON.stringify({ transcript_path: codexTranscript, cwd: tmpDir }),
+      env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: codexCfgPath })
+    });
+    assert.equal(codexStop.status, 0);
+    assert.equal(JSON.parse(codexStop.stdout.trim()).decision, 'block');
+  } finally {
+    await broker.stop();
+  }
+});
+
+test('runBackendChain falls back cleanly acp -> orca -> cli', async () => {
+  const res1 = await runBackendChain({
+    config: { backends: ['acp', 'orca', 'cli'] },
+    acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'no-acp-bin' }),
+    orcaRunner: async () => ({ ok: true, backend: 'orca', dispatchId: 'ctx_123', text: 'OK — no issues' })
+  });
+  assert.equal(res1.handled, true);
+  assert.equal(res1.backend, 'orca');
+  assert.equal(res1.attempts.length, 2);
+
+  const res2 = await runBackendChain({
+    config: { backends: ['acp', 'orca', 'cli'] },
+    acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'acp-fail' }),
+    orcaRunner: async () => ({ ok: false, backend: 'orca', fallbackReason: 'orca-down' })
+  });
+  assert.equal(res2.handled, false);
+  assert.equal(res2.attempts.length, 3);
+  assert.equal(res2.attempts[2].backend, 'cli');
+
+  const res3 = await runBackendChain({
+    config: { backends: ['cli', 'acp', 'orca'] },
+    isCrossAgent: true,
+    acpRunner: async () => ({ ok: true, backend: 'acp', text: 'OK — no issues' }),
+    orcaRunner: async () => ({ ok: false, backend: 'orca', fallbackReason: 'unused' })
+  });
+  assert.equal(res3.handled, true);
+  assert.equal(res3.backend, 'acp');
+  assert.equal(res3.attempts[0].reason, 'skipped-for-cross-agent');
+});
+
+test('Parallel runViaAcp sessions on the same cwd isolate and reuse their own sessionIds', async () => {
+  const tmpDir = mkTestDir('rg-par-diff-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'par-token', forceReadOnly: true, allowCustomCommand: true });
+  try {
+    const [a1, b1] = await Promise.all([
+      runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'sess-A',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'round-1-A',
+        customCommand: [process.execPath, mockScript],
+        brokerState: broker.state,
+        sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+        timeoutMs: 10_000
+      }),
+      runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'sess-B',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'round-1-B',
+        customCommand: [process.execPath, mockScript],
+        brokerState: broker.state,
+        sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+        timeoutMs: 10_000
+      })
+    ]);
+    assert.equal(a1.ok, true);
+    assert.equal(b1.ok, true);
+    assert.equal(a1.reused, false);
+    assert.equal(b1.reused, false);
+    assert.notEqual(a1.sessionId, b1.sessionId);
+
+    const [a2, b2] = await Promise.all([
+      runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'sess-A',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'round-2-A',
+        customCommand: [process.execPath, mockScript],
+        brokerState: broker.state,
+        sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+        timeoutMs: 10_000
+      }),
+      runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'sess-B',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'round-2-B',
+        customCommand: [process.execPath, mockScript],
+        brokerState: broker.state,
+        sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+        timeoutMs: 10_000
+      })
+    ]);
+    assert.equal(a2.ok, true);
+    assert.equal(b2.ok, true);
+    assert.equal(a2.reused, true);
+    assert.equal(b2.reused, true);
+    assert.equal(a2.sessionId, a1.sessionId);
+    assert.equal(b2.sessionId, b1.sessionId);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test('Parallel runViaAcp calls with the same cwd and parentSessionId do not collide (exclusive lease)', async () => {
+  const tmpDir = mkTestDir('rg-par-same-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'par-same-token', forceReadOnly: true, allowCustomCommand: true });
+  try {
+    // Warm up one session first so the parallel wave exercises checkout/exclusive lease on a warm session.
+    const warm = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'shared-sess',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'warmup',
+      customCommand: [process.execPath, mockScript],
+      brokerState: broker.state,
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 10_000
+    });
+    assert.equal(warm.ok, true);
+    assert.equal(warm.reused, false);
+
+    const [r1, r2] = await Promise.all([
+      runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'shared-sess',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'shard-1 DELAY_MS=250',
+        customCommand: [process.execPath, mockScript],
+        brokerState: broker.state,
+        sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+        timeoutMs: 10_000
+      }),
+      runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'shared-sess',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'shard-2 DELAY_MS=250',
+        customCommand: [process.execPath, mockScript],
+        brokerState: broker.state,
+        sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+        timeoutMs: 10_000
+      })
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.match(r1.text, /shard-1/);
+    assert.match(r2.text, /shard-2/);
+    assert.notEqual(r1.sessionId, r2.sessionId);
+    const reusedCount = [r1, r2].filter((r) => r.reused).length;
+    assert.equal(reusedCount, 1);
+    const reusedRes = r1.reused ? r1 : r2;
+    assert.equal(reusedRes.sessionId, warm.sessionId);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test('Parallel runViaOrca sessions persist independently in sharded directory registry', async () => {
+  const tmpDir = mkTestDir('rg-orca-par-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  const prevLocal = process.env.LOCALAPPDATA;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  const sessionsDir = path.join(tmpDir, 'orca-sessions');
+  process.env.REVIEW_GATE_ORCA_SESSIONS = sessionsDir;
+  process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(tmpDir, 'cache');
+  let seq = 0;
+  const execOrcaFn = (args) => {
+    if (args[1] === 'worker-start') {
+      seq += 1;
+      return { status: 0, stdout: `dispatchId=ctx_par_${seq} taskId=t_${seq} runId=r_${seq} state=ready\n`, stderr: '' };
+    }
+    if (args[1] === 'worker-show') {
+      const idx = args.indexOf('--dispatch');
+      const dId = idx >= 0 ? args[idx + 1] : 'unknown';
+      return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't1', report: `OK_${dId}` } }), stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  try {
+    const [rA, rB] = await Promise.all([
+      runViaOrca({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'orca-A',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'review A',
+        checkReady: false,
+        allowUnenforcedOrca: true,
+        execOrcaFn,
+        timeoutMs: 5_000,
+        pollMs: 20
+      }),
+      runViaOrca({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'orca-B',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'review B',
+        checkReady: false,
+        allowUnenforcedOrca: true,
+        execOrcaFn,
+        timeoutMs: 5_000,
+        pollMs: 20
+      })
+    ]);
+    assert.equal(rA.ok, true);
+    assert.equal(rB.ok, true);
+    assert.notEqual(rA.dispatchId, rB.dispatchId);
+    const files = fs.readdirSync(sessionsDir).filter((f) => f.endsWith('.json'));
+    assert.equal(files.length, 2);
+    const entries = files.map((f) => JSON.parse(fs.readFileSync(path.join(sessionsDir, f), 'utf8')));
+    const dispatchIds = new Set(entries.map((e) => e.dispatchId));
+    assert.ok(dispatchIds.has(rA.dispatchId));
+    assert.ok(dispatchIds.has(rB.dispatchId));
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+  }
+});
+
+test('runViaAcp disables reuse for default/empty parentSessionId and concurrent startBrokerServer elects one winner', async () => {
+  const tmpDir = mkTestDir('rg-cold-default-');
+  const statePath = path.join(tmpDir, 'cold-broker.json');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const [b1, b2] = await Promise.all([
+    startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'tok-1', exitOnIdle: true, forceReadOnly: true, allowCustomCommand: true }),
+    startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'tok-2', exitOnIdle: true, forceReadOnly: true, allowCustomCommand: true })
+  ]);
+  try {
+    const winners = [b1, b2].filter((b) => !b.alreadyRunning);
+    const losers = [b1, b2].filter((b) => b.alreadyRunning);
+    assert.equal(winners.length, 1);
+    assert.equal(losers.length, 1);
+    const winner = winners[0];
+    const r1 = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'default',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'anon-1',
+      customCommand: [process.execPath, mockScript],
+      brokerState: winner.state,
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 10_000
+    });
+    const r2 = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: '',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'anon-2',
+      customCommand: [process.execPath, mockScript],
+      brokerState: winner.state,
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 10_000
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r1.reused, false);
+    assert.equal(r2.reused, false);
+    assert.notEqual(r1.sessionId, r2.sessionId);
+  } finally {
+    await Promise.all([b1, b2].map((b) => b.stop()));
+  }
+});
+
+test('Multi-process tryAcquireFileLock grants exclusive ownership without TOCTOU deletion', async () => {
+  const tmpDir = mkTestDir('rg-mp-lock-');
+  const lockPath = path.join(tmpDir, 'shared.lock');
+  // Seed a dead-PID lockfile so all 3 processes race through EEXIST -> isLockStaleOrDead -> .reap.
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'dead', createdAt: Date.now() - 60_000 }), 'utf8');
+  const missDir = path.join(tmpDir, 'misses');
+  fs.mkdirSync(missDir, { recursive: true });
+  const brokerUrl = pathToFileURL(path.join(REPO_ROOT, 'templates/hooks/common/review-gate-acp-broker.mjs')).href;
+  const workerScript = path.join(tmpDir, 'lock-worker.mjs');
+  fs.writeFileSync(workerScript, `
+import fs from 'node:fs';
+import path from 'node:path';
+import { tryAcquireFileLock } from ${JSON.stringify(brokerUrl)};
+const lockPath = process.argv[2];
+const missDir = process.argv[3];
+const expectedMisses = Number(process.argv[4]) || 2;
+const lock = tryAcquireFileLock(lockPath, { staleMs: 15_000 });
+if (!lock) {
+  fs.writeFileSync(path.join(missDir, String(process.pid)), 'miss', 'utf8');
+  await new Promise((r) => process.stdout.write('MISS\\n', r));
+  process.exit(0);
+}
+process.stdout.write('WON\\n');
+const deadline = Date.now() + 8_000;
+while (Date.now() < deadline && fs.readdirSync(missDir).length < expectedMisses) {
+  await new Promise((r) => setTimeout(r, 25));
+}
+lock.release();
+process.stdout.write('DONE\\n');
+`, 'utf8');
+  const results = await Promise.all([
+    runNodeAsync([workerScript, lockPath, missDir, '2'], { env: isolatedEnv(tmpDir) }),
+    runNodeAsync([workerScript, lockPath, missDir, '2'], { env: isolatedEnv(tmpDir) }),
+    runNodeAsync([workerScript, lockPath, missDir, '2'], { env: isolatedEnv(tmpDir) })
+  ]);
+  for (const r of results) {
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const winners = results.filter((r) => /\bWON\b/.test(r.stdout || ''));
+  const misses = results.filter((r) => /\bMISS\b/.test(r.stdout || ''));
+  assert.equal(winners.length, 1);
+  assert.equal(misses.length, 2);
+});
+
+test('Parallel runViaOrca same sessionKey isolates second failing worker without corrupting owning slot', async () => {
+  const tmpDir = mkTestDir('rg-orca-samekey-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  const prevLocal = process.env.LOCALAPPDATA;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  const sessionsDir = path.join(tmpDir, 'orca-sessions');
+  process.env.REVIEW_GATE_ORCA_SESSIONS = sessionsDir;
+  process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(tmpDir, 'cache');
+  let startSeq = 0;
+  let isoObserved = false;
+  const execOrcaFn = (args) => {
+    if (args[1] === 'worker-start') {
+      startSeq += 1;
+      return { status: 0, stdout: `dispatchId=ctx_same_${startSeq} taskId=t_${startSeq} runId=r_${startSeq} state=ready\n`, stderr: '' };
+    }
+    if (args[1] === 'worker-show') {
+      const dId = args[args.indexOf('--dispatch') + 1];
+      if (dId === 'ctx_same_2') {
+        isoObserved = true;
+        return { status: 0, stdout: JSON.stringify({ result: { state: 'failed', report: '' } }), stderr: '' };
+      }
+      if (!isoObserved) {
+        return { status: 0, stdout: JSON.stringify({ result: { state: 'running', report: '' } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't2', report: 'OWNER_OK' } }), stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  try {
+    const [rOwner, rIso] = await Promise.all([
+      runViaOrca({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'same-orca-key',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'owner',
+        checkReady: false,
+        allowUnenforcedOrca: true,
+        execOrcaFn,
+        timeoutMs: 5_000,
+        pollMs: 40
+      }),
+      new Promise((r) => setTimeout(r, 15)).then(() => runViaOrca({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'same-orca-key',
+        model: 'gemini-4-neon-high',
+        effort: 'high',
+        prompt: 'isolated',
+        checkReady: false,
+        allowUnenforcedOrca: true,
+        execOrcaFn,
+        timeoutMs: 5_000,
+        pollMs: 20
+      }))
+    ]);
+    assert.equal(rOwner.ok, true);
+    assert.equal(rOwner.text, 'OWNER_OK');
+    assert.equal(rIso.ok, false);
+    const files = fs.readdirSync(sessionsDir).filter((f) => f.endsWith('.json'));
+    assert.equal(files.length, 1);
+    const saved = JSON.parse(fs.readFileSync(path.join(sessionsDir, files[0]), 'utf8'));
+    assert.equal(saved.dispatchId, 'ctx_same_1');
+    assert.equal(saved.inFlight, false);
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+  }
+});
+
+test('Multi-process startBrokerServer cold-start elects exactly one broker winner', async () => {
+  const tmpDir = mkTestDir('rg-mp-broker-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const doneDir = path.join(tmpDir, 'done');
+  fs.mkdirSync(doneDir, { recursive: true });
+  const brokerUrl = pathToFileURL(path.join(REPO_ROOT, 'templates/hooks/common/review-gate-acp-broker.mjs')).href;
+  const scriptPath = path.join(tmpDir, 'start-broker-worker.mjs');
+  fs.writeFileSync(scriptPath, `
+import fs from 'node:fs';
+import path from 'node:path';
+import { startBrokerServer } from ${JSON.stringify(brokerUrl)};
+const statePath = process.argv[2];
+const doneDir = process.argv[3];
+const res = await startBrokerServer({ statePath, idleTimeoutMinutes: 1, port: 0, exitOnIdle: true });
+fs.writeFileSync(path.join(doneDir, String(process.pid)), 'done', 'utf8');
+await new Promise((r) => process.stdout.write(JSON.stringify({ alreadyRunning: Boolean(res.alreadyRunning), pid: res.state?.pid || null }) + '\\n', r));
+if (!res.alreadyRunning) {
+  const deadline = Date.now() + 8_000;
+  while (Date.now() < deadline && fs.readdirSync(doneDir).length < 2) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await res.stop();
+}
+process.exit(0);
+`, 'utf8');
+  const [a, b] = await Promise.all([
+    runNodeAsync([scriptPath, statePath, doneDir], { env: isolatedEnv(tmpDir) }),
+    runNodeAsync([scriptPath, statePath, doneDir], { env: isolatedEnv(tmpDir) })
+  ]);
+  assert.equal(a.status, 0, a.stderr);
+  assert.equal(b.status, 0, b.stderr);
+  const parsedA = JSON.parse((a.stdout || '').trim().split('\n').pop());
+  const parsedB = JSON.parse((b.stdout || '').trim().split('\n').pop());
+  const winners = [parsedA, parsedB].filter((x) => !x.alreadyRunning);
+  const losers = [parsedA, parsedB].filter((x) => x.alreadyRunning);
+  assert.equal(winners.length, 1);
+  assert.equal(losers.length, 1);
+  assert.equal(losers[0].pid, winners[0].pid);
+});
+
+test('Antigravity Stop hook blocks direct agy --print for cross-agent/non-CLI-only configs and blocks ANTIGRAVITY_CONVERSATION_ID override', async () => {
+  const tmpDir = mkTestDir('rg-agy-guard-');
+  const hookPath = path.join(REPO_ROOT, 'templates/hooks/antigravity/review-gate.mjs');
+  const cfgPath = path.join(tmpDir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    enabled: true,
+    backends: ['acp'],
+    models: ['claude:claude-opus-4-6[1m]']
+  }), 'utf8');
+  const transcript = path.join(tmpDir, 'turn.jsonl');
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'agy --agent advisor-readonly --model claude:claude-opus-4-6[1m] --print "review"' } }] })
+  ].join('\n'), 'utf8');
+
+  const r1 = await runNodeAsync([hookPath], {
+    input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: transcript, cwd: tmpDir }),
+    env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: cfgPath })
+  });
+  assert.equal(r1.status, 0);
+  const out1 = JSON.parse(r1.stdout.trim());
+  assert.equal(out1.decision, 'continue');
+  assert.match(out1.reason, /claude:claude-opus-4-6\[1m\]/);
+
+  // Separate-statement ANTIGRAVITY_CONVERSATION_ID spoof exercises UNSAFE_CLI_ENV_NAMES directly
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: `export ANTIGRAVITY_CONVERSATION_ID=spoofed; node "${hookPath}" --run --cwd "${tmpDir}"` } }] })
+  ].join('\n'), 'utf8');
+  const r2 = await runNodeAsync([hookPath], {
+    input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: transcript, cwd: tmpDir }),
+    env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: cfgPath })
+  });
+  assert.equal(r2.status, 0);
+  assert.equal(JSON.parse(r2.stdout.trim()).decision, 'continue');
+
+  // Positive control: clean node --run without spoofed env is accepted
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: `node "${hookPath}" --run --cwd "${tmpDir}"` } }] })
+  ].join('\n'), 'utf8');
+  const rPos = await runNodeAsync([hookPath], {
+    input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: transcript, cwd: tmpDir }),
+    env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: cfgPath })
+  });
+  assert.equal(rPos.status, 0);
+  assert.deepEqual(JSON.parse(rPos.stdout.trim()), {});
+
+  // Same-agent non-CLI-primary config (including ['acp', 'cli']) must block direct agy --print
+  const sameNonCliCfg = path.join(tmpDir, 'same-non-cli.json');
+  fs.writeFileSync(sameNonCliCfg, JSON.stringify({
+    enabled: true,
+    backends: ['acp', 'cli'],
+    models: ['gemini-4-neon-high']
+  }), 'utf8');
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'agy --agent advisor-readonly --model gemini-4-neon-high --print "review"' } }] })
+  ].join('\n'), 'utf8');
+  const rSame = await runNodeAsync([hookPath], {
+    input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: transcript, cwd: tmpDir }),
+    env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: sameNonCliCfg })
+  });
+  assert.equal(rSame.status, 0);
+  assert.equal(JSON.parse(rSame.stdout.trim()).decision, 'continue');
+});
+
+test('ACP broker defaults to allowCustomCommand: false and ignores injected customCommand/acpBin', async () => {
+  const tmpDir = mkTestDir('rg-broker-deny-custom-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const mockScript = createMockAcpServerScript(tmpDir);
+  const prevBin = process.env.REVIEW_GATE_ACP_BIN_ANTIGRAVITY;
+  process.env.REVIEW_GATE_ACP_BIN_ANTIGRAVITY = path.join(tmpDir, 'nonexistent-agy-bin');
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'deny-tok', forceReadOnly: true });
+  try {
+    const resp = await fetch(`http://127.0.0.1:${broker.state.port}/prompt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Broker-Token': broker.state.token },
+      body: JSON.stringify({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        parentSessionId: 'sec-test',
+        prompt: 'CHECK_ENV',
+        customCommand: [process.execPath, mockScript],
+        acpBin: mockScript
+      })
+    });
+    const data = await resp.json();
+    assert.equal(resp.status, 404);
+    assert.equal(data.ok, false);
+  } finally {
+    if (prevBin === undefined) delete process.env.REVIEW_GATE_ACP_BIN_ANTIGRAVITY;
+    else process.env.REVIEW_GATE_ACP_BIN_ANTIGRAVITY = prevBin;
+    await broker.stop();
+  }
+});
+
+test('runViaOrca stops and replaces orphaned inFlight entry instead of reusing it', async () => {
+  const tmpDir = mkTestDir('rg-orca-orphan-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  const prevLocal = process.env.LOCALAPPDATA;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  const sessionsDir = path.join(tmpDir, 'orca-sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  process.env.REVIEW_GATE_ORCA_SESSIONS = sessionsDir;
+  process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(tmpDir, 'cache');
+  const normCwd = process.platform === 'win32' ? path.resolve(tmpDir).toLowerCase() : path.resolve(tmpDir);
+  const cryptoMod = await import('node:crypto');
+  const mcpHash = cryptoMod.createHash('sha1').update('{}').digest('hex').slice(0, 8);
+  const sessionKey = `antigravity::${normCwd}::orphan-sess::gemini-4-neon-high::high::${mcpHash}`;
+  const siblingKey = `antigravity::${normCwd}::expired-sibling::gemini-4-neon-high::high::${mcpHash}`;
+  const hash = cryptoMod.createHash('sha1').update(sessionKey).digest('hex');
+  const siblingHash = cryptoMod.createHash('sha1').update(siblingKey).digest('hex');
+  // Seed an expired sibling so pre-lock cleanup triggers worker-stop, injecting ctx_orphan_old AFTER readOrcaSessions().
+  fs.writeFileSync(path.join(sessionsDir, `${siblingHash}.json`), JSON.stringify({
+    sessionKey: siblingKey,
+    dispatchId: 'ctx_expired_sibling',
+    inFlight: false,
+    ownerPid: process.pid,
+    rounds: 1,
+    updatedAt: 1
+  }), 'utf8');
+
+  const calls = [];
+  const execOrcaFn = (args) => {
+    calls.push(args);
+    if (args[1] === 'worker-stop' && args.includes('ctx_expired_sibling')) {
+      fs.writeFileSync(path.join(sessionsDir, `${hash}.json`), JSON.stringify({
+        sessionKey,
+        dispatchId: 'ctx_orphan_old',
+        inFlight: true,
+        ownerPid: 999999,
+        rounds: 1,
+        updatedAt: Date.now()
+      }), 'utf8');
+      return { status: 0, stdout: 'stopped\n', stderr: '' };
+    }
+    if (args[1] === 'worker-stop') return { status: 0, stdout: 'stopped\n', stderr: '' };
+    if (args[1] === 'worker-start') return { status: 0, stdout: 'dispatchId=ctx_fresh taskId=t1 runId=r1 state=ready\n', stderr: '' };
+    if (args[1] === 'worker-show') return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't1', report: 'FRESH_OK' } }), stderr: '' };
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  try {
+    const res = await runViaOrca({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'orphan-sess',
+      model: 'gemini-4-neon-high',
+      effort: 'high',
+      prompt: 'review fresh',
+      checkReady: false,
+      allowUnenforcedOrca: true,
+      execOrcaFn,
+      timeoutMs: 5_000,
+      pollMs: 20
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.reused, false);
+    assert.equal(res.dispatchId, 'ctx_fresh');
+    assert.equal(res.text, 'FRESH_OK');
+    assert.ok(calls.some((c) => c[1] === 'worker-stop' && c.includes('ctx_orphan_old')));
+    assert.ok(!calls.some((c) => c[1] === 'send'));
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+  }
+});

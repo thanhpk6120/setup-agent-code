@@ -19,6 +19,16 @@ async function getAccel() {
   return _accelPromise;
 }
 
+const _BACKENDS_LOCAL = path.join(_SELF_DIR, 'review-gate-backends.mjs');
+const _BACKENDS_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-backends.mjs');
+let _backendsPromise = null;
+async function getBackends() {
+  if (!_backendsPromise) {
+    _backendsPromise = import(pathToFileURL(fs.existsSync(_BACKENDS_LOCAL) ? _BACKENDS_LOCAL : _BACKENDS_COMMON).href);
+  }
+  return _backendsPromise;
+}
+
 const DEFAULT_PARALLEL_CONFIG = Object.freeze({
   enabled: true,
   mode: 'auto',
@@ -37,7 +47,7 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
-const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
   ':(exclude)*package-lock.json', ':(exclude)*pnpm-lock.yaml', ':(exclude)*yarn.lock',
@@ -154,7 +164,7 @@ const SAFE_READONLY_ENV_PREFIX_RE = /^(?:LANG|LC_ALL|LC_CTYPE|NO_COLOR|TERM|TZ)=
 
 const NODE_BINS = new Set(['node', 'node.exe']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CODEX_HOME|REVIEW_GATE_CODEX_BIN|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CODEX_HOME|REVIEW_GATE_CODEX_BIN|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -206,7 +216,7 @@ function loadConfig() {
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG } };
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
     const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : DEFAULT_CONFIG.enabled;
     const parallel = normalizeParallelConfigLocal(parsed.parallel);
     let cooldownMinutes = DEFAULT_COOLDOWN_MINUTES;
@@ -235,9 +245,12 @@ function loadConfig() {
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
     const mcp = parsed.mcp !== undefined ? parsed.mcp : null;
     const sessionPersistence = parsed.sessionPersistence !== undefined ? parsed.sessionPersistence : 'none';
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence };
+    const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
+    const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' && !Array.isArray(parsed.sessionReuse) ? parsed.sessionReuse : null;
+    const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
   } catch {
-    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none' };
+    return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
   }
 }
 
@@ -832,6 +845,20 @@ function isCliReviewCall(call, expectedModel = null) {
   return ['posix', 'powershell'].every((mode) => checkStatements(splitShellStatements(cmdStr, mode, true), 0));
 }
 
+const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|omp|dsh|opencode):/i;
+function hasExplicitNonCliBackends(config) {
+  if (!Array.isArray(config?.backends)) return false;
+  return config.backends.some((b) => {
+    const v = String(b || '').trim().toLowerCase();
+    return v === 'acp' || v === 'orca';
+  });
+}
+function configRequiresCliReview(models, config = null) {
+  if (hasExplicitNonCliBackends(config)) return true;
+  const list = Array.isArray(models) ? models : [];
+  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(String(m || '').trim()));
+}
+
 function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let lastEditSeq = -1;
   let lastReviewSeq = -1;
@@ -839,6 +866,7 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   const editedPathsAfterReview = [];
   let hasUnreviewedUnknownEdit = false;
   const configModels = getConfigModels(config);
+  const requireCliOnly = configRequiresCliReview(configModels, config);
   const hasInherit = configModels.some((m) => m.toLowerCase() === 'inherit');
   const expectedModelsLower = hasInherit
     ? null
@@ -856,7 +884,7 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
           hasUnreviewedUnknownEdit = true;
         }
       }
-      if (REVIEW_TOOLS.has(call.name)) {
+      if (!requireCliOnly && REVIEW_TOOLS.has(call.name)) {
         const agentType = String(
           call.input?.agent_type || call.input?.subagent_type || call.input?.TypeName || ''
         ).trim().toLowerCase();
@@ -2064,14 +2092,16 @@ async function runCliReview(opts) {
       })
     : null;
   const scopeKey = accel.normalizeScopeKey(effectiveFiles, effectiveCwd);
-  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: 'codex' });
+  const parentSessionId = String(opts.sessionId || packetData?.sessionId || deriveSessionIdFromTranscript(effectiveTranscript) || 'default').trim() || 'default';
+  const ckptRunner = parentSessionId !== 'default' ? `codex:${parentSessionId}` : 'codex';
+  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: ckptRunner });
   const useCache = !opts.noCache && process.env.REVIEW_GATE_NO_CACHE !== '1' && process.env.REVIEW_GATE_NO_CACHE !== 'true';
   const forceFull = opts.full || process.env.REVIEW_GATE_FULL === '1' || process.env.REVIEW_GATE_FULL === 'true';
   const resetCkpt = opts.resetCheckpoint || process.env.REVIEW_GATE_RESET_CHECKPOINT === '1' || process.env.REVIEW_GATE_RESET_CHECKPOINT === 'true';
   const priorCkpt = accel.resolvePriorCheckpoint({
     cwd: effectiveCwd,
     gitRoot: changes.gitRoot,
-    runner: 'codex',
+    runner: ckptRunner,
     scopeKey,
     currentFiles: changes.changedFiles,
     useCache,
@@ -2207,6 +2237,9 @@ async function runCliReview(opts) {
   );
 
   const overallDeadline = runStartedAt + timeoutMs;
+  const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
   let activeModel = candidateModels[0];
   let res = null;
   let emptyOutput = true;
@@ -2214,13 +2247,102 @@ async function runCliReview(opts) {
 
   for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
     const remainingMs = overallDeadline - Date.now();
-    if (candIdx > 0 && remainingMs <= 5_000) {
+    if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
       process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
       break;
     }
-    const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
-    const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-    activeModel = candidateModels[candIdx];
+    let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+    let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+    const rawCandidateModel = candidateModels[candIdx];
+    const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'codex') : { targetAgent: 'codex', model: rawCandidateModel, effort: '', isCrossAgent: false };
+    activeModel = rawCandidateModel;
+
+    // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration (opt-in) -> CLI fallback.
+    if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
+      const effectiveBackendConfig = parentSessionId === 'default'
+        ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
+        : cfg;
+      const chainRes = await backendsMod.runBackendChain({
+        config: effectiveBackendConfig,
+        targetAgent: spec.targetAgent,
+        isCrossAgent: spec.isCrossAgent,
+        model: spec.model,
+        effort: spec.effort || '',
+        cwd: effectiveCwd,
+        parentSessionId,
+        prompt,
+        timeoutMs: passTimeoutMs,
+        mcpPolicy: effMcp
+      });
+      if (chainRes.handled && String(chainRes.text || '').trim()) {
+        const outText = String(chainRes.text).trim();
+        const verdict = summarizeReviewVerdict(outText);
+        accel.clearModelCooldown('codex', activeModel);
+        const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
+        if (useCache && !hasUnreadableSnapshot) {
+          accel.saveCheckpoint(ckptPath, {
+            status: 'done',
+            headCommit: changes.headCommit,
+            model: activeModel,
+            round: incrementalPlan.round,
+            verdict,
+            findings: outText.slice(0, 12_000),
+            sessionId: '',
+            backend: chainRes.backend,
+            backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
+            files: currentSnapshots
+          });
+        }
+        writePendingReviewReport({
+          cwd: effectiveCwd,
+          gitRoot: changes.gitRoot,
+          sessionId: parentSessionId === 'default' ? '' : parentSessionId,
+          model: activeModel,
+          durationSec: Math.round((Date.now() - runStartedAt) / 1000),
+          status: 'done',
+          verdict,
+          text: outText
+        });
+        process.stdout.write(`${outText}\n`);
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
+          process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+        }
+        process.exitCode = 0;
+        return;
+      }
+      const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+      if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
+        const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        const cls = accel.classifyModelFailure(res);
+        if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+          accel.markModelCooldown('codex', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
+        }
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
+        }
+        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+        continue;
+      }
+      const cliRemainingMs = overallDeadline - Date.now();
+      if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
+        }
+        break;
+      }
+      passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
+      passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      if (!quiet && detail) {
+        process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
+      }
+    }
     const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, timeoutOverrideMs = 0 } = {}) => {
       const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
       const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
@@ -2238,7 +2360,8 @@ async function runCliReview(opts) {
           if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
             codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
           }
-          if (activeModel !== 'inherit') codexArgs.push('--model', activeModel);
+          const cliModel = String(activeModel || '').replace(/^(?:codex(?:-cli)?):/i, '').trim();
+          if (cliModel && cliModel.toLowerCase() !== 'inherit') codexArgs.push('--model', cliModel);
           codexArgs.push('-');
         } else {
           codexArgs = [
@@ -2254,7 +2377,8 @@ async function runCliReview(opts) {
           if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
             codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
           }
-          if (activeModel !== 'inherit') codexArgs.push('--model', activeModel);
+          const cliModel = String(activeModel || '').replace(/^(?:codex(?:-cli)?):/i, '').trim();
+          if (cliModel && cliModel.toLowerCase() !== 'inherit') codexArgs.push('--model', cliModel);
           codexArgs.push('-');
         }
         return spawnCodexReview(buildCliLaunch(target, codexArgs), {
@@ -3015,11 +3139,13 @@ function writePendingReviewReport({ cwd = '', gitRoot = '', sessionId = '', mode
     text: rawTrimmed.slice(0, MAX_REPORT_TEXT_CHARS)
   };
   const seenKeys = new Set();
+  const sidTrim = String(sessionId || '').trim();
+  const sidSuffix = sidTrim ? `-${crypto.createHash('sha1').update(sidTrim).digest('hex').slice(0, 12)}` : '';
   for (const dir of [cwd, gitRoot]) {
     const key = computeLiveWorkspaceKey(dir);
     if (!key || seenKeys.has(key)) continue;
     seenKeys.add(key);
-    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
+    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}${sidSuffix}.json`);
     let reports = [];
     try {
       if (isOwnedRegularFile(reportPath)) {
@@ -3050,11 +3176,15 @@ function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matc
   let chosenScore = -1;
   const candidateFiles = [];
   const seenKeys = new Set();
+  const sidSuffix = normSession ? `-${crypto.createHash('sha1').update(normSession).digest('hex').slice(0, 12)}` : '';
   for (const dir of dirs) {
     const key = computeLiveWorkspaceKey(dir);
     if (!key || seenKeys.has(key)) continue;
     seenKeys.add(key);
-    const reportPath = path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`);
+    const pathsToRead = sidSuffix
+      ? [path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}${sidSuffix}.json`), path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`)]
+      : [path.join(os.tmpdir(), `${REPORT_FILE_PREFIX}-${key}.json`)];
+    for (const reportPath of pathsToRead) {
     candidateFiles.push(reportPath);
     try {
       if (!isOwnedRegularFile(reportPath)) continue;
@@ -3078,6 +3208,7 @@ function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matc
         }
       }
     } catch {}
+    }
   }
   if (chosen) {
     for (const reportPath of candidateFiles) {
@@ -3409,7 +3540,8 @@ async function main() {
       const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'codex');
       const activePrimary = modelPlan.candidates[0] || config.model;
-      const useCliPacket = activePrimary !== 'inherit' || modelPlan.candidates.length > 1;
+      const requireCliOnly = configRequiresCliReview(getConfigModels(config), config);
+      const useCliPacket = requireCliOnly || activePrimary !== 'inherit' || modelPlan.candidates.length > 1;
       const stopSessionId = resolvePayloadSessionId(payload, transcriptPath);
       const packetPath = !useCliPacket
         ? null
@@ -3461,11 +3593,14 @@ async function main() {
       const mcpStopRule = effMcpMode !== 'off'
         ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'
         : '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff` và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP/web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;';
+      const dispatchInstruction = requireCliOnly
+        ? `Hãy chạy \`${cliHint}\` (${modelHint}, có thể đổi qua \`/advisor\`, timeout 30 phút / \`1800s\`, stream heartbeat/thinking ra \`stderr\`) — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
+        : `Hãy gọi \`spawn_agent\` (chế độ chỉ đọc \`advisor-readonly\` hoặc \`explorer\`, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelSpawnHint} — hoặc chạy \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat/thinking ra \`stderr\`) — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`;
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [
           `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
-          `Hãy gọi \`spawn_agent\` (chế độ chỉ đọc \`advisor-readonly\` hoặc \`explorer\`, ${modelHint}, có thể đổi qua \`/advisor\`)${parallelSpawnHint} — hoặc chạy \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat/thinking ra \`stderr\`) — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`,
+          dispatchInstruction,
           mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
           '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',

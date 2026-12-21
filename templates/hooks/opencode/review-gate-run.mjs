@@ -12,6 +12,15 @@ const _SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
 const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
 const accel = await import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
+const _BACKENDS_LOCAL = path.join(_SELF_DIR, 'review-gate-backends.mjs');
+const _BACKENDS_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-backends.mjs');
+let _backendsPromise = null;
+async function getBackends() {
+  if (!_backendsPromise) {
+    _backendsPromise = import(pathToFileURL(fs.existsSync(_BACKENDS_LOCAL) ? _BACKENDS_LOCAL : _BACKENDS_COMMON).href);
+  }
+  return _backendsPromise;
+}
 
 const DEFAULT_CONFIG = {
   enabled: true,
@@ -22,7 +31,7 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
-const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$/;
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
   ':(exclude)*package-lock.json', ':(exclude)*pnpm-lock.yaml', ':(exclude)*yarn.lock',
@@ -47,7 +56,7 @@ const DEFAULT_HEARTBEAT_MS = 15_000;
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
   '--run', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files', '--max-inline-chars',
-  '--transcript', '--task', '--task-file', '--packet',
+  '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
 
@@ -106,6 +115,7 @@ function parseCliArgs(argv) {
     cwd: process.cwd(),
     maxInlineChars: 0,
     transcript: '',
+    sessionId: '',
     task: '',
     taskFile: '',
     packet: '',
@@ -136,6 +146,10 @@ function parseCliArgs(argv) {
     else if (a === '--cwd') { const { value, nextIdx } = consumeValue(i); if (value !== null && value.trim()) { out.hasCwdFlag = true; out.cwd = value.trim(); } i = nextIdx; }
     else if (a.startsWith('--transcript=')) out.transcript = a.slice('--transcript='.length);
     else if (a === '--transcript') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.transcript = value; i = nextIdx; }
+    else if (a.startsWith('--session=')) out.sessionId = a.slice('--session='.length).trim();
+    else if (a === '--session') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.sessionId = value.trim(); i = nextIdx; }
+    else if (a.startsWith('--session-id=')) out.sessionId = a.slice('--session-id='.length).trim();
+    else if (a === '--session-id') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.sessionId = value.trim(); i = nextIdx; }
     else if (a.startsWith('--task=')) out.task = a.slice('--task='.length);
     else if (a === '--task') { const { value, nextIdx } = consumeValue(i); if (value !== null) out.task = value; i = nextIdx; }
     else if (a.startsWith('--task-file=')) {
@@ -420,6 +434,7 @@ function loadReviewPacket(packetPath) {
       data: {
         cwd: typeof parsed.cwd === 'string' ? parsed.cwd.trim() : '',
         transcriptPath: typeof parsed.transcriptPath === 'string' ? parsed.transcriptPath.trim() : '',
+        sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId.trim() : '',
         files: Array.isArray(parsed.files) ? parsed.files.filter((f) => typeof f === 'string' && f.trim()) : [],
         userRequest: typeof parsed.userRequest === 'string' ? parsed.userRequest : '',
         task: typeof parsed.task === 'string' ? parsed.task : '',
@@ -1477,14 +1492,16 @@ async function runCliReview(opts) {
       })
     : null;
   const scopeKey = accel.normalizeScopeKey(effectiveFiles, effectiveCwd);
-  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: 'opencode' });
+  const parentSessionId = String(opts.sessionId || packetData?.sessionId || 'default').trim() || 'default';
+  const ckptRunner = parentSessionId !== 'default' ? `opencode:${parentSessionId}` : 'opencode';
+  const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: ckptRunner });
   const useCache = !opts.noCache && process.env.REVIEW_GATE_NO_CACHE !== '1' && process.env.REVIEW_GATE_NO_CACHE !== 'true';
   const forceFull = opts.full || process.env.REVIEW_GATE_FULL === '1' || process.env.REVIEW_GATE_FULL === 'true';
   const resetCkpt = opts.resetCheckpoint || process.env.REVIEW_GATE_RESET_CHECKPOINT === '1' || process.env.REVIEW_GATE_RESET_CHECKPOINT === 'true';
   const priorCkpt = accel.resolvePriorCheckpoint({
     cwd: effectiveCwd,
     gitRoot: changes.gitRoot,
-    runner: 'opencode',
+    runner: ckptRunner,
     scopeKey,
     currentFiles: changes.changedFiles,
     useCache,
@@ -1849,6 +1866,9 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
   );
 
   const overallDeadline = Date.now() + timeoutMs;
+  const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
   let activeModel = candidateModels[0];
   let res = null;
   let emptyOutput = true;
@@ -1856,13 +1876,93 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
 
   for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
     const remainingMs = overallDeadline - Date.now();
-    if (candIdx > 0 && remainingMs <= 5_000) {
+    if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
       process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
       break;
     }
-    const passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(5_000, Math.min(timeoutMs, remainingMs));
-    const passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-    activeModel = candidateModels[candIdx];
+    let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+    let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+    const rawCandidateModel = candidateModels[candIdx];
+    const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'opencode') : { targetAgent: 'opencode', model: rawCandidateModel, effort: '', isCrossAgent: false };
+    activeModel = rawCandidateModel;
+
+    // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration (opt-in) -> CLI fallback.
+    if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
+      const effectiveBackendConfig = parentSessionId === 'default'
+        ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
+        : cfg;
+      const chainRes = await backendsMod.runBackendChain({
+        config: effectiveBackendConfig,
+        targetAgent: spec.targetAgent,
+        isCrossAgent: spec.isCrossAgent,
+        model: spec.model,
+        effort: spec.effort || '',
+        cwd: effectiveCwd,
+        parentSessionId,
+        prompt,
+        timeoutMs: passTimeoutMs,
+        agentName: spec.isCrossAgent ? undefined : agentName,
+        mcpPolicy: effMcp
+      });
+      if (chainRes.handled && String(chainRes.text || '').trim()) {
+        const outText = String(chainRes.text).trim();
+        const verdict = summarizeReviewVerdict(outText);
+        accel.clearModelCooldown('opencode', activeModel);
+        const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
+        if (useCache && !hasUnreadableSnapshot) {
+          accel.saveCheckpoint(ckptPath, {
+            status: 'done',
+            headCommit: changes.headCommit,
+            model: activeModel,
+            round: incrementalPlan.round,
+            verdict,
+            findings: outText.slice(0, 12_000),
+            sessionId: '',
+            backend: chainRes.backend,
+            backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
+            files: currentSnapshots
+          });
+        }
+        process.stdout.write(`${outText}\n`);
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
+          process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+        }
+        process.exitCode = 0;
+        return;
+      }
+      const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+      if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
+        const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        const cls = accel.classifyModelFailure(res);
+        if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+          accel.markModelCooldown('opencode', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
+        }
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
+        }
+        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+        continue;
+      }
+      const cliRemainingMs = overallDeadline - Date.now();
+      if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
+        }
+        break;
+      }
+      passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
+      passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      if (!quiet && detail) {
+        process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
+      }
+    }
     const runSingleOpenCodePass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
       const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
       const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
@@ -1875,7 +1975,8 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         ];
         if (sid) ocArgs.push('--session', sid);
         else if (effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) ocArgs.push('--archived');
-        if (activeModel !== 'inherit') ocArgs.push('--model', activeModel);
+        const cliModel = String(activeModel || '').replace(/^opencode:/i, '').trim();
+        if (cliModel && cliModel.toLowerCase() !== 'inherit') ocArgs.push('--model', cliModel);
         return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
           cwd: effectiveCwd,
           input: passPrompt,

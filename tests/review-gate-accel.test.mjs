@@ -1209,8 +1209,23 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
       cooldownMinutes: DEFAULT_COOLDOWN_MINUTES,
       parallel: { ...DEFAULT_PARALLEL_CONFIG },
       mcp: { mode: DEFAULT_MCP_CONFIG.mode, allowServers: [], denyServers: [...DEFAULT_MCP_DENY_SERVERS] },
-      sessionPersistence: DEFAULT_SESSION_PERSISTENCE
+      sessionPersistence: DEFAULT_SESSION_PERSISTENCE,
+      backends: null,
+      sessionReuse: null,
+      allowUnenforcedOrca: false
     });
+    const withBackends = normalizeReviewGateConfig({
+      enabled: true,
+      model: 'claude-sonnet-4-6',
+      backends: ['acp', 'cli'],
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 15 },
+      allowUnenforcedOrca: true
+    });
+    assert.deepEqual(withBackends.backends, ['acp', 'cli']);
+    assert.deepEqual(withBackends.sessionReuse, { enabled: true, maxRounds: 4, idleTimeoutMinutes: 15 });
+    assert.equal(withBackends.allowUnenforcedOrca, true);
+    const badReuse = normalizeReviewGateConfig({ enabled: true, sessionReuse: ['not-an-object'] });
+    assert.equal(badReuse.sessionReuse, null);
     const multi = normalizeReviewGateConfig({
       enabled: true,
       models: ['model-a', 'model-b', 'MODEL-A', '  ', 'model-c'],
@@ -2010,7 +2025,8 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
       { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: claudeProdCfg, REVIEW_GATE_CLAUDE_BIN: claudeProdBin }) }
     );
     assert.equal(claudeSessRun.status, 0, claudeSessRun.stderr);
-    const claudeReportData = JSON.parse(fs.readFileSync(path.join(prodTmp, `claude-review-gate-report-${repoKey}.json`), 'utf8'));
+    const sidHash = (s) => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, 12);
+    const claudeReportData = JSON.parse(fs.readFileSync(path.join(prodTmp, `claude-review-gate-report-${repoKey}-${sidHash('claude-sess-42')}.json`), 'utf8'));
     assert.ok((claudeReportData.reports || []).some((r) => r?.sessionId === 'claude-sess-42'), 'Claude --session must persist sessionId in pending report');
 
     // Codex producer: --session, rollout trailing-UUID vs generic transcript, and --post-tool isolation
@@ -2034,9 +2050,10 @@ test('Multi-model fallback & 30-minute cooldown engine works across unit helpers
       { encoding: 'utf8', timeout: 20_000, env: prodEnv({ REVIEW_GATE_CONFIG: codexProdCfg, REVIEW_GATE_CODEX_BIN: codexProdBin }) }
     );
     assert.equal(codexSessRun.status, 0, codexSessRun.stderr);
-    const codexReportData = JSON.parse(fs.readFileSync(path.join(prodTmp, `codex-review-gate-report-${repoKey}.json`), 'utf8'));
-    assert.ok((codexReportData.reports || []).some((r) => r?.sessionId === codexUuid), 'Codex rollout transcript must derive trailing UUID');
-    assert.ok((codexReportData.reports || []).some((r) => r?.sessionId === 'codex-sess-99'), 'Codex --session must persist sessionId');
+    const codexRolloutData = JSON.parse(fs.readFileSync(path.join(prodTmp, `codex-review-gate-report-${repoKey}-${sidHash(codexUuid)}.json`), 'utf8'));
+    const codexSessData = JSON.parse(fs.readFileSync(path.join(prodTmp, `codex-review-gate-report-${repoKey}-${sidHash('codex-sess-99')}.json`), 'utf8'));
+    assert.ok((codexRolloutData.reports || []).some((r) => r?.sessionId === codexUuid), 'Codex rollout transcript must derive trailing UUID');
+    assert.ok((codexSessData.reports || []).some((r) => r?.sessionId === 'codex-sess-99'), 'Codex --session must persist sessionId');
     // Unidentified Codex --post-tool (empty session_id, empty output) must NOT consume session-scoped reports
     const codexPostEmpty = spawnSync(process.execPath, [CODEX_HOOK, '--post-tool'], {
       encoding: 'utf8',
