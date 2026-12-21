@@ -1,5 +1,5 @@
 {
-  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis. mcp.mode='readonly' enables read-only MCP tools; sessionPersistence='none' passes --archived so /resume stays uncluttered.",
+  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Optionally add backends=['acp','cli'] to route same-agent reviews via persistent ACP (cross-agent <agent>:<model> uses ['acp','cli'] automatically; maxRounds=20). orca is opt-in and requires allowUnenforcedOrca=true. Parallel mode runs multi-worker reviews with fail-closed synthesis. mcp.mode='readonly' enables read-only MCP tools; sessionPersistence='none' passes --archived so /resume stays uncluttered.",
   "enabled": true,
   "models": [
     "inherit"
@@ -14,6 +14,11 @@
     ]
   },
   "sessionPersistence": "none",
+  "sessionReuse": {
+    "enabled": true,
+    "maxRounds": 20,
+    "idleTimeoutMinutes": 20
+  },
   "parallel": {
     "enabled": true,
     "mode": "auto",
