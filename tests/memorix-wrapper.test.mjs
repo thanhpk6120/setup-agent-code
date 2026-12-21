@@ -113,6 +113,50 @@ test('memorix-mcp-wrapper bridges stdio to HTTP when server is reachable (JSON, 
   }
 });
 
+test('memorix-mcp-wrapper sends DELETE /mcp with Mcp-Session-Id on stdin close to release the HTTP session', async () => {
+  const deletes = [];
+  const srv = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      if (req.method === 'DELETE') {
+        deletes.push({ sid: req.headers['mcp-session-id'], root: req.headers['mcp-project-root'] });
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const msg = JSON.parse(raw);
+      if (msg.method === 'initialize') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sid-close' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18' } }));
+        return;
+      }
+      res.writeHead(202);
+      res.end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const exitCode = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [WRAPPER], {
+        env: cleanWrapperEnv({ MEMORIX_HTTP_URL: `http://127.0.0.1:${srv.address().port}/mcp`, MEMORIX_PREFER_HTTP: '1' }),
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      const timer = setTimeout(() => { child.kill(); reject(new Error('wrapper hung after stdin close')); }, 5000);
+      child.stdout.once('data', () => child.stdin.end());
+      child.on('exit', (code) => { clearTimeout(timer); resolve(code); });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }) + '\n');
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(deletes.length, 1);
+    assert.equal(deletes[0].sid, 'sid-close');
+    assert.ok(deletes[0].root);
+  } finally {
+    srv.closeAllConnections?.();
+    srv.close();
+  }
+});
+
 test('memorix-mcp-wrapper falls back to stdio binary when HTTP port is unreachable', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-fb-'));
   const fakeBin = path.join(dir, process.platform === 'win32' ? 'fake-memorix.cmd' : 'fake-memorix.sh');
@@ -705,6 +749,11 @@ test('memorix-mcp-wrapper aborts open SSE stream cleanly on stdin close and avoi
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => {
+      if (req.method === 'DELETE') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       JSON.parse(raw);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': 'sse-hang' });
       res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { progress: 1 } })}\n\n`);

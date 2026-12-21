@@ -43,6 +43,7 @@ test('memorix templates contain no real OpenRouter secrets and use resilient fas
   const ensureSrc = fs.readFileSync(path.join(ROOT, 'templates/memorix/ensure-serve-http.mjs'), 'utf8');
   assert.match(ensureSrc, /MEMORIX_ORAMA_HYDRATION_THRESHOLD/);
   assert.match(ensureSrc, /MEMORIX_FASTEMBED_CACHE_DIR/);
+  assert.match(ensureSrc, /MEMORIX_MAX_HTTP_SESSIONS: process\.env\.MEMORIX_MAX_HTTP_SESSIONS \|\| '512'/);
 
   const wrapperSrc = fs.readFileSync(path.join(ROOT, 'templates/hooks/memorix-mcp-wrapper.mjs'), 'utf8');
   assert.match(wrapperSrc, /MEMORIX_ORAMA_HYDRATION_THRESHOLD/);

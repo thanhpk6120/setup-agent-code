@@ -200,7 +200,8 @@ async function main() {
   const childEnv = {
     ...envWithNodeBinFirst(nodeBin),
     MEMORIX_ORAMA_HYDRATION_THRESHOLD: process.env.MEMORIX_ORAMA_HYDRATION_THRESHOLD || '1',
-    MEMORIX_FASTEMBED_CACHE_DIR: process.env.MEMORIX_FASTEMBED_CACHE_DIR || path.join(homeDir, '.memorix', 'models')
+    MEMORIX_FASTEMBED_CACHE_DIR: process.env.MEMORIX_FASTEMBED_CACHE_DIR || path.join(homeDir, '.memorix', 'models'),
+    MEMORIX_MAX_HTTP_SESSIONS: process.env.MEMORIX_MAX_HTTP_SESSIONS || '512'
   };
   const workDir = resolveStartWorkDir(homeDir);
 

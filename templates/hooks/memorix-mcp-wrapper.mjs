@@ -477,6 +477,22 @@ async function runHttpBridge(httpUrl) {
     return headers;
   };
 
+  // Explicitly terminate the HTTP MCP session so serve-http does not leak it until
+  // its 12h idle GC (the wrapper never opens the SSE GET stream that arms disconnect cleanup).
+  const closeHttpSession = async () => {
+    const sid = sessionId;
+    if (!sid) return;
+    sessionId = '';
+    try {
+      const res = await fetch(httpUrl, {
+        method: 'DELETE',
+        headers: buildHeaders({}, sid),
+        signal: AbortSignal.timeout(2000)
+      });
+      try { await res.body?.cancel?.(); } catch {}
+    } catch {}
+  };
+
   const fetchWithTimeout = async (msg, rawBody, sidOverride = sessionId, hdrOpts = undefined) => {
     const effectiveTimeoutMs = timeoutForMsg(msg);
     const attemptAc = new AbortController();
@@ -994,7 +1010,10 @@ async function runHttpBridge(httpUrl) {
   await new Promise((resolve) => {
     rl.once('close', () => {
       ac.abort();
-      Promise.allSettled([...inFlight]).finally(resolve);
+      Promise.allSettled([...inFlight]).finally(async () => {
+        await closeHttpSession();
+        resolve();
+      });
     });
   });
 }

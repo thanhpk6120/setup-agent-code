@@ -207,17 +207,25 @@ agy-byom import-config --file config-export.json --mode merge --sync
 | **Antigravity App / IDE** | Chạy `agy-byom sync-antigravity` (trên `agy` CLI `1.6.1+` cần xóa lại block `customModelsConfig` trong `~/.gemini/antigravity-cli/settings.json` sau đó) rồi **thoát hoàn toàn** Antigravity và mở lại |
 | **Antigravity CLI (`agy`)** | `agy` CLI `1.6.1+` tự nạp model `byom/<model>-<effort>` qua gateway khi đặt đủ 4 biến môi trường (xem bên dưới) rồi kiểm tra bằng `agy models` |
 
-> **Chạy `agy` CLI với model `agy-byom` trên Windows (nếu `agy-byom agy` không tìm thấy `agy` trong PATH):**
-> Đặt đủ 4 biến môi trường như trong `%APPDATA%\agy-byom\launch-antigravity.cmd`:
+> **Chạy `agy` CLI với model `agy-byom` trên Windows (PATH & đủ 4 biến môi trường):**
+> `agy` cần `%LOCALAPPDATA%\agy\bin` trong `PATH` (hoặc `%USERPROFILE%\.gemini\bin\agy.exe`) và đủ 4 biến môi trường như trong `%APPDATA%\agy-byom\launch-antigravity.cmd`:
 > ```powershell
+> $env:Path = "$env:LOCALAPPDATA\agy\bin;$env:Path"
 > $env:CLOUD_CODE_URL = "http://127.0.0.1:24180"
 > $env:GOOGLE_GEMINI_BASE_URL = "http://127.0.0.1:24180"
 > $env:AICODE_ENDPOINT_URL = "http://127.0.0.1:24180"
 > $env:GEMINI_API_KEY = "agy-byom-local"
 >
-> agy models
+> agy models      # thiếu env: 23 native; đủ env + gateway bật: 47 (23 native + 24 byom/*)
 > agy --model byom/claude-sonnet-5-high --print="Hello"
 > ```
+> Có thể dùng wrapper `agy-byom agy` thay cho khối export trên, nhưng wrapper vẫn cần `agy.exe` tìm thấy trong `PATH` hoặc `~/.gemini/bin`.
+>
+> **Shell/terminal đang giữ môi trường cũ (Orca, terminal mở trước khi cài `agy`/`agy-byom`):**
+> - **Chẩn đoán nhanh bằng `agy models`:** thiếu 4 biến env → chỉ 23 model native (picker TUI `/model` chỉ có 7 họ Gemini Neon/Carbon/Helium/Hydrogen + Orchestrator + Claude Opus 5.5 + Claude Sonnet 5.5) trong khi Antigravity App vẫn thấy model BYOM nhờ `customModelsConfig`; đủ env nhưng gateway tắt → `agy models` báo timeout (không fallback về 23 native); đủ env + gateway bật → 47 model (23 native + 24 `byom/<model>-<effort>`, 6 model × 4 mức `low/medium/high/xhigh`).
+> - **Orca:** thoát UI/restart Orca **không** khởi động lại daemon nền (`Orca.exe` + `orca-terminal-host.exe`); pane mới vẫn là con của `orca-terminal-host.exe` cũ nên giữ nguyên env block trước khi cài `agy`, thiếu cả 4 biến lẫn `%LOCALAPPDATA%\agy\bin` trong `PATH` (khi đó `agy-byom agy` báo `exec: "agy": executable file not found in %PATH%`). Kiểm tra tiến trình: `Get-CimInstance Win32_Process | Where-Object Name -match 'Orca|terminal-host' | Select ProcessId,Name,CreationDate`.
+> - **Sửa ngay trong pane đó:** export 4 biến như khối trên rồi gọi `agy` (hoặc full path `& "$env:LOCALAPPDATA\agy\bin\agy.exe"` nếu `PATH` chưa có); muốn dùng wrapper thì thêm `$env:Path = "$env:LOCALAPPDATA\agy\bin;$env:Path"` trước `agy-byom agy`.
+> - **Sửa bền:** thêm khối `$env:Path` + 4 biến vào `$PROFILE.CurrentUserAllHosts` (`Documents\PowerShell\profile.ps1`; pwsh của Orca không chạy với `-NoProfile`), hoặc thoát hẳn Orca rồi kill cả cây daemon (`Get-Process Orca,orca-terminal-host -ErrorAction SilentlyContinue | Stop-Process -Force`) trước khi mở lại. Sau khi sửa, xác nhận `agy models` ra 47 và `/model` có thêm 6 họ BYOM.
 >
 > **Dùng model `agy-byom` cho `/advisor` / `review-gate`:**
 > `review-gate.mjs` giữ nguyên các biến môi trường của phiên cha (`buildIsolatedAgyChildEnv` chỉ loại bỏ `ANTIGRAVITY_LS_ADDRESS` và `ANTIGRAVITY_CSRF_TOKEN`). Vì `/advisor` ghi đè cấu hình toàn cục (`~/.gemini/antigravity-cli/review-gate.json`) còn model `byom/*` chỉ chạy được khi gateway đang bật và phiên hiện tại đã đặt đủ 4 biến môi trường trên, **luôn kèm fallback** để các phiên `agy` bình thường không bị gãy:
@@ -294,7 +302,9 @@ Kết quả đạt chuẩn là `STATUS=200` và `HAS_FUNCTION_CALL=True` (có `"
 | `[Gateway] ✗ Offline at http://127.0.0.1:24180` | Tiến trình gateway chưa chạy hoặc bị tắt theo shell tạm | Click đúp `agy-byom.vbs` trong Startup folder, hoặc chạy `agy-byom serve` trong terminal riêng / `agy-byom fix` |
 | `insecure http:// rejected for "<IP>"` | Dùng `http://` với private LAN IP nhưng chưa opt-in | Đặt `"allowInsecureLan": true` trong object **`"server"`** của `%APPDATA%\agy-byom\config.json` (không đặt trong object provider) |
 | `[User environment] ✗ CLOUD_CODE_URL is not set` | Chưa đồng bộ biến môi trường cho Antigravity mở từ Start Menu | Chạy `agy-byom sync-antigravity` rồi khởi động lại Antigravity |
-| Model không hiện trong model picker | Chưa restart hoàn toàn Antigravity sau khi sync, hoặc chạy `agy` trực tiếp không qua gateway | Thoát hẳn Antigravity (cả tray icon nếu có) rồi mở lại; với CLI hãy dùng `agy-byom agy` |
+| Model không hiện trong model picker | Chưa restart hoàn toàn Antigravity sau khi sync, hoặc chạy `agy` trực tiếp không qua gateway | Thoát hẳn Antigravity (cả tray icon nếu có) rồi mở lại; với CLI hãy dùng `agy-byom agy` hoặc export 4 biến env rồi chạy `agy` (xem mục 4) |
+| App có model BYOM nhưng CLI `/model` chỉ có 7 họ native (`agy models` ra 23) | Shell/terminal (vd. Orca) giữ env block cũ, thiếu 4 biến gateway; nếu đủ env mà gateway tắt thì `agy models` timeout | Export 4 biến env trong pane đó rồi chạy `agy` (hoặc `agy-byom agy`); sửa bền bằng `$PROFILE` hoặc restart hẳn daemon Orca (xem mục 4) |
+| `agy-byom agy` báo `agy` CLI not found in PATH or ~/.gemini/bin | Shell thiếu `%LOCALAPPDATA%\agy\bin` trong `PATH` (thường do terminal/daemon giữ env cũ) | `$env:Path = "$env:LOCALAPPDATA\agy\bin;$env:Path"` rồi chạy lại, hoặc gọi trực tiếp `& "$env:LOCALAPPDATA\agy\bin\agy.exe"` |
 | `test-tools` lỗi `invalid character 'd' after top-level value` (HTTP `200`) | Upstream luôn trả SSE (`data: ...`) cho request non-stream | Chạy test streaming `:streamGenerateContent?alt=sse` ở mục 5.2 để xác minh thực tế |
 | `Settings Error: invalid settings: customModelsConfig` trên `agy` CLI `1.6.1` | `agy-byom sync-antigravity` ghi block `customModelsConfig` theo schema cũ không tương thích `agy` CLI `1.6.1` | Xóa block `"customModelsConfig": { ... }` khỏi `%USERPROFILE%\.gemini\antigravity-cli\settings.json`. `agy` CLI vẫn tự nạp đủ các model `byom/<model>-<effort>` qua 4 biến môi trường gateway |
 | `failed to create Gemini client: api key is required for Google AI backend` | Chạy `agy` CLI chỉ set `CLOUD_CODE_URL` mà thiếu biến môi trường Gemini client | Đặt thêm `GOOGLE_GEMINI_BASE_URL`, `AICODE_ENDPOINT_URL` (`http://127.0.0.1:24180`) và `GEMINI_API_KEY=agy-byom-local` (xem mục 4) |
