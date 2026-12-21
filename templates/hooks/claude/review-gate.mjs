@@ -3475,6 +3475,7 @@ async function runCliReview(opts) {
           parentSessionId,
           prompt,
           timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
           agentName: spec.isCrossAgent ? undefined : agentName,
           mcpPolicy: effMcp,
           onBackendStart: (b) => {
@@ -3546,7 +3547,10 @@ async function runCliReview(opts) {
           accel.markModelCooldown('claude', activeModel, { reason: 'quota', detail: reasonDetail, cooldownMinutes: cfg.cooldownMinutes });
         }
         if (!quiet) {
-          process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail}); locked for ${cfg.cooldownMinutes}m. Falling back to next model...\n`);
+          const lockPart = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+          const fallbackPart = nextModel ? `. Falling back to ${nextModel}...` : '';
+          process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
         }
         if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
         continue;

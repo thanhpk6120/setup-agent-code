@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
@@ -10,6 +11,7 @@ import {
   AcpStdioClient,
   buildSpawnSpec,
   extractTextFromUpdate,
+  isQuotaErrorResponse,
   isWritePermissionRequest,
   pickPermissionOption,
   startBrokerServer
@@ -102,6 +104,7 @@ function runNodeAsync(args, { env, input = undefined, timeoutMs = 15_000 } = {})
 }
 import {
   parseAgentModelSpec,
+  probeBrokerStatus,
   resolveBackendsConfig,
   runBackendChain,
   runViaAcp,
@@ -1353,5 +1356,219 @@ test('runViaOrca stops and replaces orphaned inFlight entry instead of reusing i
     else process.env.LOCALAPPDATA = prevLocal;
     if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
     else process.env.XDG_CACHE_HOME = prevXdg;
+  }
+});
+
+test('isQuotaErrorResponse accurately classifies quota errors without false positives on valid reviews', () => {
+  // Positives
+  assert.equal(isQuotaErrorResponse('⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'), true);
+  assert.equal(isQuotaErrorResponse('Error: RESOURCE_EXHAUSTED'), true);
+  assert.equal(isQuotaErrorResponse('API Error: 429 Rate limit reached'), true);
+  assert.equal(isQuotaErrorResponse('HTTP 429 Too Many Requests'), true);
+  assert.equal(isQuotaErrorResponse('Failed: quota exceeded for project'), true);
+  assert.equal(isQuotaErrorResponse('{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}'), true);
+  assert.equal(isQuotaErrorResponse('{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your quota"}}'), true);
+  assert.equal(isQuotaErrorResponse('{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}'), true);
+  assert.equal(isQuotaErrorResponse('429: model overloaded'), true);
+  assert.equal(isQuotaErrorResponse('⚠ 429 Too Busy'), true);
+  const longGoogleJson = JSON.stringify({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'Quota exceeded for quota metric. '.repeat(25)
+    }
+  });
+  assert.ok(longGoogleJson.length > 500);
+  assert.equal(isQuotaErrorResponse(longGoogleJson), true);
+
+  // Negatives (valid reviews mentioning code 429 or JSON status)
+  assert.equal(isQuotaErrorResponse('OK — no issues (verified code 429 handling)'), false);
+  assert.equal(isQuotaErrorResponse('Overview: Retry logic handles HTTP (code 429) properly.'), false);
+  assert.equal(isQuotaErrorResponse('Tổng quan: cần kiểm tra nhánh {"code": 429, "status": "RESOURCE_EXHAUSTED"}.'), false);
+  assert.equal(isQuotaErrorResponse('- **[Medium]** broker.mjs:10 — Handle (code 429) in retry branch.'), false);
+  assert.equal(isQuotaErrorResponse('1. [High] broker.mjs:10 — Handle {"code": 429} cleanly.'), false);
+  assert.equal(isQuotaErrorResponse('### [Medium]\nCheck `"status": "RESOURCE_EXHAUSTED"` fallback.'), false);
+  assert.equal(isQuotaErrorResponse('Prose mentioning {"code": 429} inside a short review finding.'), false);
+  assert.equal(isQuotaErrorResponse('Checked rate limiting across 3 modules.\nSecond line mentions (code 429) edge case.'), false);
+  assert.equal(isQuotaErrorResponse(''), false);
+});
+
+test('runBackendChain short-circuits all extended 429/quota formats without calling fallback backend', async () => {
+  const quotaErrors = [
+    '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}',
+    '{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}',
+    '{"error":{"code":"insufficient_quota","message":"Quota exceeded"}}',
+    '{"error":{"code":"rate_limit_exceeded","message":"Slow down"}}',
+    'HTTP 429',
+    'API Error: 429',
+    'Error: 429',
+    '429: model overloaded',
+    '⚠ 429 Too Busy',
+    'Failed: quota has been exceeded',
+    'ACP RPC error (429): too busy',
+    'ACP RPC error (-32603): Internal error | data={"status":"RESOURCE_EXHAUSTED","code":429}'
+  ];
+  for (const fallbackReason of quotaErrors) {
+    const res = await runBackendChain({
+      config: { backends: ['acp', 'orca', 'cli'], allowUnenforcedOrca: true },
+      acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason }),
+      orcaRunner: async () => { throw new Error(`must short-circuit on: ${fallbackReason}`); }
+    });
+    assert.equal(res.handled, false, fallbackReason);
+    assert.equal(res.rateLimited, true, fallbackReason);
+    assert.equal(res.attempts.length, 1, fallbackReason);
+  }
+});
+
+test('AcpStdioClient preserves quota/stderr detail on failure and enforces stallTimeoutMs', async () => {
+  const tmpDir = mkTestDir('rg-acp-quota-stall-');
+  const scriptPath = path.join(tmpDir, 'mock-acp-quota-stall.mjs');
+  fs.writeFileSync(scriptPath, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-qs' } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const t = msg.params?.prompt?.[0]?.text || '';
+    if (t === 'QUOTA_TEXT') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Error: RESOURCE_EXHAUSTED (code 429): quota exceeded' } } } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (t === 'NON_OK_STOP_STDERR') {
+      process.stderr.write('HTTP 429 RESOURCE_EXHAUSTED from upstream\\n');
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'error' } });
+      }, 20);
+      return;
+    }
+    if (t === 'STDERR_THEN_OK') {
+      process.stderr.write('transient HTTP 429 retry warning from round 1\\n');
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }, 20);
+      return;
+    }
+    if (t === 'EMPTY_ROUND_2') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (t === 'RPC_ERR_WITH_DATA') {
+      process.stderr.write('upstream quota stderr detail\\n');
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32603, message: 'Internal error', data: { status: 'RESOURCE_EXHAUSTED', code: 429 } }
+      });
+      return;
+    }
+    if (t === 'STALL_FOREVER') {
+      return;
+    }
+    if (t === 'KEEP_ALIVE_THEN_OK') {
+      const i1 = setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'still working...' } } } });
+      }, 150);
+      const i2 = setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }, 300);
+      i1.unref?.();
+      i2.unref?.();
+    }
+  }
+});
+`, 'utf8');
+
+  // 1. Prefixed quota text -> ok: false with error preserved
+  const c1 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r = await c1.prompt({ text: 'QUOTA_TEXT', cwd: tmpDir, timeoutMs: 5_000 });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /RESOURCE_EXHAUSTED/i);
+  } finally {
+    c1.close();
+  }
+
+  // 2. Non-ok stop with empty output -> preserves stderrTail
+  const c2 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r = await c2.prompt({ text: 'NON_OK_STOP_STDERR', cwd: tmpDir, timeoutMs: 5_000 });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /HTTP 429 RESOURCE_EXHAUSTED/i);
+  } finally {
+    c2.close();
+  }
+
+  // 3. Stall timeout triggers fail-fast when no activity arrives
+  const c3 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    await assert.rejects(
+      () => c3.prompt({ text: 'STALL_FOREVER', cwd: tmpDir, timeoutMs: 5_000, stallTimeoutMs: 250 }),
+      /ACP stalled/i
+    );
+  } finally {
+    c3.close();
+  }
+
+  // 4. Activity via session/update resets stall timer and succeeds
+  const c4 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r = await c4.prompt({ text: 'KEEP_ALIVE_THEN_OK', cwd: tmpDir, timeoutMs: 5_000, stallTimeoutMs: 250 });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, 'OK — no issues');
+  } finally {
+    c4.close();
+  }
+
+  // 5. Reused session clears stderrChunks between rounds so round-1 warnings do not leak into round-2 errors
+  const c5 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r1 = await c5.prompt({ text: 'STDERR_THEN_OK', cwd: tmpDir, timeoutMs: 5_000 });
+    assert.equal(r1.ok, true);
+    const r2 = await c5.prompt({ text: 'EMPTY_ROUND_2', cwd: tmpDir, timeoutMs: 5_000 });
+    assert.equal(r2.ok, false);
+    assert.doesNotMatch(r2.error, /429|retry warning/i);
+  } finally {
+    c5.close();
+  }
+
+  // 6. JSON-RPC error preserves msg.error.data and stderrTail
+  const c6 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    await assert.rejects(
+      () => c6.prompt({ text: 'RPC_ERR_WITH_DATA', cwd: tmpDir, timeoutMs: 5_000 }),
+      /RESOURCE_EXHAUSTED.*upstream quota stderr detail/i
+    );
+  } finally {
+    c6.close();
+  }
+});
+
+test('probeBrokerStatus marks protocolVersion 2 as outdated and 3 with capabilities as healthy', async () => {
+  let payload = { ok: true, protocolVersion: 2, capabilities: { streamProgress: true } };
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const state = { port, token: 't' };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 3, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true } };
+    assert.equal(await probeBrokerStatus(state), 'healthy');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 });

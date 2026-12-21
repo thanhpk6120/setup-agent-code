@@ -45,6 +45,31 @@ const READONLY_MCP_VERB_RE = /^(?:get|list|read|search|find|query|inspect|contex
 const READONLY_MCP_SUFFIX_RE = /(?:^|_)(?:get|list|read|search|find|query|inspect|context|impact|outline|slice|status|detail|timeline)$/i;
 const GITNEXUS_READONLY_TOOLS = new Set(['check', 'cypher', 'detect_changes', 'route_map', 'shape_check', 'tool_map', 'api_impact', 'pdg_query', 'context', 'impact', 'query', 'trace', 'explain', 'list_repos']);
 
+const ACP_BROKER_PROTOCOL_VERSION = 3;
+
+export function isQuotaErrorResponse(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 2500) return false;
+  if (
+    /\bOK\s*(?:—|--|-)\s*no issues\b/i.test(trimmed)
+    || /^\s*(?:Overview|Tổng quan)\s*:/im.test(trimmed)
+    || /^\s*(?:[-*•]|\d+\.|#{1,4})?\s*\*{0,2}\[(?:Critical|High|Medium|Low)\]\*{0,2}/im.test(trimmed)
+  ) {
+    return false;
+  }
+  const looksLikeJsonErrorPayload = /^(?:⚠\s*)?(?:(?:API\s+)?Error\s*:\s*|Failed\s*:\s*|HTTP\s+429\b[^[{]{0,80})?[[{]/i.test(trimmed);
+  return (
+    /^(?:⚠\s*)?(?:(?:API\s+)?Error\s*:\s*|Failed\s*:\s*|HTTP\s+429\b\s*[:-]?\s*)?(?:RESOURCE_EXHAUSTED|(?:insufficient[_\s-]+)?quota(?:\s+has\s+been)?\s+exceeded|insufficient[_\s-]+quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b/i.test(trimmed)
+    || /^(?:⚠\s*)?(?:(?:API\s+)?Error\s*:\s*|Failed\s*:\s*)?(?:HTTP\s+)?429\b/i.test(trimmed)
+    || /^(?:⚠\s*)?[^\r\n]{0,120}\(\s*code\s+429\s*\)/i.test(trimmed)
+    || (looksLikeJsonErrorPayload && (
+      /"(?:type|code|status)"\s*:\s*"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)"/i.test(trimmed)
+      || /"(?:code|status)"\s*:\s*429\b/i.test(trimmed)
+    ))
+  );
+}
+
 export function normalizeAgentName(raw) {
   const s = String(raw || '').trim().toLowerCase();
   return AGENT_ALIASES.get(s) || s;
@@ -492,6 +517,29 @@ export class AcpStdioClient {
     this.lastUsedAt = Date.now();
     this.inFlight = 0;
     this._queue = Promise.resolve();
+    this._stallState = null;
+  }
+
+  _touchActivity() {
+    this.lastUsedAt = Date.now();
+    const st = this._stallState;
+    if (!st || st.done) return;
+    if (st.timer) clearTimeout(st.timer);
+    st.timer = setTimeout(() => {
+      if (st.done) return;
+      st.done = true;
+      st.onStall();
+    }, st.timeoutMs);
+    st.timer.unref?.();
+  }
+
+  _clearStallTimer() {
+    const st = this._stallState;
+    if (!st) return;
+    st.done = true;
+    if (st.timer) clearTimeout(st.timer);
+    st.timer = null;
+    this._stallState = null;
   }
 
   async start(deadline = null) {
@@ -531,6 +579,7 @@ export class AcpStdioClient {
     this.proc.stdin.on('error', () => {});
 
     this.proc.stderr.on('data', (chunk) => {
+      this._touchActivity();
       this.stderrChunks.push(chunk.toString('utf8'));
       if (this.stderrChunks.length > 50) this.stderrChunks.shift();
     });
@@ -599,7 +648,14 @@ export class AcpStdioClient {
       this.pending.delete(msg.id);
       clearTimeout(entry.timer);
       if (msg.error) {
-        entry.reject(new Error(`ACP RPC error (${msg.error.code}): ${msg.error.message || JSON.stringify(msg.error)}`));
+        let dataDetail = '';
+        if (msg.error.data !== undefined) {
+          try {
+            const raw = typeof msg.error.data === 'string' ? msg.error.data : JSON.stringify(msg.error.data);
+            if (raw) dataDetail = ` | data=${raw.slice(0, 600)}`;
+          } catch { /* ignore */ }
+        }
+        entry.reject(new Error(`ACP RPC error (${msg.error.code}): ${msg.error.message || JSON.stringify(msg.error)}${dataDetail}${this.stderrTail()}`));
       } else {
         entry.resolve(msg.result);
       }
@@ -608,7 +664,7 @@ export class AcpStdioClient {
 
     if (msg.method && !hasId) {
       if (msg.method === 'session/update' && this.activeTextChunks) {
-        this.lastUsedAt = Date.now();
+        this._touchActivity();
         const text = extractTextFromUpdate(msg.params);
         if (text) this.activeTextChunks.push(text);
         if (typeof this.activeOnUpdate === 'function') {
@@ -620,6 +676,7 @@ export class AcpStdioClient {
 
     if (msg.method && hasId) {
       if (msg.method === 'session/request_permission') {
+        this._touchActivity();
         const deny = this.readOnly ? isWritePermissionRequest(msg, this.mcpPolicy) : false;
         if (deny) {
           this.deniedTools.push(extractToolName(msg) || extractToolKind(msg) || 'unknown');
@@ -722,11 +779,12 @@ export class AcpStdioClient {
     return next;
   }
 
-  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, onUpdate = null }) {
+  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, stallTimeoutMs = 0, onUpdate = null }) {
     if (mcpPolicy !== undefined) this.mcpPolicy = mcpPolicy;
     this.activeTextChunks = [];
     this.activeOnUpdate = typeof onUpdate === 'function' ? onUpdate : null;
     this.deniedTools = [];
+    this.stderrChunks = [];
     this.lastUsedAt = Date.now();
     const deadline = Date.now() + Math.max(1_000, timeoutMs);
     try {
@@ -734,10 +792,38 @@ export class AcpStdioClient {
       const { sessionId, reused } = await this.ensureSession({ cwd, mcpServers, model, effort, deadline });
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) throw new Error(`ACP request timeout after ${timeoutMs}ms: ensureSession`);
-      const result = await this.request('session/prompt', {
+      const effectiveStallMs = Number(stallTimeoutMs) > 0 ? Math.max(200, Math.floor(Number(stallTimeoutMs))) : 0;
+      const useStall = effectiveStallMs > 0 && effectiveStallMs < remainingMs;
+      const promptPromise = this.request('session/prompt', {
         sessionId,
         prompt: [{ type: 'text', text: String(text || '') }]
       }, remainingMs);
+      let result;
+      if (useStall) {
+        let stallReject = null;
+        const stallPromise = new Promise((_, reject) => {
+          stallReject = reject;
+        });
+        this._stallState = {
+          timeoutMs: effectiveStallMs,
+          done: false,
+          timer: null,
+          onStall: () => {
+            const err = new Error(`ACP stalled (no activity for ${effectiveStallMs}ms)${this.stderrTail()}`);
+            stallReject(err);
+            this.close();
+          }
+        };
+        this._touchActivity();
+        try {
+          result = await Promise.race([promptPromise, stallPromise]);
+        } finally {
+          this._clearStallTimer();
+          promptPromise.catch(() => {});
+        }
+      } else {
+        result = await promptPromise;
+      }
       this.rounds += 1;
       this.lastUsedAt = Date.now();
       let combined = this.activeTextChunks.join('').trim();
@@ -748,9 +834,11 @@ export class AcpStdioClient {
       const stopReason = result?.stopReason || null;
       const isOkStop = !stopReason || /^(?:end_turn|stop|complete|completed)$/i.test(String(stopReason));
       if (!combined || !isOkStop) {
+        const snippet = combined ? `: ${combined.slice(0, 400)}` : '';
+        const baseMsg = !combined ? 'ACP returned empty output' : `ACP stopped with non-complete reason: ${stopReason}`;
         return {
           ok: false,
-          error: !combined ? 'ACP returned empty output' : `ACP stopped with non-complete reason: ${stopReason}`,
+          error: `${baseMsg}${snippet}${this.stderrTail()}`,
           sessionId,
           reused,
           rounds: this.rounds,
@@ -758,10 +846,7 @@ export class AcpStdioClient {
           deniedTools: [...this.deniedTools]
         };
       }
-      const isShortQuotaErr = combined.length <= 500
-        && /^(?:⚠\s*)?(?:RESOURCE_EXHAUSTED|quota exceeded|rate.?limit(?:ed)?|too many requests)\b|\(\s*code\s+429\s*\)/i.test(combined)
-        && !/\bOK\s*(?:—|--|-)\s*no issues\b/i.test(combined);
-      if (isShortQuotaErr) {
+      if (isQuotaErrorResponse(combined)) {
         return {
           ok: false,
           error: combined,
@@ -793,6 +878,7 @@ export class AcpStdioClient {
 
   close() {
     this.closed = true;
+    this._clearStallTimer();
     this._rejectAllPending(new Error('ACP client closed'));
     try { this.rl?.close(); } catch { /* ignore */ }
     const proc = this.proc;
@@ -1080,7 +1166,12 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
         if (res.statusCode !== 200) { done(false); return; }
         try {
           const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          done(data?.ok === true && (data?.capabilities?.streamProgress === true || Number(data?.protocolVersion) >= 2));
+          done(
+            data?.ok === true
+            && Number(data?.protocolVersion) >= ACP_BROKER_PROTOCOL_VERSION
+            && data?.capabilities?.quotaDetect === true
+            && data?.capabilities?.stallTimeout === true
+          );
         } catch {
           done(false);
         }
@@ -1194,8 +1285,8 @@ export async function startBrokerServer({
         }
         sendJson(res, 200, {
           ok: true,
-          protocolVersion: 2,
-          capabilities: { streamProgress: true },
+          protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
+          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
@@ -1239,6 +1330,7 @@ export async function startBrokerServer({
         const cwd = rawCwd || process.cwd();
         const maxRounds = Math.max(1, Number(body.maxRounds) || DEFAULT_MAX_ROUNDS);
         const timeoutMs = Math.max(5_000, Number(body.timeoutMs) || DEFAULT_PROMPT_TIMEOUT_MS);
+        const stallTimeoutMs = Number(body.stallTimeoutMs) > 0 ? Math.max(200, Number(body.stallTimeoutMs)) : 0;
         const reuse = body.reuse !== false;
         const SAFE_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
         const rawModel = String(body.model || '').trim();
@@ -1409,6 +1501,7 @@ export async function startBrokerServer({
             model,
             effort,
             timeoutMs,
+            stallTimeoutMs,
             onUpdate
           });
           lastActivityAt = Date.now();
