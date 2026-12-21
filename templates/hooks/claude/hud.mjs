@@ -859,7 +859,11 @@ function formatDurationPadded(durationMs) {
 
 function truncateDescription(description, maxWidth = 45) {
   if (typeof description !== "string" || !description.trim()) return "...";
-  return description.replace(/[\r\n]+/g, " ").trim().slice(0, maxWidth);
+  const cleaned = description
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s*[·•|]\s*model\s*:\s*.*$/i, "")
+    .trim();
+  return (cleaned || "...").slice(0, maxWidth);
 }
 
 function extractTextContent(content) {
@@ -1498,10 +1502,12 @@ function formatPermissionMode(mode) {
 
 function shortenModelName(modelId) {
   if (!modelId || typeof modelId !== "string") return "";
-  return modelId
+  const short = modelId
     .trim()
-    .replace(/^(?:gemini-[0-9.]+-|claude-|gpt-)/i, "")
-    .slice(0, 22);
+    .replace(/^(?:gemini-[0-9.]+-|claude-|gpt-)/i, "");
+  const effortMatch = short.match(/^(.*)-(low|medium|high|xhigh|max)$/i);
+  if (!effortMatch) return short.slice(0, 22);
+  return `${effortMatch[1].slice(0, 22)}-${effortMatch[2].toLowerCase()}`;
 }
 
 function readReviewGateCooldowns(runner) {
@@ -1524,7 +1530,17 @@ function readReviewGateCooldowns(runner) {
   return active;
 }
 
-function readReviewGateBadge() {
+function resolveHudSessionModel(data, stdinCache) {
+  return String(
+    data?.model?.id
+      || data?.model?.display_name
+      || stdinCache?.model?.id
+      || stdinCache?.model?.display_name
+      || ""
+  ).trim();
+}
+
+function readReviewGateBadge(data = null, stdinCache = null) {
   const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
   const cfg = readJson(join(configDir, "review-gate.json"));
   if (!cfg || typeof cfg !== "object") return null;
@@ -1538,10 +1554,13 @@ function readReviewGateBadge() {
   if (rawModels.length === 0) return null;
   const cooldowns = readReviewGateCooldowns("claude");
   const available = rawModels.filter((m) => !cooldowns[m]);
-  const activeModel = available.length > 0
+  const pickedModel = available.length > 0
     ? available[0]
     : [...rawModels].sort((a, b) => Number(cooldowns[a]?.blockedUntil || 0) - Number(cooldowns[b]?.blockedUntil || 0))[0];
   const lockedCount = rawModels.length - available.length;
+  const activeModel = pickedModel === "inherit"
+    ? (resolveHudSessionModel(data, stdinCache) || pickedModel)
+    : pickedModel;
   if (!activeModel || (activeModel === "inherit" && lockedCount === 0)) return null;
   const lockSuffix = lockedCount > 0 ? `(${lockedCount}x)` : "";
   return `${ANSI.dim}RG:${shortenModelName(activeModel)}${lockSuffix}${ANSI.reset}`;
@@ -2261,7 +2280,7 @@ function renderFromPayload(data) {
       requestBadge = `${ANSI.dim}req:${formatRequestDuration(Math.max(0, endTs - reqStart))}${ANSI.reset}`;
     }
   }
-  const rgBadge = cfg.showReviewGate ? readReviewGateBadge() : null;
+  const rgBadge = cfg.showReviewGate ? readReviewGateBadge(data, activeStdinCache) : null;
   const rgLiveRuns = cfg.showReviewGate ? readReviewGateLiveRuns(workspacePath, "claude-review-gate-live", liveSessionId) : [];
   const runningRgCount = rgLiveRuns.filter((r) => r.status === "running").length;
   const jobMonitorJobs = cfg.showJobs && liveSessionId

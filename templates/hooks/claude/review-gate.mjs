@@ -37,7 +37,27 @@ const DEFAULT_CONFIG = {
 };
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const VALID_TIERS = new Set(['inherit', 'haiku', 'sonnet', 'opus']);
+const EFFORT_SUFFIXES = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
+
+function splitModelEffort(rawModel) {
+  const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!raw) return { model: '', effort: '' };
+  const m = raw.match(/^(.*?)-(low|medium|high|xhigh|max)$/i);
+  if (!m || !m[1]) return { model: raw, effort: '' };
+  const effort = m[2].toLowerCase();
+  return { model: m[1], effort: EFFORT_SUFFIXES.has(effort) ? effort : '' };
+}
+
+function modelRequiresCli(rawModel) {
+  const spec = splitModelEffort(rawModel);
+  return !VALID_TIERS.has(spec.model.toLowerCase()) || Boolean(spec.effort);
+}
+
+function configRequiresCliReview(models) {
+  const list = Array.isArray(models) ? models : [];
+  return list.length > 1 || list.some(modelRequiresCli);
+}
 const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/;
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
 const GENERATED_DIFF_EXCLUDES = [
@@ -69,8 +89,20 @@ const DEFAULT_TIMEOUT_MS = (DEFAULT_TIMEOUT_SEC + 10) * 1000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_READONLY_AGENT = 'advisor-readonly';
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
+const ACTIVE_REVIEW_CHILDREN = new Set();
+process.on('exit', () => {
+  for (const pid of ACTIVE_REVIEW_CHILDREN) killProcessTree(pid);
+  ACTIVE_REVIEW_CHILDREN.clear();
+});
+for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.once(sig, () => {
+    for (const pid of ACTIVE_REVIEW_CHILDREN) killProcessTree(pid);
+    ACTIVE_REVIEW_CHILDREN.clear();
+    process.exit(code);
+  });
+}
 const RUN_KNOWN_FLAGS = new Set([
-  '--run', '--pre-tool', '--force-readonly', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
+  '--run', '--pre-tool', '--force-readonly', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--effort', '--cwd', '--files',
   '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
@@ -90,7 +122,7 @@ const READONLY_ALLOWED_TOOLS = new Set([
   'list_dir',
   'skill'
 ]);
-const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`Read`/`Grep`/`Glob`) và gọi MCP tool chỉ đọc (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/PowerShell/test, gọi MCP ghi/web hay tạo subagent.';
+const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer chỉ được phép đọc file (`Read`/`Grep`/`Glob`), gọi `Skill`, và gọi MCP tool chỉ đọc trên các MCP server được phép (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy lệnh shell/PowerShell/test, gọi MCP ghi/xóa hay WebFetch/WebSearch, hoặc tạo subagent.';
 
 const EDIT_TOOLS = new Set([
   'Edit',
@@ -137,12 +169,24 @@ function getConfigPath() {
   return path.join(path.dirname(SELF_SCRIPT), '..', 'review-gate.json');
 }
 
+function isValidEffort(raw) {
+  return EFFORT_SUFFIXES.has(String(raw || '').trim().toLowerCase());
+}
+
+function withEffortOverride(rawModel, effort) {
+  const spec = splitModelEffort(rawModel);
+  return effort ? `${spec.model}-${effort}` : rawModel;
+}
+
 function isValidConfiguredModel(rawModel) {
   const val = String(rawModel || '').trim();
   if (!val) return false;
   const lower = val.toLowerCase();
-  if (VALID_TIERS.has(lower)) return true;
-  return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
+  const spec = splitModelEffort(val);
+  const baseLower = spec.model.toLowerCase();
+  if (VALID_TIERS.has(baseLower)) return true;
+  if (RESERVED_WORDS.has(lower) || RESERVED_WORDS.has(baseLower)) return false;
+  return SAFE_MODEL_RE.test(val);
 }
 
 function normalizeConfiguredModel(rawModel) {
@@ -150,8 +194,9 @@ function normalizeConfiguredModel(rawModel) {
   if (!val) return '';
   const lower = val.toLowerCase();
   if (VALID_TIERS.has(lower)) return lower;
-  if (isValidConfiguredModel(val)) return val;
-  return '';
+  if (!isValidConfiguredModel(val)) return '';
+  const spec = splitModelEffort(val);
+  return spec.effort ? `${spec.model}-${spec.effort}` : val;
 }
 
 function getConfigModels(config) {
@@ -393,6 +438,7 @@ function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
   let startsQuoted = false;
   let hasToken = false;
   let hasSubexpr = false;
+  let hasVarExpansion = false;
   let quoteChar = '';
   let prevUnquotedChar = '';
   let prevDquoteChar = '';
@@ -400,11 +446,12 @@ function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
   const flushToken = () => {
     prevUnquotedChar = '';
     if (hasToken) {
-      tokens.push({ text: cur, startsQuoted, hasSubexpr });
+      tokens.push({ text: cur, startsQuoted, hasSubexpr, hasVarExpansion });
       cur = '';
       startsQuoted = false;
       hasToken = false;
       hasSubexpr = false;
+      hasVarExpansion = false;
     }
   };
   const flushStmt = () => {
@@ -419,6 +466,7 @@ function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
     const ch = raw[i];
     const next = raw[i + 1];
     if (quoteChar) {
+      if (quoteChar === '"' && (ch === '$' || ch === '%')) hasVarExpansion = true;
       if (quoteChar === "'") {
         if (mode === 'powershell' && ch === "'" && next === "'") {
           cur += "'";
@@ -523,6 +571,7 @@ function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
       flushToken();
     } else {
       if (ch === '(' || ((ch === '$' || ch === '@') && next === '(') || ((prevUnquotedChar === '$' || prevUnquotedChar === '@') && ch === '(')) hasSubexpr = true;
+      if (ch === '$' || ch === '%') hasVarExpansion = true;
       prevUnquotedChar = ch;
       hasToken = true;
       cur += ch;
@@ -550,12 +599,14 @@ function parseReviewGateCliArgs(argv) {
     dryRun: false,
     hasUnknownFlag: false,
     hasModelFlag: false,
+    hasEffortFlag: false,
     hasCwdFlag: false,
     hasPacketFlag: false,
     hasInvalidPacketFlag: false,
     hasTaskFileFlag: false,
     hasInvalidTaskFileFlag: false,
     model: '',
+    effort: '',
     cwd: process.cwd(),
     maxInlineChars: 0,
     transcript: '',
@@ -595,6 +646,14 @@ function parseReviewGateCliArgs(argv) {
       out.hasModelFlag = true;
       const { value, nextIdx } = consumeValue(i);
       out.model = value !== null ? value.trim() : '';
+      i = nextIdx;
+    } else if (a.startsWith('--effort=')) {
+      out.hasEffortFlag = true;
+      out.effort = a.slice('--effort='.length).trim().toLowerCase();
+    } else if (a === '--effort') {
+      out.hasEffortFlag = true;
+      const { value, nextIdx } = consumeValue(i);
+      out.effort = value !== null ? value.trim().toLowerCase() : '';
       i = nextIdx;
     } else if (a.startsWith('--cwd=')) {
       const v = a.slice('--cwd='.length).trim();
@@ -753,9 +812,18 @@ function isCliReviewCall(call, expectedModel = null) {
         : (Array.isArray(expectedModel)
           ? new Set(expectedModel.filter(Boolean).map((m) => String(m).toLowerCase()))
           : (expectedModel ? new Set([String(expectedModel).toLowerCase()]) : null));
-      const modelOk = cliParsed.hasModelFlag
-        ? (isValidConfiguredModel(cliParsed.model) && (!allowedLower || allowedLower.has(cliParsed.model.toLowerCase())))
-        : true;
+      const effortOk = !cliParsed.hasEffortFlag || isValidEffort(cliParsed.effort);
+      const effectiveCliModel = cliParsed.hasModelFlag
+        ? withEffortOverride(cliParsed.model, cliParsed.hasEffortFlag ? cliParsed.effort : '')
+        : '';
+      let modelOk;
+      if (cliParsed.hasModelFlag) {
+        modelOk = isValidConfiguredModel(effectiveCliModel) && effortOk && (!allowedLower || allowedLower.has(effectiveCliModel.toLowerCase()));
+      } else if (cliParsed.hasEffortFlag) {
+        modelOk = effortOk && (!allowedLower || [...allowedLower].every((m) => withEffortOverride(m, cliParsed.effort).toLowerCase() === m));
+      } else {
+        modelOk = true;
+      }
       const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
       const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
       if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.postTool && !cliParsed.clearCooldown && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelOk) {
@@ -780,6 +848,7 @@ const SHELL_WRITE_PS_TARGET_PARAMS = new Set(['path', 'literalpath', 'destinatio
 const SHELL_WRITE_PS_FIRST_POSITIONAL_ONLY = new Set(['set-content', 'add-content', 'out-file', 'clear-content']);
 const SHELL_WRITE_SINK_RE = /^(?:\/dev\/(?:null|zero|stdout|stderr|tty|fd\/\d+)|nul|\\\\\.\\nul|\$null|con)$/i;
 const SHELL_WRITE_UNKNOWN = '__RG_UNKNOWN_WRITE__';
+const SHELL_WRITE_UNRESOLVED_VAR_RE = /\$(?:[A-Za-z0-9_?$!@*#-]|\{|\()|%[^%\s]+%/i;
 const SHELL_WRITE_PS_OTHER_PARAMS = new Set([
   'value', 'encoding', 'itemtype', 'inputobject', 'input', 'stream', 'delimiter', 'width',
   'variable', 'filter', 'include', 'exclude', 'credential', 'erroraction', 'warningaction',
@@ -1045,9 +1114,12 @@ function shellRedirectWriteTargets(raw, mode = 'posix') {
     let word = '';
     let q2 = '';
     let quoted = false;
+    let hasVarExpansion = false;
+    let percentVar = false;
     while (j < n) {
       const c = raw[j];
       if (q2) {
+        if (q2 === '"' && (c === '$' || c === '%')) hasVarExpansion = true;
         if (isPs) {
           if (q2 === '"' && c === '`' && j + 1 < n) { word += raw[j + 1]; j += 2; continue; }
           if (q2 === "'" && c === "'" && raw[j + 1] === "'") { word += "'"; j += 2; continue; }
@@ -1063,6 +1135,23 @@ function shellRedirectWriteTargets(raw, mode = 'posix') {
         j += 1;
         continue;
       }
+      if (percentVar) {
+        word += c;
+        if (c === '%') percentVar = false;
+        j += 1;
+        continue;
+      }
+      if (c === '%') {
+        let k = j + 1;
+        while (k < n && raw[k] !== '%' && !/\s/.test(raw[k])) k += 1;
+        if (k < n && raw[k] === '%') {
+          percentVar = true;
+          hasVarExpansion = true;
+          word += c;
+          j += 1;
+          continue;
+        }
+      }
       if (c === '"' || c === "'") { q2 = c; quoted = true; j += 1; continue; }
       if (isPs) {
         if (c === '`' && j + 1 < n) { word += raw[j + 1]; quoted = true; j += 2; continue; }
@@ -1077,11 +1166,12 @@ function shellRedirectWriteTargets(raw, mode = 'posix') {
         j += 2;
         continue;
       }
+      if (c === '$') hasVarExpansion = true;
       if (isWordBreak(c)) break;
       word += c;
       j += 1;
     }
-    targets.push({ target: word, quoted, force: false });
+    targets.push({ target: word, quoted, hasVarExpansion, force: false });
     i = j;
   }
   return targets;
@@ -1101,14 +1191,18 @@ function shellInlineEvalCode(args, flags) {
 function shellWriteTargetsFromStatement(stmt, depth, shellMode = '') {
   const found = [];
   let sawWrite = false;
-  const addTarget = (raw, quoted = false) => {
+  const addTarget = (raw, quoted = false, hasVarExpansion = false) => {
     const t = String(raw || '').trim().replace(/^['"]+|['"]+$/g, '');
     if (!t || t === '__RG_HERESTRING__' || t === SHELL_WRITE_UNKNOWN) return false;
     if (!quoted && SHELL_WRITE_SINK_RE.test(t)) return false;
+    if (hasVarExpansion && SHELL_WRITE_UNRESOLVED_VAR_RE.test(t)) {
+      found.push(SHELL_WRITE_UNKNOWN);
+      return true;
+    }
     found.push(t);
     return true;
   };
-  const addToken = (tok) => addTarget(tok?.text, Boolean(tok?.startsQuoted));
+  const addToken = (tok) => addTarget(tok?.text, Boolean(tok?.startsQuoted), Boolean(tok?.hasVarExpansion));
   const addAll = (list) => {
     let hit = false;
     for (const a of list) if (addTarget(a, false)) hit = true;
@@ -1202,7 +1296,7 @@ function shellWriteTargetsFromStatement(stmt, depth, shellMode = '') {
           }
         }
         if (kind === 'target') {
-          if (inlineVal !== null && inlineVal !== '') positional.push({ text: inlineVal, startsQuoted: tok.startsQuoted });
+          if (inlineVal !== null && inlineVal !== '') positional.push({ text: inlineVal, startsQuoted: tok.startsQuoted, hasVarExpansion: tok.hasVarExpansion });
           else if (nextTok && !nextTok.text.startsWith('-')) { positional.push(nextTok); j += 1; }
         } else if (inlineVal === null) {
           const exactSwitch = SHELL_WRITE_PS_SWITCHES.has(param);
@@ -1270,7 +1364,7 @@ function shellWriteTargetsFromStatement(stmt, depth, shellMode = '') {
   if (bin === 'dd') {
     const outs = argTokens.filter((t) => /^of=/i.test(t.text));
     let hit = false;
-    for (const tok of outs) if (addTarget(tok.text.slice(3), tok.startsQuoted)) hit = true;
+    for (const tok of outs) if (addTarget(tok.text.slice(3), tok.startsQuoted, tok.hasVarExpansion)) hit = true;
     if (hit) {
       sawWrite = true;
       return found;
@@ -1319,6 +1413,10 @@ function shellWriteTargets(rawCmd, depth = 0, shellMode = '') {
       if (!t) continue;
       if (!red.quoted && SHELL_WRITE_SINK_RE.test(t)) continue;
       sawAny = true;
+      if (red.hasVarExpansion && SHELL_WRITE_UNRESOLVED_VAR_RE.test(t)) {
+        seen.add(SHELL_WRITE_UNKNOWN);
+        continue;
+      }
       seen.add(t);
     }
     let stmts = [];
@@ -1339,6 +1437,13 @@ function shellWriteTargets(rawCmd, depth = 0, shellMode = '') {
   return sawAny ? [...seen] : null;
 }
 
+function isUsableSessionModel(raw) {
+  const val = String(raw || '').trim();
+  if (!val || val.startsWith('<') || val.includes('/')) return false;
+  if (!SAFE_MODEL_RE.test(val)) return false;
+  return VALID_TIERS.has(val.toLowerCase()) || /^claude-/i.test(val);
+}
+
 function detectActiveSessionModel(transcriptPath) {
   if (transcriptPath && fs.existsSync(transcriptPath)) {
     try {
@@ -1355,11 +1460,12 @@ function detectActiveSessionModel(transcriptPath) {
         const step = steps[i];
         if (step?.isSidechain === true) continue;
         const m = step?.message?.model || step?.model;
-        if (typeof m === 'string' && m.trim()) return m.trim();
+        if (isUsableSessionModel(m)) return String(m).trim();
       }
     } catch {}
   }
-  return String(process.env.ANTHROPIC_MODEL || process.env.CLAUDE_MODEL || '').trim();
+  const envModel = String(process.env.ANTHROPIC_MODEL || process.env.CLAUDE_MODEL || '').trim();
+  return isUsableSessionModel(envModel) ? envModel : '';
 }
 
 function modelAliasFor(modelLabel) {
@@ -1383,13 +1489,15 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   const expectedModelsLower = hasInherit
     ? null
     : new Set(configModels.map((m) => m.toLowerCase()));
+  const expectedCliModelsLower = new Set(configModels.map((m) => m.toLowerCase()));
+  const requiresCliReview = configRequiresCliReview(configModels);
 
   for (const step of steps) {
     if (step?.isSidechain === true) continue;
     for (const call of extractToolCalls(step)) {
       seq += 1;
       const isReviewTool = REVIEW_TOOLS.has(call.name);
-      const isCliReview = !isReviewTool && isCliReviewCall(call, expectedModelsLower);
+      const isCliReview = !isReviewTool && isCliReviewCall(call, expectedCliModelsLower);
       let shellWriteHandled = false;
       if (EDIT_TOOLS.has(call.name)) {
         lastEditSeq = seq;
@@ -1418,7 +1526,7 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
         const subType = String(call.input?.subagent_type || '').trim().toLowerCase();
         const subModel = String(call.input?.model || '').trim().toLowerCase();
         const modelMatches = !expectedModelsLower || expectedModelsLower.has(subModel);
-        if (READONLY_SUBAGENT_TYPES.has(subType) && modelMatches) {
+        if (!requiresCliReview && READONLY_SUBAGENT_TYPES.has(subType) && modelMatches) {
           lastReviewSeq = seq;
         }
       } else if (isCliReview && !shellWriteHandled) {
@@ -2139,8 +2247,8 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS, accel =
 
 function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', promptTemplate = null, mcpMode = 'readonly' } = {}) {
   const readOnlyRule = mcpMode !== 'off'
-    ? 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) plus read-only MCP query tools (`gitnexus`, `context7`, `memorix` search/detail, or Atlassian get/search when enabled) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call mutating/write MCP tools or web/browser tools, and NEVER spawn subagents — leave all fixes to the main agent.'
-    : 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call MCP/web tools, and NEVER spawn subagents — leave all fixes to the main agent.';
+    ? 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`), use `Skill`, plus read-only MCP query tools from all MCP servers allowed by policy (e.g. `gitnexus`, `context7`, `memorix` search/detail, Atlassian get/search, read-only browser tools when enabled) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call mutating/write MCP tools or native WebFetch/WebSearch, and NEVER spawn subagents — leave all fixes to the main agent.'
+    : 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`Read`, `Grep`, `Glob`) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell/PowerShell commands or tests, NEVER call MCP or native WebFetch/WebSearch, and NEVER spawn subagents — leave all fixes to the main agent.';
   const depthRule = 'THOROUGH REVIEW: Read as many related files as needed to review thoroughly and accurately — inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests (batch `Read` calls in parallel for speed; skip lockfiles, `node_modules`, and build artifacts). Verify BOTH technical correctness (bugs, logic flaws, edge cases, security/data-loss risks, concurrency/race conditions, broken contracts/configs, missing tests) AND spec compliance against the Original User Request (if provided).';
   const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
   const criteriaBlock = promptTemplate?.text
@@ -2677,6 +2785,7 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
       windowsVerbatimArguments: launch.verbatim,
       windowsHide: true
     });
+    if (child.pid) ACTIVE_REVIEW_CHILDREN.add(child.pid);
 
     const bumpProgress = () => {
       if (settled || sawTerminal || !(stallTimeoutMs > 0)) return;
@@ -2720,8 +2829,10 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
       clearTimeout(resultKillTimer);
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (liveTickTimer) clearInterval(liveTickTimer);
+      try { child.stdin?.destroy(); } catch {}
       try { child.stdout?.destroy(); } catch {}
       try { child.stderr?.destroy(); } catch {}
+      if (child.pid) ACTIVE_REVIEW_CHILDREN.delete(child.pid);
       flushThinking(4);
       const elapsed = formatElapsed(Date.now() - startTime);
       emitProgress(
@@ -2964,21 +3075,34 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
 }
 
 async function runCliReview(opts) {
+  if (opts.hasUnknownFlag) {
+    process.stderr.write('[Review Gate] Unknown flag for --run\n');
+    process.exitCode = 2;
+    return;
+  }
   const cfg = loadConfig();
   const accel = await getAccel();
+  const cliEffort = opts.hasEffortFlag ? String(opts.effort || '').trim().toLowerCase() : '';
+  if (opts.hasEffortFlag && !isValidEffort(cliEffort)) {
+    process.stderr.write(`[Review Gate] Invalid effort for --run: "${opts.effort || ''}"\n`);
+    process.exitCode = 2;
+    return;
+  }
   let candidateModels = [];
   let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
   if (opts.hasModelFlag) {
-    const explicit = (opts.model || '').trim();
+    const explicit = withEffortOverride((opts.model || '').trim(), cliEffort);
     if (!isValidConfiguredModel(explicit)) {
-      process.stderr.write(`[Review Gate] Invalid model for --run: "${explicit}"\n`);
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${opts.model || ''}"\n`);
       process.exitCode = 2;
       return;
     }
     candidateModels = [explicit];
     modelPlan = accel.planModelCandidates([explicit], 'claude', { explicitModel: explicit });
   } else {
-    const configModels = getConfigModels(cfg).filter((m) => isValidConfiguredModel(m));
+    const configModels = getConfigModels(cfg)
+      .filter((m) => isValidConfiguredModel(m))
+      .map((m) => withEffortOverride(m, cliEffort));
     if (configModels.length === 0) {
       process.stderr.write(`[Review Gate] Invalid model for --run: "${cfg.model || ''}"\n`);
       process.exitCode = 2;
@@ -3147,8 +3271,11 @@ async function runCliReview(opts) {
   });
 
   if (opts.dryRun) {
+    const rawSpec = splitModelEffort(rawModel);
     process.stdout.write(`${JSON.stringify({
       model: rawModel,
+      resolvedModel: rawSpec.model,
+      effort: rawSpec.effort,
       models: candidateModels,
       skippedModels: modelPlan.skipped,
       cooldownMinutes: cfg.cooldownMinutes,
@@ -3305,7 +3432,9 @@ async function runCliReview(opts) {
         if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
         for (const d of passExtraReadDirs || []) addDirs.add(d);
         if (addDirs.size > 0) claudeArgs.push('--add-dir', ...addDirs);
-        if (activeModel !== 'inherit') claudeArgs.push('--model', activeModel);
+        const modelSpec = splitModelEffort(activeModel);
+        if (modelSpec.model && modelSpec.model.toLowerCase() !== 'inherit' && !modelSpec.model.startsWith('<') && SAFE_MODEL_RE.test(modelSpec.model)) claudeArgs.push('--model', modelSpec.model);
+        if (modelSpec.effort) claudeArgs.push('--effort', modelSpec.effort);
         return spawnClaudeReview(buildCliLaunch(target, claudeArgs), {
           cwd: effectiveCwd,
           input: passPrompt,
@@ -3991,7 +4120,31 @@ async function main() {
     return;
   }
   if (cliOpts.run) {
-    await runCliReview(cliOpts);
+    let runError = null;
+    try {
+      await runCliReview(cliOpts);
+    } catch (err) {
+      runError = err;
+      process.stderr.write(`[Review Gate] CLI review failed: ${err?.stack || err?.message || err}\n`);
+      if (typeof process.exitCode !== 'number' || process.exitCode === 0) process.exitCode = 1;
+    } finally {
+      for (const pid of ACTIVE_REVIEW_CHILDREN) killProcessTree(pid);
+      ACTIVE_REVIEW_CHILDREN.clear();
+      await new Promise((resolve) => {
+        if (process.stdout.writableLength === 0 && process.stderr.writableLength === 0) {
+          resolve();
+          return;
+        }
+        let pending = 2;
+        const done = () => {
+          pending -= 1;
+          if (pending <= 0) resolve();
+        };
+        try { process.stdout.write('', done); } catch { done(); }
+        try { process.stderr.write('', done); } catch { done(); }
+      });
+      process.exit(typeof process.exitCode === 'number' ? process.exitCode : (runError ? 1 : 0));
+    }
     return;
   }
 
@@ -4030,7 +4183,7 @@ async function main() {
       const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'claude');
       const activePrimary = modelPlan.candidates[0] || config.model;
-      const useCliMultiModel = modelPlan.candidates.length > 1 || !VALID_TIERS.has(activePrimary);
+      const useCliMultiModel = modelPlan.candidates.length > 1 || configRequiresCliReview(getConfigModels(config));
       const stopSessionId = resolvePayloadSessionId(payload, transcriptPath);
       const packetPath = useCliMultiModel
         ? writeReviewRequestPacket({
@@ -4085,8 +4238,8 @@ async function main() {
         ? `model đang dùng: \`${detectedModel}\` (cấu hình \`inherit\` → kế thừa model phiên hiện tại${detectedAlias ? `; truyền \`model: "${detectedAlias}"\`` : ''})`
         : `\`model: "${activePrimary}"\``;
       const invokeHint = !useCliMultiModel
-        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${agentModelHint}, có thể đổi qua \`/advisor\`; ghi model vào \`description\` — vd \`description: "Independent review · model: ${detectedModel}"\` — để dòng hiển thị advisor-readonly có model như agy)${parallelTierHint} — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
-        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${activePrimary}\`${fallbackNote} với lệnh \`${cliHint}\` (timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
+        ? `Hãy gọi \`Agent\` tool (\`subagent_type: "advisor-readonly"\`, fallback \`Explore\`, ${agentModelHint}, có thể đổi qua \`/advisor\`)${parallelTierHint} — hoặc chạy \`${cliHint}\` — với vai trò Independent Reviewer (CHỈ ĐỌC) để review thật kỹ và chuẩn:`
+        : `BẮT BUỘC chạy review độc lập chế độ CHỈ ĐỌC bằng đúng model \`${activePrimary}\`${fallbackNote} bằng đúng lệnh CLI \`${cliHint}\` (KHÔNG dùng Agent/advisor-readonly cho trường hợp này vì Agent chỉ nhận alias và không truyền được model/effort chính xác; timeout 30 phút / \`1800s\`, stream heartbeat + tiến độ đọc/thinking ra \`stderr\`; có thể đổi qua \`/advisor\`):`;
       const effMcpMode = accel.resolveEffectiveMcpConfig(config.mcp).mode;
       const mcpStopRule = effMcpMode !== 'off'
         ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file (`Read`/`Grep`/`Glob`), soi `git diff`, gọi MCP tool CHỈ ĐỌC trên TẤT CẢ MCP server đã cấu hình (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search`, browser tool chỉ đọc, ... bất kỳ tool chỉ đọc nào) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh shell/PowerShell thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay WebFetch/WebSearch. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (full file, caller, schema, config, test) và đối chiếu đúng/đủ với yêu cầu người dùng;'

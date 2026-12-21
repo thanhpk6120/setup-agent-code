@@ -39,6 +39,7 @@ function runHud(scriptPath, payload, homeDir, extraEnv = {}) {
     AWS_REGION: '',
     ANTHROPIC_VERTEX_PROJECT_ID: '',
     CLOUD_ML_REGION: '',
+    REVIEW_GATE_COOLDOWN_FILE: path.join(homeDir, 'review-gate-cooldowns.json'),
     ...extraEnv,
   };
   const res = spawnSync(process.execPath, [scriptPath], {
@@ -452,6 +453,73 @@ test('claude hud: renders Tier 1-3 fields (cost, lines, rate_limits, cache%, Tod
     assert.match(lines[2], /🎯 RALPH #2\/5/);
     assert.match(lines[2], /RG:opus/);
     assert.match(lines[2], /☑ 1\/3: Implementing HUD/);
+
+    // review-gate models ["inherit"] resolves to the current session model in the HUD badge.
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify({ enabled: true, models: ['inherit'] }));
+    const inheritOut = runHud(
+      CLAUDE_HUD,
+      { ...payload, model: { id: 'claude-sonnet-5', display_name: 'Claude Sonnet 5' } },
+      tmpHome,
+    );
+    assert.match(inheritOut.split('\n')[2], /RG:sonnet-5/);
+
+    // Effort suffix stays at the tail of the model name, matching agy style.
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify({ enabled: true, models: ['claude-opus-5-high', 'inherit'] }));
+    const suffixOut = runHud(CLAUDE_HUD, payload, tmpHome);
+    assert.match(suffixOut.split('\n')[2], /RG:opus-5-high/);
+    assert.doesNotMatch(suffixOut.split('\n')[2], /RG:opus-5:high/);
+
+    // Long model name: effort suffix must survive HUD truncation.
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify({ enabled: true, models: ['claude-haiku-4-5-20251001-high', 'inherit'] }));
+    const longSuffixOut = runHud(CLAUDE_HUD, payload, tmpHome);
+    assert.match(longSuffixOut.split('\n')[2], /RG:haiku-4-5-20251001-high/);
+  } finally {
+    U.trash(tmpHome);
+  }
+});
+
+test('claude hud: strips trailing "model: ..." suffix from advisor agent descriptions', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-hud-agent-desc-'));
+  try {
+    const claudeDir = path.join(tmpHome, '.claude');
+    const projDir = path.join(claudeDir, 'projects', 'proj-desc');
+    const wsDir = path.join(tmpHome, 'work', 'demo');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    const transcriptPath = path.join(projDir, 'sess-desc.jsonl');
+    fs.writeFileSync(transcriptPath, `${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'agent-desc-1',
+          name: 'Agent',
+          input: {
+            subagent_type: 'advisor-readonly',
+            description: 'Review exit cleanup fix · model: deepseek-ai/deepseek-v4.1-flash-1214 · extra'
+          }
+        }, {
+          type: 'tool_use',
+          id: 'agent-desc-2',
+          name: 'Agent',
+          input: {
+            subagent_type: 'advisor-readonly',
+            description: 'Check config model: sonnet'
+          }
+        }]
+      }
+    })}\n`, 'utf8');
+    const out = runHud(CLAUDE_HUD, {
+      session_id: 'sess-desc',
+      transcript_path: transcriptPath,
+      model: { id: 'claude-sonnet-5', display_name: 'Claude Sonnet 5' },
+      workspace: { current_dir: wsDir },
+      context_window: { remaining_percentage: 80 }
+    }, tmpHome);
+    assert.match(out, /Review exit cleanup fix/);
+    assert.doesNotMatch(out, /model:\s*deepseek/i);
+    assert.doesNotMatch(out, /deepseek/);
+    assert.match(out, /Check config model: sonnet/);
   } finally {
     U.trash(tmpHome);
   }

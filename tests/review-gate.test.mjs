@@ -72,6 +72,7 @@ function isolatedRunEnv(dir, extraEnv = {}) {
     TMP: tmpSub,
     REVIEW_GATE_PACKET_DIR: pktSub,
     REVIEW_GATE_CHECKPOINT_DIR: ckptSub,
+    REVIEW_GATE_COOLDOWN_FILE: path.join(dir, 'cooldowns.json'),
     REVIEW_GATE_NO_CACHE: '1',
     ...extraEnv
   };
@@ -81,6 +82,9 @@ function runHook(payload, configPath, hookPath = HOOK, extraEnv = null) {
   const env = { ...process.env };
   delete env.REVIEW_GATE_SKIP;
   env.REVIEW_GATE_PACKET_DIR = path.join(TMP_ROOT, 'packets');
+  env.REVIEW_GATE_COOLDOWN_FILE = configPath
+    ? `${configPath}.cooldowns.json`
+    : path.join(TMP_ROOT, 'test-cooldowns.json');
   if (extraEnv) Object.assign(env, extraEnv);
   if (configPath) env.REVIEW_GATE_CONFIG = configPath;
   else delete env.REVIEW_GATE_CONFIG;
@@ -1871,6 +1875,9 @@ test('claude review-gate enforces strict model matching and handles partial stre
   assert.equal(runHook({ stop_hook_active: false, transcript_path: t }, cfg, CLAUDE_HOOK).decision, 'block');
 
   fs.appendFileSync(t, `\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: 'advisor-readonly', model: 'claude-opus-5-5' } }] } })}`);
+  assert.equal(runHook({ stop_hook_active: false, transcript_path: t }, cfg, CLAUDE_HOOK).decision, 'block', 'Agent subagent must not clear review gate when exact model requires CLI');
+
+  fs.appendFileSync(t, `\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: `node "${CLAUDE_HOOK}" --run --model claude-opus-5-5 --files app.js` } }] } })}`);
   assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: t }, cfg, CLAUDE_HOOK), {});
 
   const mockScript = path.join(dir, 'mock-claude-stream.mjs');
@@ -1906,6 +1913,174 @@ test('claude review-gate enforces strict model matching and handles partial stre
   assert.equal(errRes.status, 1);
   assert.equal(errRes.stdout.trim(), '');
   assert.ok(errRes.stderr.includes('SECRET API FAILURE'));
+});
+
+test('claude review-gate splits effort suffix from model name, requires CLI over Agent, and passes --effort', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const x = 1;\n');
+  const cfg = path.join(dir, 'claude-effort.json');
+  fs.writeFileSync(cfg, JSON.stringify({ enabled: true, models: ['claude-opus-5-high', 'inherit'] }));
+  const transcript = path.join(dir, 'claude-effort.jsonl');
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', model: 'deepseek-ai/deepseek-v4.1-flash-1214', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'app.js' } }] } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: 'advisor-readonly', description: 'review' } }] } })
+  ].join('\n'));
+
+  const blocked = runHook({ stop_hook_active: false, transcript_path: transcript }, cfg, CLAUDE_HOOK);
+  assert.equal(blocked.decision, 'block', 'Agent subagent must not clear configured exact model + effort');
+  assert.ok(blocked.reason.includes('claude-opus-5-high'));
+  assert.ok(blocked.reason.includes('--run'));
+  assert.ok(blocked.reason.includes('KHÔNG dùng Agent/advisor-readonly'));
+
+  const dryRes = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--dry-run', '--cwd', repoDir, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg })
+  });
+  assert.equal(dryRes.status, 0, dryRes.stderr);
+  const dryOut = JSON.parse(dryRes.stdout);
+  assert.equal(dryOut.model, 'claude-opus-5-high');
+  assert.equal(dryOut.resolvedModel, 'claude-opus-5');
+  assert.equal(dryOut.effort, 'high');
+
+  fs.appendFileSync(transcript, `\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: `node "${CLAUDE_HOOK}" --run --files app.js` } }] } })}`);
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: transcript }, cfg, CLAUDE_HOOK), {});
+
+  const argsLog = path.join(dir, 'claude-args.json');
+  const mockScript = path.join(dir, 'mock-claude-effort.mjs');
+  fs.writeFileSync(mockScript, [
+    'import fs from "node:fs";',
+    'fs.readFileSync(0, "utf8");',
+    'const args = process.argv.slice(2);',
+    'fs.writeFileSync(process.env.ARGS_LOG, JSON.stringify(args));',
+    'const mi = args.indexOf("--model");',
+    'const ei = args.indexOf("--effort");',
+    'if (mi < 0 || args[mi + 1] !== "claude-opus-5") process.exit(7);',
+    'if (ei < 0 || args[ei + 1] !== "high") process.exit(8);',
+    'if (args.includes("claude-opus-5-high")) process.exit(6);',
+    'console.log(JSON.stringify({ type: "system", subtype: "init", model: "claude-opus-5" }));',
+    'console.log(JSON.stringify({ type: "result", is_error: false, result: "OK — no issues" }));'
+  ].join('\n'));
+  const shim = path.join(dir, process.platform === 'win32' ? 'mock-claude-effort.cmd' : 'mock-claude-effort.sh');
+  if (process.platform === 'win32') fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`);
+  else { fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`); fs.chmodSync(shim, 0o755); }
+
+  const runRes = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--cwd', repoDir, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg, REVIEW_GATE_CLAUDE_BIN: shim, ARGS_LOG: argsLog })
+  });
+  assert.equal(runRes.status, 0, runRes.stderr);
+  assert.equal(runRes.stdout.trim(), 'OK — no issues');
+  assert.ok(runRes.stderr.includes('Starting Claude read-only review (model: claude-opus-5-high'));
+  const logged = JSON.parse(fs.readFileSync(argsLog, 'utf8'));
+  assert.equal(logged[logged.indexOf('--model') + 1], 'claude-opus-5');
+  assert.equal(logged[logged.indexOf('--effort') + 1], 'high');
+
+  // Manual CLI --effort flag is parsed, validated, and accepted as CLI review evidence.
+  const flagRes = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--model', 'claude-opus-5', '--effort', 'high', '--cwd', repoDir, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg, REVIEW_GATE_CLAUDE_BIN: shim, ARGS_LOG: argsLog })
+  });
+  assert.equal(flagRes.status, 0, flagRes.stderr);
+  assert.equal(flagRes.stdout.trim(), 'OK — no issues');
+  const flagDry = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--dry-run', '--model', 'claude-opus-5', '--effort', 'medium', '--cwd', repoDir, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg })
+  });
+  assert.equal(flagDry.status, 0, flagDry.stderr);
+  const flagDryOut = JSON.parse(flagDry.stdout);
+  assert.equal(flagDryOut.model, 'claude-opus-5-medium');
+  assert.equal(flagDryOut.resolvedModel, 'claude-opus-5');
+  assert.equal(flagDryOut.effort, 'medium');
+  const badEffort = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--effort', 'bogus', '--cwd', repoDir, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg, REVIEW_GATE_CLAUDE_BIN: shim })
+  });
+  assert.equal(badEffort.status, 2);
+  const flagTranscript = path.join(dir, 'claude-effort-flag.jsonl');
+  fs.writeFileSync(flagTranscript, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'app.js' } }] } })
+  ].join('\n'));
+  fs.appendFileSync(flagTranscript, `\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: `node "${CLAUDE_HOOK}" --run --model claude-opus-5 --effort high --files app.js` } }] } })}`);
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: flagTranscript }, cfg, CLAUDE_HOOK), {});
+
+  // Effort override that differs from configured model must NOT clear the gate.
+  for (const badCmd of [
+    `node "${CLAUDE_HOOK}" --run --effort low --files app.js`,
+    `node "${CLAUDE_HOOK}" --run --model claude-opus-5-high --effort low --files app.js`
+  ]) {
+    const badTr = path.join(dir, `claude-effort-bad-${badCmd.includes('--model') ? 'model' : 'flag'}.jsonl`);
+    fs.writeFileSync(badTr, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'app.js' } }] } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: badCmd } }] } })
+    ].join('\n'));
+    assert.equal(runHook({ stop_hook_active: false, transcript_path: badTr }, cfg, CLAUDE_HOOK).decision, 'block', badCmd);
+  }
+
+  // Cooldown of the configured exact model must not flip Stop hook to Agent mode.
+  const cdDir = makeTempDir();
+  const cdTr = path.join(cdDir, 'claude-cd.jsonl');
+  fs.writeFileSync(cdTr, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'app.js' } }] } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: 'advisor-readonly', description: 'review' } }] } })
+  ].join('\n'));
+  const cdCfg = path.join(cdDir, 'claude-cd-cfg.json');
+  fs.writeFileSync(cdCfg, JSON.stringify({ enabled: true, models: ['claude-opus-5-high', 'inherit'] }));
+  const cdFile = path.join(cdDir, 'claude-cd-cooldown.json');
+  fs.writeFileSync(cdFile, JSON.stringify({ 'claude-opus-5-high': { blockedUntil: Date.now() + 600_000, reason: '429' } }));
+  const cdBlocked = runHook({ stop_hook_active: false, transcript_path: cdTr }, cdCfg, CLAUDE_HOOK, { REVIEW_GATE_COOLDOWN_FILE: cdFile });
+  assert.equal(cdBlocked.decision, 'block');
+  assert.ok(cdBlocked.reason.includes('--run'));
+  assert.ok(cdBlocked.reason.includes('KHÔNG dùng Agent/advisor-readonly'));
+  fs.appendFileSync(cdTr, `\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: `node "${CLAUDE_HOOK}" --run --files app.js` } }] } })}`);
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: cdTr }, cdCfg, CLAUDE_HOOK, { REVIEW_GATE_COOLDOWN_FILE: cdFile }), {});
+
+  // Inherit must ignore placeholder transcript models such as <synthetic> and omit --model.
+  const synDir = makeTempDir();
+  const synRepo = path.join(synDir, 'repo');
+  fs.mkdirSync(synRepo, { recursive: true });
+  fs.writeFileSync(path.join(synRepo, 'app.js'), 'export const x = 1;\n');
+  const synCfg = path.join(synDir, 'claude-inherit.json');
+  fs.writeFileSync(synCfg, JSON.stringify({ enabled: true, models: ['inherit'] }));
+  const synTr = path.join(synDir, 'claude-synthetic.jsonl');
+  fs.writeFileSync(synTr, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'placeholder' }] } })
+  ].join('\n'));
+  const synMock = path.join(synDir, 'mock-claude-inherit.mjs');
+  fs.writeFileSync(synMock, [
+    'import fs from "node:fs";',
+    'fs.readFileSync(0, "utf8");',
+    'if (process.argv.includes("--model")) process.exit(5);',
+    'console.log(JSON.stringify({ type: "system", subtype: "init", model: "claude-opus-5" }));',
+    'console.log(JSON.stringify({ type: "result", is_error: false, result: "OK — no issues" }));'
+  ].join('\n'));
+  const synShim = path.join(synDir, process.platform === 'win32' ? 'mock-claude-inherit.cmd' : 'mock-claude-inherit.sh');
+  if (process.platform === 'win32') fs.writeFileSync(synShim, `@echo off\r\n"${process.execPath}" "${synMock}" %*\r\n`);
+  else { fs.writeFileSync(synShim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${synMock}" "$@"\n`); fs.chmodSync(synShim, 0o755); }
+  const synRes = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--cwd', synRepo, '--transcript', synTr, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(synDir, { REVIEW_GATE_CONFIG: synCfg, REVIEW_GATE_CLAUDE_BIN: synShim, ANTHROPIC_MODEL: '', CLAUDE_MODEL: '' })
+  });
+  assert.equal(synRes.status, 0, synRes.stderr);
+  assert.equal(synRes.stdout.trim(), 'OK — no issues');
+
+  // Router-rewritten backend id from transcript must not be forwarded as --model on inherit.
+  fs.writeFileSync(synTr, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', model: 'deepseek-ai/deepseek-v4.1-flash-1214', content: [{ type: 'text', text: 'placeholder' }] } })
+  ].join('\n'));
+  const synRes2 = spawnSync(process.execPath, [CLAUDE_HOOK, '--run', '--cwd', synRepo, '--transcript', synTr, '--files', 'app.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(synDir, { REVIEW_GATE_CONFIG: synCfg, REVIEW_GATE_CLAUDE_BIN: synShim, ANTHROPIC_MODEL: '', CLAUDE_MODEL: '' })
+  });
+  assert.equal(synRes2.status, 0, synRes2.stderr);
+  assert.equal(synRes2.stdout.trim(), 'OK — no issues');
 });
 
 test('codex review-gate allows read-only shell commands, blocks mutations, and passes disk-full-read-access cleanly', () => {
@@ -4749,7 +4924,22 @@ test('claude review-gate treats explicit shell file writes as edits and ignores 
     ['Set-Content -Path:out.js -Value:y', 'out.js'],
     ['Set-Content -Pat out.js -Val y', 'out.js'],
     ['Set-Content -Encoding:UTF8 out.js -Value hi', 'out.js'],
-    [String.raw`Set-Content -Path $env:TEMP\out.js2 -Value x`, 'out.js2'],
+    [String.raw`Set-Content -Path $env:TEMP\out.js2 -Value x`, null],
+    [String.raw`Copy-Item -Path $dst -Destination $bak`, null],
+    [String.raw`echo hi > $out.js`, null],
+    [String.raw`echo hi > docs/$NAME.md`, null],
+    [String.raw`rm src/$BASE.js`, null],
+    [String.raw`Set-Content -Path %TEMP%\out.js -Value x`, null],
+    [String.raw`echo hi > "$dir/notes.md"`, null],
+    [String.raw`Set-Content -Path "$tmp\notes.md" -Value x`, null],
+    [String.raw`echo hi > %PROGRAMFILES(X86)%\notes.md`, null],
+    [String.raw`echo hi > '$literal.js'`, '$literal.js'],
+    [String.raw`cp src/'$literal'.js dst`, 'src/$literal.js'],
+    [String.raw`echo x > "logs/run.$$.log"`, null],
+    [String.raw`rm -f "$@"`, null],
+    [String.raw`echo x > 'logs/'$NAME.md`, null],
+    [String.raw`Set-Content "-Path:$env:TEMP\out.js" -Value x`, null],
+    [String.raw`dd if=in.bin "of=$OUT/f"`, null],
     ['echo hi > "src\\file.js"', 'src\\file.js'],
     ['Set-Content -Path C:\\repo\\out.js -Value x', 'C:\\repo\\out.js'],
     ["echo x > '$null'", '$null'],
@@ -4765,6 +4955,17 @@ test('claude review-gate treats explicit shell file writes as edits and ignores 
     assert.equal(res.decision, 'block', `expected block for: ${command}`);
     if (target) assert.ok(res.reason.includes(target), `expected target ${target} in reason for: ${command}`);
   }
+  const unresolvedVarRes = run(String.raw`Copy-Item -Path $dst -Destination $bak`);
+  assert.ok(!unresolvedVarRes.reason.includes('$dst') && !unresolvedVarRes.reason.includes('$bak'), unresolvedVarRes.reason);
+  const envVarRes = run(String.raw`Set-Content -Path $env:TEMP\out.js2 -Value x`);
+  assert.ok(!envVarRes.reason.includes('$env:TEMP') && !envVarRes.reason.includes('out.js2'), envVarRes.reason);
+  for (const embedded of [String.raw`echo hi > docs/$NAME.md`, String.raw`rm src/$BASE.js`, String.raw`Set-Content -Path %TEMP%\out.js -Value x`, String.raw`echo hi > "$dir/notes.md"`, String.raw`Set-Content -Path "$tmp\notes.md" -Value x`, String.raw`echo hi > %PROGRAMFILES(X86)%\notes.md`, String.raw`echo x > "logs/run.$$.log"`, String.raw`rm -f "$@"`, String.raw`echo x > 'logs/'$NAME.md`, String.raw`Set-Content "-Path:$env:TEMP\out.js" -Value x`, String.raw`dd if=in.bin "of=$OUT/f"`]) {
+    const emRes = run(embedded);
+    assert.ok(!/\$NAME|\$BASE|\$dir|\$tmp|\$env|%TEMP%|\$literal|%PROGRAMFILES|\$\$|\$@|\$OUT|\$null\.txt/i.test(emRes.reason), `embedded variable must not be literal: ${emRes.reason}`);
+  }
+  const nullSuffixRes = run(String.raw`echo x > "$null.txt"`);
+  assert.equal(nullSuffixRes.decision, 'block');
+  assert.ok(!nullSuffixRes.reason.includes('$null.txt'), nullSuffixRes.reason);
 
   const nonWrites = [
     'echo hi > /dev/null',
@@ -4815,6 +5016,9 @@ test('claude review-gate treats explicit shell file writes as edits and ignores 
   const psNestedRes = runTool('PowerShell', 'pwsh -Command "echo `> nested.js"');
   assert.equal(psNestedRes.decision, 'block');
   assert.ok(psNestedRes.reason.includes('nested.js'));
+  const psLiteralRes = runTool('PowerShell', String.raw`Set-Content -Path '$env:TEMP\out.js' -Value x`);
+  assert.equal(psLiteralRes.decision, 'block');
+  assert.ok(psLiteralRes.reason.includes(String.raw`$env:TEMP\out.js`), psLiteralRes.reason);
 
   const reviewLine = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Bash', input: { command: 'node C:/mock/review-gate.mjs --run --files a.js' } }] } });
   assert.deepEqual(run('echo hi > out.js', [reviewLine]), {});
@@ -4858,7 +5062,7 @@ test('claude review-gate treats explicit shell file writes as edits and ignores 
   assert.equal(modelRes.decision, 'block');
   assert.ok(modelRes.reason.includes('claude-sonnet-5'));
   assert.ok(modelRes.reason.includes('model: "sonnet"'));
-  assert.ok(modelRes.reason.includes('description: "Independent review · model: claude-sonnet-5"'));
+  assert.ok(!modelRes.reason.includes('description: "Independent review · model:'));
 
   // A trailing sidechain/subagent model must not override the main session model.
   const sidechainTranscript = path.join(dir, 'claude-shell-sidechain.jsonl');

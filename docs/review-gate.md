@@ -17,7 +17,7 @@ Cấu hình mặc định:
 
 ```json
 {
-  "_comment": "Priority list of review models. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis. mcp.mode='readonly' enables read-only MCP tools; sessionPersistence='none' cleans/archives temporary review sessions so /resume stays uncluttered.",
+  "_comment": "Priority list of review models. Claude Code only: append an effort suffix (-low/-medium/-high/-xhigh/-max) to a model name, e.g. claude-opus-5-high, to run that model with --effort via CLI. If a model hits HTTP 429 rate-limit/quota, it is locked for cooldownMinutes and review-gate falls back to the next model (other errors still fall back without locking cooldown). Parallel mode runs multi-worker reviews with fail-closed synthesis. mcp.mode='readonly' enables read-only MCP tools; sessionPersistence='none' cleans/archives temporary review sessions so /resume stays uncluttered.",
   "enabled": true,
   "models": [
     "inherit"
@@ -26,10 +26,7 @@ Cấu hình mặc định:
   "mcp": {
     "mode": "readonly",
     "allowServers": [],
-    "denyServers": [
-      "cloakbrowser",
-      "agy-powertools_external"
-    ]
+    "denyServers": ["cloakbrowser", "agy-powertools_external"]
   },
   "sessionPersistence": "none",
   "parallel": {
@@ -43,16 +40,18 @@ Cấu hình mặc định:
 }
 ```
 
+> Template Claude Code (`templates/claude/review-gate.json`) mặc định dùng `models: ["claude-opus-5-high", "inherit"]` (model cụ thể + hậu tố effort ⇒ chạy CLI) và `mcp.denyServers: []` (mở mọi MCP server cấu hình user-level trong `~/.claude.json` hoặc `$CLAUDE_CONFIG_DIR/.claude.json` + `mcp.json` bằng tool chỉ đọc; CLI review dùng `--strict-mcp-config` nên `.mcp.json` của project không được gộp); các agent khác giữ `["inherit"]` và deny list mặc định `["cloakbrowser", "agy-powertools_external"]` (Antigravity có danh sách model riêng).
+
 ### Giải thích từng trường
 
 | Trường | Kiểu | Mặc định | Ý nghĩa |
 |---|---|---|---|
 | `enabled` | `boolean` | `true` | Bật/tắt toàn bộ Stop-hook `review-gate`. |
-| `models` | `string[]` | `["inherit"]` | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Khi model đầu gặp lỗi HTTP `429` (rate-limit/quota), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp (các lỗi khác vẫn fallback trong lượt chạy hiện tại nhưng không khóa cooldown). |
+| `models` | `string[]` | `["inherit"]` (Claude: `["claude-opus-5-high", "inherit"]`) | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Ở Claude runner, model có thể gắn hậu tố effort `-low`, `-medium`, `-high`, `-xhigh`, `-max` (vd `claude-opus-5-high`) và được tách thành `--model claude-opus-5 --effort high` (các runner khác dùng nguyên tên model, không tách hậu tố; không có trường `effort` riêng). Khi model đầu gặp lỗi HTTP `429` (rate-limit/quota), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp (các lỗi khác vẫn fallback trong lượt chạy hiện tại nhưng không khóa cooldown). |
 | `cooldownMinutes` | `number` | `30` | Thời gian khóa model khi gặp lỗi `429` (phút). Đặt `0` để tắt cooldown. |
 | `mcp.mode` | `"readonly" \| "off"` | `"readonly"` | Cho phép gọi MCP tool chỉ đọc (`gitnexus`, `context7`, `memorix` search/detail, Atlassian get/search...) trong chế độ `advisor-readonly`, đồng thời chặn cứng MCP ghi/sửa/xóa. |
 | `mcp.allowServers` | `string[]` | `[]` | Danh sách trắng tên MCP server được phép (rỗng = mọi server trừ `denyServers`). |
-| `mcp.denyServers` | `string[]` | `["cloakbrowser", "agy-powertools_external"]` | Danh sách MCP server tắt mặc định trong review-gate. |
+| `mcp.denyServers` | `string[]` | Claude template: `[]`; các agent/template khác: `["cloakbrowser", "agy-powertools_external"]` | Danh sách MCP server tắt mặc định trong review-gate. Với template Claude (`mcp.denyServers: []`), mọi MCP server cấu hình user-level (`~/.claude.json` hoặc `$CLAUDE_CONFIG_DIR/.claude.json` + `mcp.json`) đều dùng được bằng tool chỉ đọc (kể cả read-only browser tools); CLI review dùng `--strict-mcp-config` nên `.mcp.json` của project không được gộp; tool ghi/xóa MCP vẫn bị chặn. Nếu config thiếu key `mcp` hoặc `denyServers` không phải array, effective deny fallback về `["cloakbrowser", "agy-powertools_external"]` (kể cả Claude). |
 | `sessionPersistence` | `"none" \| "archive" \| "keep"` | `"none"` | `"none"`: không lưu / tự dọn phiên review tạm (Claude `--no-session-persistence`, Codex `--ephemeral`, OpenCode `--archived`, Antigravity tự dọn `childConvId`) để không làm rác `/resume`; `"archive"`: ẩn khỏi `/resume` nhưng giữ transcript; `"keep"`: giữ nguyên. |
 | `parallel.enabled` | `boolean` | `true` | Bật/tắt chạy nhiều worker/subagent song song. |
 | `parallel.mode` | `"auto" \| "shard" \| "perspective"` | `"auto"` | Chiến lược phân tách công việc song song (xem Mục 2). |
@@ -77,7 +76,7 @@ Cấu hình mặc định:
 ### Cơ chế đảm bảo không sót lỗi (Fail-Closed)
 - Bất kỳ worker nào lỗi, timeout, stall, hoặc trả về rỗng → **toàn bộ lượt review fail (không cho pass)**.
 - Khi `synthesis: true` (mặc định), một pass **Cross-Cutting Synthesis** đọc báo cáo của tất cả worker để kiểm tra tương tác liên-module (imports, schemas, shared contracts, spec tổng thể) và loại trùng findings. Nếu synthesis fail → **fail-closed**.
-- Ở chế độ **native subagent** (`inherit`/`flash`/`pro` trên Antigravity, Claude Code, Codex CLI, OpenCode, OMP), Stop hook tự hướng dẫn spawn đồng thời nhiều `advisor-readonly` subagent trong cùng 1 batch khi số file đạt `minFiles` (không tốn cold-start CLI).
+- Ở chế độ **native subagent** (`inherit`/`flash`/`pro` trên Antigravity, Claude Code, Codex CLI, OpenCode, OMP), Stop hook tự hướng dẫn spawn đồng thời nhiều `advisor-readonly` subagent trong cùng 1 batch khi số file đạt `minFiles` (không tốn cold-start CLI). Với Claude Code, khi cấu hình model cụ thể hoặc có hậu tố effort (vd `claude-opus-5-high`) hoặc nhiều model fallback, review bắt buộc chạy qua CLI `--run`; subagent `Agent` không được tính là đã review.
 
 ---
 
@@ -93,15 +92,15 @@ Cấu hình mặc định:
 | `/advisor parallel auto [1..5]` | Chọn chế độ `auto` (kèm tùy chọn `maxWorkers`). |
 | `/advisor parallel shard [1..5]` | Chỉ dùng chia theo file/module (`shard`). |
 | `/advisor parallel perspective [1..5]` | Chỉ dùng chia theo góc độ (`perspective`). |
-| `/advisor mcp <readonly|off>` | Bật MCP chỉ đọc (`readonly`, mặc định) hoặc tắt toàn bộ MCP (`off`) cho `advisor-readonly` / `--run`. |
-| `/advisor sessions <none|archive|keep>` | Kiểm soát lưu lịch sử `/resume` cho phiên review (`none` tự xóa/bỏ lưu, `archive` ẩn khỏi danh sách chính trên Antigravity, `keep` giữ lại). |
+| `/advisor mcp <readonly\|off>` | Bật MCP chỉ đọc (`readonly`, mặc định) hoặc tắt toàn bộ MCP (`off`) cho `advisor-readonly` / `--run`. |
+| `/advisor sessions <none\|archive\|keep>` | Kiểm soát lưu lịch sử `/resume` cho phiên review (`none` tự xóa/bỏ lưu, `archive` ẩn khỏi danh sách chính trên Antigravity, `keep` giữ lại). |
 
 ---
 
 ## 4. Biến môi trường & Cờ CLI (`--run`)
 
 Các cờ chạy trực tiếp cho CLI runner (`review-gate.mjs --run` / `review-gate-run.mjs --run`):
-- `--dry-run`: Xuất JSON kế hoạch chạy (model, `parallel`, `accel.strategy`, `accel.shardCount`, prompt) mà không gọi LLM.
+- `--dry-run`: Xuất JSON kế hoạch chạy (`model`, `parallel`, `accel.strategy`, `accel.shardCount`, prompt) mà không gọi LLM; riêng Claude runner có thêm `resolvedModel` và `effort` (sau khi tách hậu tố effort khỏi `model`).
 - `--no-shard`: Tắt song song cho duy nhất lượt chạy này.
 - `--full` / `--no-cache` / `--reset-checkpoint`: Bỏ qua incremental checkpoint, chạy full review.
 - `--no-precheck`: Bỏ qua local static pre-checks.
