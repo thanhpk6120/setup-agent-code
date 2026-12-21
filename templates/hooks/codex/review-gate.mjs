@@ -2666,7 +2666,7 @@ function pruneStaleReports() {
         if (stale.length >= 20) break;
       } catch {}
     }
-    for (const retiredPath of stale) trashFileSafe(retiredPath);
+    if (stale.length > 0) trashFilesSafe(stale);
   } catch {}
 }
 
@@ -3021,19 +3021,18 @@ const WIN_TRASH_FILE_PS = [
   '}'
 ].join('; ');
 
-function trashFileSafe(filePath) {
-  if (!filePath) return;
-  try {
-    if (!fs.lstatSync(filePath).isFile()) return;
-  } catch {
-    return;
-  }
+function trashFilesSafe(filePaths) {
+  const existing = (Array.isArray(filePaths) ? filePaths : []).filter((p) => {
+    if (!p) return false;
+    try { return fs.lstatSync(p).isFile(); } catch { return false; }
+  });
+  if (existing.length === 0) return;
   if (process.platform === 'win32') {
     try {
       spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_TRASH_FILE_PS], {
         encoding: 'utf8',
-        timeout: 5000,
-        env: { ...process.env, REVIEW_GATE_TRASH_PATHS: JSON.stringify([filePath]) },
+        timeout: 15_000,
+        env: { ...process.env, REVIEW_GATE_TRASH_PATHS: JSON.stringify(existing) },
         stdio: ['ignore', 'ignore', 'ignore'],
         windowsHide: true
       });
@@ -3042,15 +3041,15 @@ function trashFileSafe(filePath) {
   }
   if (process.platform === 'darwin') {
     const trashDir = path.join(os.homedir(), '.Trash');
-    try {
-      fs.mkdirSync(trashDir, { recursive: true });
-      fs.renameSync(filePath, path.join(trashDir, `${path.basename(filePath)}.${Date.now()}`));
-    } catch {}
+    try { fs.mkdirSync(trashDir, { recursive: true }); } catch {}
+    for (const fp of existing) {
+      try { fs.renameSync(fp, path.join(trashDir, `${path.basename(fp)}.${Date.now()}`)); } catch {}
+    }
     return;
   }
-  for (const [cmd, args] of [['gio', ['trash', filePath]], ['trash-put', [filePath]]]) {
+  for (const [cmd, args] of [['gio', ['trash', ...existing]], ['trash-put', existing]]) {
     try {
-      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'ignore', 'ignore'] });
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'ignore', 'ignore'] });
       if (r.status === 0) return;
     } catch {}
   }
@@ -3059,10 +3058,14 @@ function trashFileSafe(filePath) {
     'Trash',
     'files'
   );
-  try {
-    fs.mkdirSync(xdgTrashFiles, { recursive: true });
-    fs.renameSync(filePath, path.join(xdgTrashFiles, `${path.basename(filePath)}.${Date.now()}`));
-  } catch {}
+  try { fs.mkdirSync(xdgTrashFiles, { recursive: true }); } catch {}
+  for (const fp of existing) {
+    try { fs.renameSync(fp, path.join(xdgTrashFiles, `${path.basename(fp)}.${Date.now()}`)); } catch {}
+  }
+}
+
+function trashFileSafe(filePath) {
+  trashFilesSafe([filePath]);
 }
 
 function isOwnedRegularFile(filePath) {
