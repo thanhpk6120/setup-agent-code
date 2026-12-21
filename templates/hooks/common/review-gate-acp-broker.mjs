@@ -58,14 +58,15 @@ export function isQuotaErrorResponse(text) {
   ) {
     return false;
   }
-  const looksLikeJsonErrorPayload = /^(?:⚠\s*)?(?:(?:API\s+)?Error\s*:\s*|Failed\s*:\s*|HTTP\s+429\b[^[{]{0,80})?[[{]/i.test(trimmed);
+  const looksLikeJsonErrorPayload = /^(?:⚠\s*)?(?:[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*|HTTP\s+429\b[^[{]{0,80})?[[{]/i.test(trimmed);
   return (
-    /^(?:⚠\s*)?(?:(?:API\s+)?Error\s*:\s*|Failed\s*:\s*|HTTP\s+429\b\s*[:-]?\s*)?(?:RESOURCE_EXHAUSTED|(?:insufficient[_\s-]+)?quota(?:\s+has\s+been)?\s+exceeded|insufficient[_\s-]+quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b/i.test(trimmed)
-    || /^(?:⚠\s*)?(?:(?:API\s+)?Error\s*:\s*|Failed\s*:\s*)?(?:HTTP\s+)?429\b/i.test(trimmed)
+    /^(?:⚠\s*)?(?:[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*(?:\[\s*429\s*\]\s*)?|HTTP\s+429\b\s*[:-]?\s*)?(?:RESOURCE_EXHAUSTED|(?:insufficient[_\s-]+)?quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|insufficient[_\s-]+quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b/i.test(trimmed)
+    || /^(?:⚠\s*)?(?:[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*)?(?:HTTP\s+)?\[?\s*429\s*\]?\b/i.test(trimmed)
+    || /\bexceeded\s+your\s+(?:current\s+)?quota\b/i.test(trimmed)
     || /^(?:⚠\s*)?[^\r\n]{0,120}\(\s*code\s+429\s*\)/i.test(trimmed)
     || (looksLikeJsonErrorPayload && (
       /"(?:type|code|status)"\s*:\s*"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)"/i.test(trimmed)
-      || /"(?:code|status)"\s*:\s*429\b/i.test(trimmed)
+      || /"(?:code|status|statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b/i.test(trimmed)
     ))
   );
 }

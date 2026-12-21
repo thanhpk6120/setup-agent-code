@@ -1371,6 +1371,13 @@ test('isQuotaErrorResponse accurately classifies quota errors without false posi
   assert.equal(isQuotaErrorResponse('{"error":{"code":"rate_limit_exceeded","message":"Rate limit reached"}}'), true);
   assert.equal(isQuotaErrorResponse('429: model overloaded'), true);
   assert.equal(isQuotaErrorResponse('⚠ 429 Too Busy'), true);
+  assert.equal(isQuotaErrorResponse('RateLimitError: 429 rate limit hit'), true);
+  assert.equal(isQuotaErrorResponse('APIError: 429 Too Many Requests'), true);
+  assert.equal(isQuotaErrorResponse('APICallError: 429 failed'), true);
+  assert.equal(isQuotaErrorResponse('HTTPError: 429'), true);
+  assert.equal(isQuotaErrorResponse('AGY_ERROR: [429] RESOURCE_EXHAUSTED'), true);
+  assert.equal(isQuotaErrorResponse('You exceeded your current quota, please check your plan and billing details.'), true);
+  assert.equal(isQuotaErrorResponse('{"statusCode":429,"message":"Too many requests"}'), true);
   const longGoogleJson = JSON.stringify({
     error: {
       code: 429,
@@ -1404,6 +1411,11 @@ test('runBackendChain short-circuits all extended 429/quota formats without call
     'Error: 429',
     '429: model overloaded',
     '⚠ 429 Too Busy',
+    'RateLimitError: 429 rate limit hit',
+    'APIError: 429 Too Many Requests',
+    'AGY_ERROR: [429] RESOURCE_EXHAUSTED',
+    'You exceeded your current quota, please check your plan and billing details.',
+    '{"statusCode":429,"message":"Too many requests"}',
     'Failed: quota has been exceeded',
     'ACP RPC error (429): too busy',
     'ACP RPC error (-32603): Internal error | data={"status":"RESOURCE_EXHAUSTED","code":429}'
@@ -1570,5 +1582,59 @@ test('probeBrokerStatus marks protocolVersion 2 as outdated and 3 with capabilit
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('runViaOrca rejects quota text on succeeded state and preserves error detail on failed state', async () => {
+  const tmpDir = mkTestDir('rg-orca-quota-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  process.env.REVIEW_GATE_ORCA_SESSIONS = path.join(tmpDir, 'orca-sessions');
+  try {
+    // Case 1: succeeded worker returns 429 text -> ok: false with quota error preserved
+    const rSucceededQuota = await runViaOrca({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'orca-q-1',
+      model: 'claude-opus-5-5-high',
+      prompt: 'review',
+      checkReady: false,
+      allowUnenforcedOrca: true,
+      timeoutMs: 5_000,
+      pollMs: 10,
+      execOrcaFn: (args) => {
+        if (args[1] === 'worker-start') return { status: 0, stdout: 'dispatchId=ctx_q1 taskId=t1 runId=r1 state=ready\n', stderr: '' };
+        if (args[1] === 'worker-show') return { status: 0, stdout: JSON.stringify({ result: { state: 'succeeded', updatedAt: 't1', report: '⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded' } }), stderr: '' };
+        return { status: 0, stdout: '', stderr: '' };
+      }
+    });
+    assert.equal(rSucceededQuota.ok, false);
+    assert.match(rSucceededQuota.fallbackReason, /RESOURCE_EXHAUSTED/i);
+
+    // Case 2: failed worker carries error in result.error -> fallbackReason keeps 429 detail for runBackendChain
+    const rFailedQuota = await runBackendChain({
+      config: { backends: ['orca', 'cli'], allowUnenforcedOrca: true },
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'orca-q-2',
+      model: 'claude-opus-5-5-high',
+      prompt: 'review',
+      orcaRunner: (opts) => runViaOrca({
+        ...opts,
+        checkReady: false,
+        timeoutMs: 5_000,
+        pollMs: 10,
+        execOrcaFn: (args) => {
+          if (args[1] === 'worker-start') return { status: 0, stdout: 'dispatchId=ctx_q2 taskId=t2 runId=r2 state=ready\n', stderr: '' };
+          if (args[1] === 'worker-show') return { status: 0, stdout: JSON.stringify({ result: { state: 'failed', updatedAt: 't2', error: 'HTTP 429 RESOURCE_EXHAUSTED' } }), stderr: '' };
+          return { status: 0, stdout: '', stderr: '' };
+        }
+      })
+    });
+    assert.equal(rFailedQuota.handled, false);
+    assert.equal(rFailedQuota.rateLimited, true);
+    assert.match(rFailedQuota.rateLimitReason, /HTTP 429 RESOURCE_EXHAUSTED/i);
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
   }
 });

@@ -624,12 +624,23 @@ function parseDispatchReceipt(stdout) {
 
 function extractWorkerVerdict(workerShowData) {
   if (workerShowData?.ok === false) {
-    return { ok: false, status: '', reportText: '', signature: '' };
+    return { ok: false, status: '', reportText: '', errorText: '', signature: '' };
   }
   const result = workerShowData?.result || workerShowData || {};
   const status = String(result.state || result.status || result.outcome || '').toLowerCase();
   const reportText = String(
     result.report || result.summary || result.message || result.output || ''
+  ).trim();
+  let rawErr = '';
+  if (typeof result.error === 'string') {
+    rawErr = result.error;
+  } else if (result.error && typeof result.error === 'object') {
+    rawErr = typeof result.error.message === 'string' && result.error.message.trim()
+      ? result.error.message
+      : (() => { try { return JSON.stringify(result.error); } catch { return ''; } })();
+  }
+  const errorText = String(
+    rawErr || result.errorMessage || result.reason || result.message || reportText || ''
   ).trim();
   const updatedAt = result.updatedAt || result.updated_at || result.completedAt || result.completed_at || result.finishedAt || result.finished_at || result.lastMessageAt || result.turnCount || '';
   let resultHash = '';
@@ -637,7 +648,7 @@ function extractWorkerVerdict(workerShowData) {
     resultHash = crypto.createHash('sha1').update(JSON.stringify(result)).digest('hex').slice(0, 12);
   } catch { /* ignore */ }
   const signature = status ? `${status}|${updatedAt}|${resultHash}|${reportText}` : '';
-  return { ok: true, status, reportText, signature };
+  return { ok: true, status, reportText, errorText, signature };
 }
 
 function isPidAlive(pid) {
@@ -670,7 +681,7 @@ async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execF
       }
       if (parsed && parsed.ok !== false) {
         consecutiveErrors = 0;
-        const { status, reportText, signature } = extractWorkerVerdict(parsed);
+        const { status, reportText, errorText, signature } = extractWorkerVerdict(parsed);
         if (previousSignature && signature && signature !== previousSignature) {
           sawTransition = true;
         }
@@ -680,17 +691,24 @@ async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execF
             await new Promise((r) => setTimeout(r, wait));
             continue;
           }
-          if (reportText) return { ok: true, text: reportText };
+          if (reportText) {
+            if (isQuotaErrorResponse(reportText)) return { ok: false, error: reportText };
+            return { ok: true, text: reportText };
+          }
           const readTimeout = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
           const read = execFn(['orchestration', 'worker-read', '--dispatch', dispatchId], readTimeout);
           if (read.status === 0) {
             const readText = String(read.stdout || '').trim();
-            if (readText) return { ok: true, text: readText };
+            if (readText) {
+              if (isQuotaErrorResponse(readText)) return { ok: false, error: readText };
+              return { ok: true, text: readText };
+            }
           }
           return { ok: false, error: 'Orca worker succeeded with empty output' };
         }
         if (['failed', 'lost', 'exited', 'stopped', 'cancelled'].includes(status)) {
-          return { ok: false, error: `Orca worker ended with state=${status}` };
+          const detail = errorText ? `: ${errorText.slice(0, 400)}` : '';
+          return { ok: false, error: `Orca worker ended with state=${status}${detail}` };
         }
       } else {
         consecutiveErrors += 1;
@@ -1115,7 +1133,7 @@ export async function runViaOrca(opts) {
  * Returns `{ handled: true, ... }` when ACP or Orca succeeded with a real verdict,
  * or `{ handled: false, attempts }` when execution should continue with the host's native CLI runner.
  */
-const RATE_LIMIT_QUOTA_RE = /^(?:⚠\s*)?429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b|\b(?:HTTP\s+429|(?:API\s+)?(?:Error|Failed)\s*:\s*(?:HTTP\s+)?429)\b|"(?:type|code|status)"\s*:\s*(?:429\b|"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)")|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)|ACP\s+RPC\s+error\s*\(\s*429\s*\)/i;
+const RATE_LIMIT_QUOTA_RE = /^(?:⚠\s*)?429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b|\b(?:HTTP\s+\[?429\]?|[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*(?:HTTP\s+)?\[?\s*429\s*\]?)\b|\[\s*429\s*\]|"(?:type|code|status)"\s*:\s*(?:429\b|"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)")|"(?:statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)|ACP\s+RPC\s+error\s*\(\s*429\s*\)/i;
 
 function isRateLimitQuotaError(reason) {
   const s = String(reason || '').trim();
