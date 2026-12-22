@@ -1462,13 +1462,14 @@ rl.on('line', (line) => {
       return;
     }
     if (t === 'NON_OK_STOP_STDERR') {
-      process.stderr.write('HTTP 429 RESOURCE_EXHAUSTED from upstream\\n');
+      process.stderr.write('upstream internal server error\\n');
       setTimeout(() => {
         send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'error' } });
       }, 20);
       return;
     }
     if (t === 'STDERR_THEN_OK') {
+      process.stderr.write('x-rate-limit-remaining: 999\\n');
       process.stderr.write('transient HTTP 429 retry warning from round 1\\n');
       setTimeout(() => {
         send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
@@ -1522,7 +1523,7 @@ rl.on('line', (line) => {
   try {
     const r = await c2.prompt({ text: 'NON_OK_STOP_STDERR', cwd: tmpDir, timeoutMs: 5_000 });
     assert.equal(r.ok, false);
-    assert.match(r.error, /HTTP 429 RESOURCE_EXHAUSTED/i);
+    assert.match(r.error, /upstream internal server error/i);
   } finally {
     c2.close();
   }
@@ -1572,8 +1573,8 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion 4 as outdated and 5 with emptyTurnNudge as healthy', async () => {
-  let payload = { ok: true, protocolVersion: 4, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true } };
+test('probeBrokerStatus marks protocolVersion 5 as outdated and 6 with quotaStderrFailFast as healthy', async () => {
+  let payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(payload));
@@ -1583,7 +1584,7 @@ test('probeBrokerStatus marks protocolVersion 4 as outdated and 5 with emptyTurn
   try {
     const state = { port, token: 't' };
     assert.equal(await probeBrokerStatus(state), 'outdated');
-    payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
+    payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -2028,4 +2029,98 @@ test('ACP read-only permission gate supports mcp(server/tool) and call_mcp_tool 
   const strong = resolveAdaptiveInitTimeoutMs({ totalMemBytes: 32 * (1024 ** 3), cpuCount: 16, env: {} });
   assert.ok(weak > mid && mid > strong);
   assert.equal(resolveAdaptiveInitTimeoutMs({ totalMemBytes: 32 * (1024 ** 3), cpuCount: 16, env: { REVIEW_GATE_ACP_INIT_TIMEOUT_MS: '75000' } }), 75_000);
+});
+
+test('AcpStdioClient fails fast on stderr 429/RESOURCE_EXHAUSTED without waiting for internal retries', async () => {
+  const tmpDir = mkTestDir('rg-acp-stderr-429-');
+  const script = path.join(tmpDir, 'stderr-429.mjs');
+  fs.writeFileSync(script, [
+    'import readline from "node:readline";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });',
+    '  } else if (msg.method === "session/new") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-429-ff" } });',
+    '  } else if (msg.method === "session/prompt") {',
+    '    setTimeout(() => { process.stderr.write("⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted\\n"); }, 80);',
+    '    // Intentionally never respond to simulate 2m40s internal retry backoff',
+    '  }',
+    '});'
+  ].join('\n'), 'utf8');
+  const client = new AcpStdioClient({
+    agent: 'antigravity',
+    command: process.execPath,
+    args: [script],
+    cwd: tmpDir,
+    initTimeoutMs: 5_000
+  });
+  const t0 = Date.now();
+  try {
+    await assert.rejects(
+      () => client.prompt({ text: 'review', cwd: tmpDir, timeoutMs: 20_000 }),
+      /quota\/429 fail-fast.*RESOURCE_EXHAUSTED/i
+    );
+    assert.ok(Date.now() - t0 < 3_000, `expected fail-fast < 3s, took ${Date.now() - t0}ms`);
+  } finally {
+    client.close();
+  }
+
+  // Retrying stderr with long trailing stack trace (>300 chars) must still fail fast and short-circuit runBackendChain
+  const longScript = path.join(tmpDir, 'stderr-429-long.mjs');
+  const padding = 'x'.repeat(420);
+  fs.writeFileSync(longScript, [
+    'import readline from "node:readline";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });',
+    '  } else if (msg.method === "session/new") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-429-long" } });',
+    '  } else if (msg.method === "session/prompt") {',
+    `    setTimeout(() => { process.stderr.write("RESOURCE_EXHAUSTED (code 429): quota exceeded, retrying in 5s ${padding}\\n"); }, 50);`,
+    '  }',
+    '});'
+  ].join('\n'), 'utf8');
+  const longClient = new AcpStdioClient({
+    agent: 'antigravity',
+    command: process.execPath,
+    args: [longScript],
+    cwd: tmpDir,
+    initTimeoutMs: 5_000
+  });
+  let orcaCalled = false;
+  try {
+    const chainRes = await runBackendChain({
+      config: { backends: ['acp', 'orca'], allowUnenforcedOrca: true },
+      targetAgent: 'antigravity',
+      isCrossAgent: false,
+      model: 'claude-opus-5-5-high',
+      cwd: tmpDir,
+      prompt: 'review',
+      timeoutMs: 10_000,
+      acpRunner: async () => {
+        try {
+          await longClient.prompt({ text: 'review', cwd: tmpDir, timeoutMs: 10_000 });
+          return { ok: true, backend: 'acp', text: 'OK' };
+        } catch (err) {
+          return { ok: false, backend: 'acp', fallbackReason: err.message };
+        }
+      },
+      orcaRunner: async () => {
+        orcaCalled = true;
+        return { ok: true, backend: 'orca', text: 'OK' };
+      }
+    });
+    assert.equal(chainRes.handled, false);
+    assert.equal(chainRes.rateLimited, true);
+    assert.equal(orcaCalled, false, 'runBackendChain must short-circuit without calling orcaRunner');
+    assert.match(chainRes.rateLimitReason, /RESOURCE_EXHAUSTED/i);
+  } finally {
+    longClient.close();
+  }
 });

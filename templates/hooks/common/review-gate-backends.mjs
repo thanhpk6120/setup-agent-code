@@ -216,11 +216,12 @@ export async function probeBrokerStatus(state) {
     const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
     if (res.status === 200 && res.data?.ok === true) {
       if (
-        Number(res.data?.protocolVersion) >= 5
+        Number(res.data?.protocolVersion) >= 6
         && res.data?.capabilities?.quotaDetect === true
         && res.data?.capabilities?.stallTimeout === true
         && res.data?.capabilities?.noHttpRequestTimeout === true
         && res.data?.capabilities?.emptyTurnNudge === true
+        && res.data?.capabilities?.quotaStderrFailFast === true
       ) {
         return 'healthy';
       }
@@ -1145,9 +1146,9 @@ export async function runViaOrca(opts) {
  * Returns `{ handled: true, ... }` when ACP or Orca succeeded with a real verdict,
  * or `{ handled: false, attempts }` when execution should continue with the host's native CLI runner.
  */
-const RATE_LIMIT_QUOTA_RE = /^(?:⚠\s*)?429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b|\b(?:HTTP\s+\[?429\]?|[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*(?:HTTP\s+)?\[?\s*429\s*\]?)\b|\[\s*429\s*\]|"(?:type|code|status)"\s*:\s*(?:429\b|"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)")|"(?:statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)|ACP\s+RPC\s+error\s*\(\s*429\s*\)/i;
+const RATE_LIMIT_QUOTA_RE = /^(?:⚠\s*)?429\b|ACP\s+quota\/429\s+fail-fast|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b|\b(?:HTTP\s+\[?429\]?|[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*(?:HTTP\s+)?\[?\s*429\s*\]?)\b|\[\s*429\s*\]|"(?:type|code|status)"\s*:\s*(?:429\b|"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)")|"(?:statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)|ACP\s+RPC\s+error\s*\(\s*429\s*\)/i;
 
-const BACKEND_ERROR_WRAPPER_PREFIX_RE = /^(?:ACP\s+(?:RPC\s+error\s*\([^)]*\)|process\s+exited\s*\([^)]*\)|returned\s+empty\s+output(?:\s*\(nudge\s+failed:\s*|\s*:)|stopped\s+with\s+non-complete\s+reason:\s*[^:]+)|Orca\s+worker\s+ended\s+with\s+state=[a-z0-9_-]+)\s*:?\s*/i;
+const BACKEND_ERROR_WRAPPER_PREFIX_RE = /^(?:ACP\s+(?:quota\/429\s+fail-fast|RPC\s+error\s*\([^)]*\)|process\s+exited\s*\([^)]*\)|returned\s+empty\s+output(?:\s*\(nudge\s+failed:\s*|\s*:)|stopped\s+with\s+non-complete\s+reason:\s*[^:]+)|Orca\s+worker\s+ended\s+with\s+state=[a-z0-9_-]+)\s*:?\s*/i;
 
 function isRateLimitQuotaError(reason) {
   const s = String(reason || '').trim();

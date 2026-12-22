@@ -55,7 +55,8 @@ const READONLY_MCP_VERB_RE = /^(?:get|list|read|search|find|query|inspect|contex
 const READONLY_MCP_SUFFIX_RE = /(?:^|_)(?:get|list|read|search|find|query|inspect|context|impact|outline|slice|status|detail|timeline)$/i;
 const GITNEXUS_READONLY_TOOLS = new Set(['check', 'cypher', 'detect_changes', 'route_map', 'shape_check', 'tool_map', 'api_impact', 'pdg_query', 'context', 'impact', 'query', 'trace', 'explain', 'list_repos']);
 
-const ACP_BROKER_PROTOCOL_VERSION = 5;
+const ACP_BROKER_PROTOCOL_VERSION = 6;
+const STDERR_QUOTA_FAILFAST_RE = /\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s-]+limit(?:ed|[_\s-]+(?:exceeded|error|reached|hit))|too many requests|HTTP(?:\/[\d.]+)?\s+\[?429\]?)\b|\(\s*code\s+429\s*\)|"(?:code|status|statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]\s*429\b/i;
 
 export function isQuotaErrorResponse(text) {
   if (typeof text !== 'string') return false;
@@ -604,9 +605,32 @@ export class AcpStdioClient {
     this.proc.stdin.on('error', () => {});
 
     this.proc.stderr.on('data', (chunk) => {
-      this._touchActivity();
-      this.stderrChunks.push(chunk.toString('utf8'));
+      const text = chunk.toString('utf8');
+      this.stderrChunks.push(text);
       if (this.stderrChunks.length > 50) this.stderrChunks.shift();
+      this._stderrLineBuf = (this._stderrLineBuf || '') + text;
+      const lines = this._stderrLineBuf.split(/\r?\n/);
+      this._stderrLineBuf = lines.pop() || '';
+      const checkLine = (rawLine) => {
+        if (this.pending.size === 0) return false;
+        const normalized = String(rawLine || '').replace(/\s+/g, ' ').trim();
+        if (!normalized || /\btransient\b/i.test(normalized)) return false;
+        const match = STDERR_QUOTA_FAILFAST_RE.exec(normalized);
+        if (!match) return false;
+        const start = Math.max(0, match.index - 60);
+        const snippet = normalized.slice(start, start + 300);
+        this._rejectAllPending(new Error(`ACP quota/429 fail-fast: ${snippet}`));
+        this.close();
+        return true;
+      };
+      for (const line of lines) {
+        if (checkLine(line)) return;
+      }
+      if (this._stderrLineBuf && checkLine(this._stderrLineBuf)) {
+        this._stderrLineBuf = '';
+        return;
+      }
+      this._touchActivity();
     });
 
     this.proc.on('close', (code, signal) => {
@@ -788,7 +812,10 @@ export class AcpStdioClient {
     if (effort) {
       try {
         await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'effort', value: effort }, stepCap(this.initTimeoutMs));
-      } catch {
+      } catch (err) {
+        if (this.closed || /ACP quota\/429 fail-fast/i.test(err?.message || '')) {
+          throw err;
+        }
         // Optional config option
       }
     }
@@ -818,6 +845,7 @@ export class AcpStdioClient {
     this.activeOnUpdate = typeof onUpdate === 'function' ? onUpdate : null;
     this.deniedTools = [];
     this.stderrChunks = [];
+    this._stderrLineBuf = '';
     this.lastUsedAt = Date.now();
     const deadline = Date.now() + Math.max(1_000, timeoutMs);
     try {
@@ -907,7 +935,7 @@ export class AcpStdioClient {
             const isNudgeQuota = (
               isQuotaErrorResponse(nudgeMsg)
               || isQuotaErrorResponse(unwrappedNudge)
-              || /ACP\s+RPC\s+error\s*\(\s*429\s*\)|"code"\s*:\s*429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b/i.test(nudgeMsg)
+              || /ACP\s+quota\/429\s+fail-fast|ACP\s+RPC\s+error\s*\(\s*429\s*\)|\(\s*code\s+429\s*\)|"(?:code|status|statusCode)"\s*:\s*429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b/i.test(nudgeMsg)
             );
             if (isNudgeQuota || deadline - Date.now() <= 0) {
               throw nudgeErr;
@@ -1271,6 +1299,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             && data?.capabilities?.stallTimeout === true
             && data?.capabilities?.noHttpRequestTimeout === true
             && data?.capabilities?.emptyTurnNudge === true
+            && data?.capabilities?.quotaStderrFailFast === true
           );
         } catch {
           done(false);
@@ -1386,7 +1415,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true },
+          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
