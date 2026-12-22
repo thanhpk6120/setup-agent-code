@@ -995,6 +995,59 @@ test('dsh installs the local safe-fs-replace plugin once (idempotent)', () => {
   assert.ok(!patch.includes('\\\\'), 'file URL uses forward slashes');
 });
 
+test('dsh installs Review Gate plugin, shared hooks, config, and read-only ACP profile once', () => {
+  const home = tempHome();
+  const args = ['--target', 'dsh', '--yes', '--skip-install', '--mcp', 'none'];
+  const first = runEngine(args, home);
+  assert.equal(first.status, 0, first.stderr);
+  const second = runEngine(args, home);
+  assert.equal(second.status, 0, second.stderr);
+
+  const dshDir = path.join(home, '.dsh');
+  const plugin = path.join(dshDir, 'local-plugins', 'review-gate.js');
+  assert.ok(fs.existsSync(plugin), 'review-gate plugin is copied');
+  assert.ok(fs.readFileSync(plugin, 'utf8').includes("export const name = 'review-gate'"), 'plugin exports its name');
+
+  const webPatch = fs.readFileSync(path.join(dshDir, 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+  assert.equal(webPatch.split('- id: review-gate').length - 1, 1, 'review-gate plugin is registered exactly once');
+  assert.ok(webPatch.includes('local-plugins/review-gate.js'), 'plugin URL points to the installed plugin');
+
+  const config = JSON.parse(fs.readFileSync(path.join(dshDir, 'review-gate.json'), 'utf8'));
+  assert.deepEqual(config.models, ['dsh:inherit']);
+  assert.deepEqual(config.backends, ['acp']);
+  assert.equal(config.maxAttempts, 3);
+
+  for (const hook of ['review-gate-accel.mjs', 'review-gate-acp-broker.mjs', 'review-gate-backends.mjs']) {
+    assert.ok(fs.existsSync(path.join(dshDir, 'hooks', hook)), `shared hook ${hook} is installed`);
+  }
+
+  const acpPatch = fs.readFileSync(path.join(dshDir, 'profiles', 'acp', 'cordis.patch.yml'), 'utf8');
+  assert.ok(acpPatch.includes('defaultPreset: read-only'), 'ACP profile forces the read-only permission preset');
+  assert.ok(acpPatch.includes('name: "@deepseek-ai/dsh-acp"'), 'ACP profile config is present');
+  assert.ok(acpPatch.includes('provider: deepseek'), 'ACP profile uses the local DeepSeek provider');
+  assert.ok(acpPatch.includes('model: deepseek-v4-pro'), 'ACP profile defaults to deepseek-v4-pro');
+  assert.ok(acpPatch.includes('baseURL:'), 'ACP profile has a baseURL');
+  assert.ok(!acpPatch.includes('__AI_BASE_URL__'), 'baseURL placeholder is rendered');
+});
+
+test('dsh ACP profile patch is not synced over the desktop web profile', (t) => {
+  if (!U.isWin) { t.skip('Windows-only desktop profile sync'); return; }
+  const home = tempHome();
+  const cliWeb = path.join(home, '.dsh', 'profiles', 'web');
+  const desktopWeb = path.join(home, 'AppData', 'Roaming', 'dsh-desktop', 'harness', 'profiles', 'web');
+  fs.mkdirSync(cliWeb, { recursive: true });
+  fs.mkdirSync(desktopWeb, { recursive: true });
+  fs.writeFileSync(path.join(desktopWeb, 'cordis.patch.yml'), '- id: ui-theme\n  config:\n    fontSize: 14\n');
+
+  const result = runEngine(['--target', 'dsh', '--yes', '--skip-install', '--mcp', 'none'], home);
+  assert.equal(result.status, 0, result.stderr);
+
+  const desktopPatch = fs.readFileSync(path.join(desktopWeb, 'cordis.patch.yml'), 'utf8');
+  assert.ok(desktopPatch.includes('defaultPreset: danger-full-access'), 'desktop web profile keeps the web permission default');
+  assert.ok(!desktopPatch.includes('@deepseek-ai/dsh-acp'), 'ACP profile entries do not leak into the desktop web profile');
+  assert.ok(!desktopPatch.includes('defaultPreset: read-only'), 'ACP read-only default does not overwrite desktop web profile');
+});
+
 test('dsh install never overwrites existing credentials', () => {
   const home = tempHome();
   const credDir = path.join(home, 'AppData', 'Roaming', 'dsh-desktop', 'harness');

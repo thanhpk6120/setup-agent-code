@@ -1,6 +1,6 @@
 # Review Gate (`/advisor`) — Hướng Dẫn Cấu Hình & Chạy Song Song
 
-`review-gate` là cơ chế **Independent Reviewer** chạy ở chế độ **CHỈ ĐỌC nghiêm ngặt (`advisor-readonly`)** trên 5 agent: **Antigravity CLI**, **Claude Code**, **Codex CLI**, **OMP**, và **OpenCode**. Mục tiêu là đảm bảo **độ chính xác + bao phủ tuyệt đối** (đối chiếu cả bug kỹ thuật lẫn yêu cầu gốc của người dùng) đồng thời **tối ưu tốc độ phản hồi**.
+`review-gate` là cơ chế **Independent Reviewer** chạy ở chế độ **CHỈ ĐỌC nghiêm ngặt (`advisor-readonly`)** trên 5 agent: **Antigravity CLI**, **Claude Code**, **Codex CLI**, **OMP**, và **OpenCode**. Mục tiêu là đảm bảo **độ chính xác + bao phủ tuyệt đối** (đối chiếu cả bug kỹ thuật lẫn yêu cầu gốc của người dùng) đồng thời **tối ưu tốc độ phản hồi**. **DSH (DeepSeek Harness)** có thêm plugin Cordis cục bộ cùng cơ chế (xem mục *DSH plugin* bên dưới).
 
 ---
 
@@ -12,6 +12,7 @@ Vị trí file cấu hình theo từng agent:
 - **Codex CLI:** `~/.codex/review-gate.json`
 - **OMP:** `~/.omp/agent/review-gate.json`
 - **OpenCode:** `~/.config/opencode/review-gate.json`
+- **DSH (DeepSeek Harness):** `~/.dsh/review-gate.json`
 
 Cấu hình mặc định:
 
@@ -101,6 +102,16 @@ Cấu hình mặc định:
 | `/advisor parallel perspective [1..5]` | Chỉ dùng chia theo góc độ (`perspective`). |
 | `/advisor mcp <readonly\|off>` | Bật MCP chỉ đọc (`readonly`, mặc định) hoặc tắt toàn bộ MCP (`off`) cho `advisor-readonly` / `--run`. |
 | `/advisor sessions <none\|archive\|keep>` | Kiểm soát lưu lịch sử `/resume` cho phiên review (`none` tự xóa/bỏ lưu, `archive` ẩn khỏi danh sách chính trên Antigravity, `keep` giữ lại). |
+
+### DSH plugin (Cordis)
+
+DSH không dùng hook JSON kiểu CLI mà nạp local Cordis plugin `~/.dsh/local-plugins/review-gate.js` qua `~/.dsh/profiles/web/cordis.patch.yml`. Plugin:
+
+- Bắt đầu bộ theo dõi mỗi turn ở `agent/pre-step` (snapshot `git status` + request người dùng) và ghi nhận file bị sửa từ các tool `write`/`edit`/`apply_patch`/`str_replace_editor` ở `tools/result`; các lệnh shell (`bash`/`pwsh`) đánh dấu turn có shell chạy và plugin đưa toàn bộ file dirty hiện tại vào phạm vi review (bao gồm cả file đã dirty trước turn), nên thay đổi qua shell không bị bỏ sót.
+- Ở `agent/turn-stopping`, nếu turn có file thay đổi (bỏ qua file generated/lock và 1 file docs-only), plugin dựng prompt Review Gate đầy đủ (`review-gate-accel.mjs`: expanded diff, local static pre-checks, `review-prompt.md`) rồi gọi reviewer qua shared backend `review-gate-backends.mjs` (`backends: ["acp"]`, mặc định `models: ["dsh:inherit"]` → DSH ACP profile).
+- Reviewer chạy read-only thật: `~/.dsh/profiles/acp/cordis.patch.yml` đặt permission preset `read-only` (`sandbox: read-only`, `approval: ask`), nên ACP broker từ chối mọi yêu cầu ghi của reviewer. Profile ACP cũng dùng chung nhà cung cấp DeepSeek với profile web.
+- Nếu reviewer trả `OK — no issues`, turn được dừng. Nếu có findings, plugin `agent.steer` feedback vào main agent để sửa và tự động review lại ở lần stop kế tiếp (tối đa `maxAttempts`, mặc định 3 vòng; `timeoutSec` mặc định 300s). Lỗi hạ tầng reviewer được fail-open (ghi cảnh báo, không khoá phiên).
+- `models` nhận cú pháp cross-agent (vd `claude:claude-opus-5-high`) khi muốn reviewer khác agent; `REVIEW_GATE_CONFIG` / `REVIEW_GATE_PROMPT_FILE` / `REVIEW_GATE_TIMEOUT_MS` dùng để override đường dẫn/thời gian.
 
 ---
 

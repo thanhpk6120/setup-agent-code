@@ -1123,6 +1123,29 @@
           "whenMcp": "memorix"
         },
         {
+          "template": "dsh/review-gate.json",
+          "dest": "<dir>/review-gate.json",
+          "kind": "json",
+          "preserveFromExisting": {
+            "models": "REVIEW_GATE_MODELS"
+          },
+          "preserve": true
+        },
+        {
+          "template": "dsh/acp-patch.yml",
+          "dest": "<dir>/profiles/acp/cordis.patch.yml",
+          "kind": "yaml",
+          "layerMerge": true,
+          "ownIds": [
+            "permission",
+            "llm-pi-ai",
+            "acp"
+          ],
+          "preserveFromExisting": {
+            "baseURL": "AI_BASE_URL"
+          }
+        },
+        {
           "template": "common/review-prompt.md",
           "dest": "<dir>/review-prompt.md",
           "kind": "markdown",
@@ -1159,15 +1182,42 @@
           "dest": "<dir>/local-plugins/safe-fs-replace.js",
           "patch": "<profile>/cordis.patch.yml",
           "comment": "DSH fix: ReplaceFileW -> rename() async (chống treo app). Rollback: xoá 3 dòng dưới."
+        },
+        {
+          "id": "review-gate",
+          "label": "Review Gate (Independent Reviewer read-only truoc khi ket thuc luot)",
+          "template": "dsh/local-plugins/review-gate.js",
+          "dest": "<dir>/local-plugins/review-gate.js",
+          "patch": "<profile>/cordis.patch.yml",
+          "comment": "Review Gate DSH plugin: reviewer doc lap read-only khi luot co file thay doi."
         }
       ],
-      "hooks": [],
+      "hooks": [
+        {
+          "template": "hooks/common/review-gate-accel.mjs",
+          "dest": "<dir>/hooks/review-gate-accel.mjs"
+        },
+        {
+          "template": "hooks/common/review-gate-acp-broker.mjs",
+          "dest": "<dir>/hooks/review-gate-acp-broker.mjs"
+        },
+        {
+          "template": "hooks/common/review-gate-backends.mjs",
+          "dest": "<dir>/hooks/review-gate-backends.mjs"
+        }
+      ],
       "verify": {
         "files": [
           "<dir>/AGENTS.md",
           "<profile>/cordis.patch.yml",
+          "<dir>/profiles/acp/cordis.patch.yml",
           "<credentials>",
+          "<dir>/review-gate.json",
           "<dir>/review-prompt.md",
+          "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/review-gate-acp-broker.mjs",
+          "<dir>/hooks/review-gate-backends.mjs",
+          "<dir>/local-plugins/review-gate.js",
           "<dir>/skills/advisor/SKILL.md"
         ]
       }

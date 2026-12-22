@@ -1,0 +1,24 @@
+{
+  "_comment": "DSH Review Gate plugin config. models accepts `<agent>:<model>` (e.g. dsh:inherit, claude:claude-opus-5-high); dsh:inherit uses the ACP profile default model (deepseek-v4-pro). The reviewer runs through the shared Review Gate ACP broker with read-only enforcement (ACP profile permission preset read-only). maxAttempts caps reviewer rounds per turn; timeoutSec caps each review pass.",
+  "enabled": true,
+  "models": [
+    "dsh:inherit"
+  ],
+  "cooldownMinutes": 30,
+  "maxAttempts": 3,
+  "timeoutSec": 300,
+  "mcp": {
+    "mode": "readonly",
+    "allowServers": [],
+    "denyServers": []
+  },
+  "backends": [
+    "acp"
+  ],
+  "allowUnenforcedOrca": false,
+  "sessionReuse": {
+    "enabled": true,
+    "maxRounds": 20,
+    "idleTimeoutMinutes": 20
+  }
+}

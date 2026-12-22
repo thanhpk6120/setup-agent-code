@@ -648,7 +648,9 @@ const PHASE_IMPL = {
     for (const write of writes) {
       await writeConfig(c, write, policy);
       // Windows DSH parity: sync web profile cordis.patch.yml to DSH Desktop app profile when present
-      if (U.isWin && c.agent.id === 'dsh' && write.dest.endsWith('cordis.patch.yml') && write.dest.includes('profiles')) {
+      const isDshWebProfilePatch = U.isWin && c.agent.id === 'dsh' && write.dest.endsWith('cordis.patch.yml')
+        && path.resolve(write.dest).toLowerCase() === path.resolve(M.resolveToken('<profile>/cordis.patch.yml', c.tokens)).toLowerCase();
+      if (isDshWebProfilePatch) {
         const desktopProfileDir = path.join(process.env.APPDATA || '', 'dsh-desktop', 'harness', 'profiles', 'web');
         const desktopPatch = path.join(desktopProfileDir, 'cordis.patch.yml');
         if (U.exists(desktopProfileDir) && path.resolve(desktopPatch).toLowerCase() !== path.resolve(write.dest).toLowerCase()) {
