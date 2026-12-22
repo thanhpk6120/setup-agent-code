@@ -137,6 +137,26 @@
           "register": null
         },
         {
+          "template": "hooks/omp/review-gate-run.mjs",
+          "dest": "<dir>/hooks/review-gate-run.mjs",
+          "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-accel.mjs",
+          "dest": "<dir>/hooks/review-gate-accel.mjs",
+          "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-acp-broker.mjs",
+          "dest": "<dir>/hooks/review-gate-acp-broker.mjs",
+          "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-backends.mjs",
+          "dest": "<dir>/hooks/review-gate-backends.mjs",
+          "register": null
+        },
+        {
           "template": "hooks/omp/workspace-snapshot.ts",
           "dest": "<ompExt>/workspace-snapshot.ts",
           "register": null
@@ -169,6 +189,10 @@
           "<dir>/agents/advisor-readonly.md",
           "<dir>/review-prompt.md",
           "<ompExt>/review-gate.ts",
+          "<dir>/hooks/review-gate-run.mjs",
+          "<dir>/hooks/review-gate-accel.mjs",
+          "<dir>/hooks/review-gate-acp-broker.mjs",
+          "<dir>/hooks/review-gate-backends.mjs",
           "<ompExt>/check-in-guard.ts",
           "<ompExt>/workspace-snapshot.ts",
           "<dir>/hooks/workspace-snapshot-core.mjs",

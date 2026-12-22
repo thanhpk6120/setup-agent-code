@@ -230,7 +230,7 @@ agy-byom import-config --file config-export.json --mode merge --sync
 > **Dùng model `agy-byom` cho `/advisor` / `review-gate`:**
 > `review-gate.mjs` giữ nguyên các biến môi trường của phiên cha (`buildIsolatedAgyChildEnv` chỉ loại bỏ `ANTIGRAVITY_LS_ADDRESS` và `ANTIGRAVITY_CSRF_TOKEN`). Vì `/advisor` ghi đè cấu hình toàn cục (`~/.gemini/antigravity-cli/review-gate.json`) còn model `byom/*` chỉ chạy được khi gateway đang bật và phiên hiện tại đã đặt đủ 4 biến môi trường trên, **luôn kèm fallback** để các phiên `agy` bình thường không bị gãy:
 > ```text
-> /advisor byom/claude-sonnet-5-high,gemini-4-neon-high,inherit
+> /advisor byom/claude-sonnet-5-high,gemini-helium-high,inherit
 > ```
 > Hoặc chạy trực tiếp thủ công (cờ `--packet` chỉ là tùy chọn khi replay file tạm do Stop hook sinh ra):
 > ```powershell
@@ -500,5 +500,5 @@ Hãy cài đặt và cấu hình `agy-byom` cho Google Antigravity (`agy` CLI `1
      -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60
    Write-Output "STATUS=$($resp.StatusCode) HAS_FUNCTION_CALL=$($resp.Content -match '"functionCall"')"
    ```
-6. Báo cáo ngắn gọn kết quả (không lộ API key), kèm gợi ý `/advisor byom/<model>-high,gemini-4-neon-high,inherit` nếu muốn dùng cho Review Gate.
+6. Báo cáo ngắn gọn kết quả (không lộ API key), kèm gợi ý `/advisor byom/<model>-high,gemini-helium-high,inherit` nếu muốn dùng cho Review Gate.
 ````

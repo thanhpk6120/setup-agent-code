@@ -135,17 +135,17 @@ Review Gate hỗ trợ định tuyến chéo agent (vd **Claude Code** gọi **A
 - `templates/hooks/common/review-gate-acp-broker.mjs` — Persistent ACP stdio broker chạy cục bộ (`127.0.0.1`, token xác thực).
 - `templates/hooks/common/review-gate-backends.mjs` — Bộ định tuyến 3 tầng, quản lý session reuse, lock đa tiến trình và registry Orca theo shard.
 
-Đã tích hợp đầy đủ trên 4 host runner: **Claude Code**, **Antigravity CLI**, **Codex CLI**, và **OpenCode** (`review-gate-run.mjs`).
+Đã tích hợp đầy đủ trên 5 host runner: **Claude Code**, **Antigravity CLI**, **Codex CLI**, **OMP**, và **OpenCode** (`review-gate-run.mjs`).
 
 ### Thứ tự ưu tiên backend (`backends`)
 - **Mặc định:** `["acp", "cli"]` (tự động chạy qua `runBackendChain` cho model cross-agent `<otherAgent>:<model>`; với model same-agent, cần khai báo tường minh `"backends": ["acp", "cli"]` hoặc `["acp"]` để đi qua ACP thay vì CLI/subagent gốc).
-  1. **`acp` (ưu tiên số 1):** Giữ phiên ACP sống theo `(agent, cwd, parentSessionId, model, effort, mcpHash)` trong broker cục bộ để tái sử dụng context/cache giữa các vòng review mà không tốn cold-start. Hỗ trợ native ACP cho `agy` (`agy acp --stdio --agent advisor-readonly`), `omp` (`omp --mode acp --tools read,grep,glob`), `dsh`, `opencode`; và adapter ACP rời cho `claude` (`claude-code-acp`) và `codex` (`codex-acp`).
+  1. **`acp` (ưu tiên số 1):** Giữ phiên ACP sống theo `(agent, cwd, parentSessionId, model, effort, mcpHash)` trong broker cục bộ để tái sử dụng context/cache giữa các vòng review mà không tốn cold-start. Hỗ trợ native ACP cho `agy` (`agy acp --stdio --agent advisor-readonly`), `omp` (`omp --mode acp --tools read,grep,glob`), `dsh`, `opencode`; và adapter ACP rời cho `claude` (`claude-agent-acp` từ `@agentclientprotocol/claude-agent-acp`) và `codex` (`codex-acp` từ `@agentclientprotocol/codex-acp`). Cài adapter (một lần, global): `npm install -g @agentclientprotocol/claude-agent-acp @agentclientprotocol/codex-acp`.
   2. **`orca` (opt-in, fail-closed):** Tầng **Orca Orchestration** bị từ chối mặc định vì daemon của Orca hiện chưa thể ép sandbox read-only/`mcpPolicy` runtime cho worker chạy trực tiếp trên `--worktree current`. Chỉ kích hoạt khi người dùng bật rõ cả `"backends": ["acp", "orca", "cli"]` **và** `"allowUnenforcedOrca": true`.
   3. **`cli` (fallback cuối):** Quay về CLI runner gốc của chính host agent (bỏ qua nếu model là cross-agent `<otherAgent>:...`).
 
 ### Cú pháp model chéo agent (`<agent>:<model>`)
 Trong trường `models` của `review-gate.json`, có thể dùng tiền tố agent:
-- `antigravity:gemini-4-neon-high`
+- `antigravity:gemini-helium-high`
 - `claude:claude-opus-4-6[1m]` (hoặc `claude:claude-opus-5-high`)
 - `omp:custom/claude-opus-5:high`
 - `opencode:anthropic/claude-sonnet-4#high`
@@ -170,7 +170,7 @@ Trong trường `models` của `review-gate.json`, có thể dùng tiền tố a
 - **File ghi nguyên tử & report theo session:** `writeFileAtomic` dùng `flag: 'wx'`, kiểm tra `lstatSync` (chặn symlink, kiểm tra chủ sở hữu), và chỉ fallback ghi trực tiếp trên Windows khi `EPERM`/`EBUSY`. Report file được tách theo `sessionId` (có fallback đọc định dạng cũ).
 - **Ranh giới bảo mật của shared broker:** Mặc định `allowCustomCommand: false`; shared broker bỏ qua `body.acpBin` từ HTTP client và `runViaAcp` bỏ qua `opts.acpBin` / `REVIEW_GATE_ACP_BIN_*` trừ khi chạy isolated broker (`REVIEW_GATE_ACP_BROKER_STATE`).
 - **Template mặc định & HUD hiển thị trực tiếp:**
-  - `templates/{antigravity,claude,codex,opencode}/review-gate.json` bật sẵn `"backends": ["acp", "orca", "cli"]`, `"allowUnenforcedOrca": true` và `"sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 20 }` (mặc định runtime nếu bỏ trống `backends` vẫn là `["acp", "cli"]` và `allowUnenforcedOrca: false`).
+  - `templates/{antigravity,claude,codex,omp,opencode}/review-gate.json` bật sẵn `"backends": ["acp", "orca", "cli"]`, `"allowUnenforcedOrca": true` và `"sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 20 }` (mặc định runtime nếu bỏ trống `backends` vẫn là `["acp", "cli"]` và `allowUnenforcedOrca: false`).
   - HUD (`~/.gemini/antigravity-cli/hud/hud.mjs` và `~/.claude/hud/hud.mjs`) hiển thị chính xác phương thức trên cả badge và dòng live (`[ACP]`, `[Orca]`, `[CLI]`, `[sub]`, `[blocked]`).
   - ACP broker (`protocolVersion: 4`, `capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true }`) stream tiến độ **NDJSON real-time** (`reads`, `lastActivity`, `lastThinking`) lên HUD, tắt HTTP `requestTimeout` mặc định 5 phút của Node.js; `ensureBroker()` tự phát hiện và nâng cấp các daemon cũ chạy nền thiếu capability này.
 

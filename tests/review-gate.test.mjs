@@ -16,6 +16,7 @@ const CODEX_HOOK = path.join(ROOT, 'templates', 'hooks', 'codex', 'review-gate.m
 const OPENCODE_PLUGIN = path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate.js');
 const OPENCODE_RUNNER = path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate-run.mjs');
 const OMP_HOOK = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts');
+const OMP_RUNNER = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate-run.mjs');
 const TMP_ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sac-rg-test-')));
 
 function makeTempDir() {
@@ -1823,6 +1824,104 @@ test('omp review-gate extension enforces read-only lock and requires advisor-rea
     if (prevReadonly !== undefined) process.env.REVIEW_GATE_READONLY = prevReadonly;
     else delete process.env.REVIEW_GATE_READONLY;
   }
+});
+
+test('omp review-gate routes explicit ACP/Orca backends through the CLI runner and tracks CLI review results', async () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, 'omp-rg-cli.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['inherit'], backends: ['acp', 'cli'] }));
+  const prevCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+  const prevPkt = process.env.REVIEW_GATE_PACKET_DIR;
+  process.env.OMP_REVIEW_GATE_CONFIG = cfgPath;
+  process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'packets');
+  try {
+    const { default: register } = await import(`${pathToFileURL(OMP_HOOK).href}?t=${Date.now()}`);
+    const handlers = {};
+    const followUps = [];
+    register({
+      on: (ev, fn) => { handlers[ev] = fn; },
+      sendUserMessage: (content, opts) => { followUps.push({ content, opts }); }
+    });
+
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/app.js' } }, { agent: { name: 'default' } });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+    assert.ok(followUps[0].content.includes('review-gate-run.mjs'), followUps[0].content);
+    assert.ok(followUps[0].content.includes('--run'));
+
+    // Dry-run must not count as a completed CLI review.
+    handlers.tool_call({ toolCallId: 'cli-dry', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run --dry-run' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-dry', toolName: 'bash', status: 'completed', content: [{ type: 'text', text: 'OK — no issues' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+
+    // A real CLI review run clears the dirty state after a successful result.
+    handlers.tool_call({ toolCallId: 'cli-ok', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run --packet "C:/tmp/p.json"' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-ok', toolName: 'bash', status: 'completed', content: [{ type: 'text', text: 'OK — no issues' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+
+    // Next edit must still trigger a fresh review reminder.
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/app2.js' } }, { agent: { name: 'default' } });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 2);
+  } finally {
+    if (prevCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+    else process.env.OMP_REVIEW_GATE_CONFIG = prevCfg;
+    if (prevPkt === undefined) delete process.env.REVIEW_GATE_PACKET_DIR;
+    else process.env.REVIEW_GATE_PACKET_DIR = prevPkt;
+  }
+});
+
+test('omp review-gate runner dry-run emits read-only prompt and CLI fallback parses OMP JSON stream', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const value = 1;\n');
+  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+  execFileSync('git', ['add', 'a.js'], { cwd: repoDir });
+  execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-qm', 'init'], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const value = 2;\n');
+
+  const cfgCli = path.join(dir, 'omp-rg-run.json');
+  fs.writeFileSync(cfgCli, JSON.stringify({ enabled: true, models: ['inherit'], backends: ['acp', 'cli'] }));
+  const dryRes = spawnSync(process.execPath, [OMP_RUNNER, '--run', '--dry-run', '--cwd', repoDir, '--files', 'a.js', '--task', 'Smoke test'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { OMP_REVIEW_GATE_CONFIG: cfgCli })
+  });
+  assert.equal(dryRes.status, 0, dryRes.stderr);
+  const dryOut = JSON.parse(dryRes.stdout);
+  assert.equal(dryOut.model, 'inherit');
+  assert.deepEqual(dryOut.backends, ['acp', 'cli']);
+  assert.equal(dryOut.readOnly, true);
+  assert.ok(dryOut.prompt.includes('STRICT READ-ONLY MODE'));
+  assert.ok(dryOut.prompt.includes('export const value = 2;'));
+  assert.ok(dryOut.prompt.includes('Smoke test'));
+
+  const cfgOnlyCli = path.join(dir, 'omp-rg-cli-only.json');
+  fs.writeFileSync(cfgOnlyCli, JSON.stringify({ enabled: true, models: ['inherit'], backends: ['cli'] }));
+  const mockScript = path.join(dir, 'mock-omp.mjs');
+  fs.writeFileSync(mockScript, [
+    'import fs from "node:fs";',
+    'const prompt = fs.readFileSync(0, "utf8");',
+    'if (!prompt.includes("export const value = 2;") || !prompt.includes("STRICT READ-ONLY MODE")) process.exit(9);',
+    'console.log(JSON.stringify({ type: "session", id: "sess-omp-1" }));',
+    'console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "Reviewing the diff" } }));',
+    'console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "OK — no issues" } }));',
+    'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "OK — no issues" }] } }));',
+    'console.log(JSON.stringify({ type: "agent_end", messages: [] }));'
+  ].join('\n'));
+  const shim = path.join(dir, process.platform === 'win32' ? 'mock-omp.cmd' : 'mock-omp.sh');
+  if (process.platform === 'win32') fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`);
+  else { fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`); fs.chmodSync(shim, 0o755); }
+  const runRes = spawnSync(process.execPath, [OMP_RUNNER, '--run', '--cwd', repoDir, '--files', 'a.js', '--task', 'Smoke test'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { OMP_REVIEW_GATE_CONFIG: cfgOnlyCli, REVIEW_GATE_OMP_BIN: shim, REVIEW_GATE_HEARTBEAT_MS: '0' })
+  });
+  assert.equal(runRes.status, 0, runRes.stderr);
+  assert.equal(runRes.stdout.trim(), 'OK — no issues');
+  assert.ok(runRes.stderr.includes('Starting OMP read-only review'));
+  assert.ok(runRes.stderr.includes('Thinking: Reviewing the diff'));
 });
 
 test('antigravity runner buffers thinking_delta chunks, deduplicates tool updates, and keeps default heartbeat on empty env', () => {

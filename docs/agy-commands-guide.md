@@ -282,7 +282,7 @@ Gõ `/` trong ô nhập lệnh của `agy` để mở menu gợi ý (gõ tiếp 
 
 ```bash
 # 1. Review git diff không cần mở TUI
-agy -p "Review git diff hiện tại, chỉ báo bug thật" --model gemini-4-neon-medium --effort medium
+agy -p "Review git diff hiện tại, chỉ báo bug thật" --model gemini-helium-medium --effort medium
 
 # 2. Nén hội thoại gần nhất rồi chạy tiếp headless
 agy -c -p "/compact Giữ lại kết quả điều tra auth, giờ viết unit test"

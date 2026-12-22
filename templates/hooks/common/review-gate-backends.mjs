@@ -43,7 +43,7 @@ function splitModelEffort(rawModel) {
 }
 
 /**
- * Parses `<agent>:<model>` specs (e.g. `antigravity:gemini-4-neon-high`, `omp:custom/claude-opus-5:high`).
+ * Parses `<agent>:<model>` specs (e.g. `antigravity:gemini-helium-high`, `omp:custom/claude-opus-5:high`).
  * Specs without a known agent prefix default to `defaultAgent` and are treated as same-agent.
  */
 export function parseAgentModelSpec(rawSpec, defaultAgent = 'claude') {
@@ -635,7 +635,7 @@ function parseDispatchReceipt(stdout) {
 
 function extractWorkerVerdict(workerShowData) {
   if (workerShowData?.ok === false) {
-    return { ok: false, status: '', reportText: '', errorText: '', signature: '' };
+    return { ok: false, status: '', reportText: '', errorText: '', signature: '', runId: '', taskId: '', terminal: '' };
   }
   const result = workerShowData?.result || workerShowData || {};
   const status = String(result.state || result.status || result.outcome || '').toLowerCase();
@@ -661,7 +661,82 @@ function extractWorkerVerdict(workerShowData) {
     resultHash = crypto.createHash('sha1').update(JSON.stringify(result)).digest('hex').slice(0, 12);
   } catch { /* ignore */ }
   const signature = status ? `${status}|${updatedAt}|${resultHash}|${reportText}` : '';
-  return { ok: true, status, reportText, errorText, signature };
+  return {
+    ok: true,
+    status,
+    reportText,
+    errorText,
+    signature,
+    runId: String(result.runId || result.run_id || '').trim(),
+    taskId: String(result.taskId || result.task_id || '').trim(),
+    terminal: String(result.terminal || result.terminalId || result.terminal_id || '').trim()
+  };
+}
+
+function extractInboxWorkerDoneText(stdout, { dispatchId = '', taskId = '', terminal = '' } = {}) {
+  let parsed = null;
+  try { parsed = JSON.parse(String(stdout || '')); } catch { return ''; }
+  if (!parsed || typeof parsed !== 'object') return '';
+  const messages = Array.isArray(parsed?.result?.messages)
+    ? parsed.result.messages
+    : (Array.isArray(parsed.messages) ? parsed.messages : []);
+  let best = null;
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (String(msg.type || '').toLowerCase() !== 'worker_done') continue;
+    let payload = {};
+    if (typeof msg.payload === 'string' && msg.payload.trim()) {
+      try { payload = JSON.parse(msg.payload); } catch { payload = {}; }
+    } else if (msg.payload && typeof msg.payload === 'object') {
+      payload = msg.payload;
+    }
+    const matches = (dispatchId && String(payload.dispatchId || '') === dispatchId)
+      || (taskId && String(payload.taskId || '') === taskId)
+      || (terminal && String(msg.from_handle || '') === terminal);
+    if (!matches) continue;
+    const seq = Number(msg.sequence) || 0;
+    const createdAt = String(msg.created_at || msg.createdAt || '');
+    if (!best || seq > best.seq || (seq === best.seq && createdAt > best.createdAt)) {
+      best = { seq, createdAt, msg };
+    }
+  }
+  if (!best) return '';
+  return String(best.msg.body || best.msg.subject || '').trim();
+}
+
+function extractOrcaTranscriptText(stdout) {
+  const raw = String(stdout || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = JSON.parse(raw);
+    const messages = Array.isArray(parsed?.result?.transcript?.messages)
+      ? parsed.result.transcript.messages
+      : (Array.isArray(parsed?.result?.messages)
+        ? parsed.result.messages
+        : (Array.isArray(parsed?.messages) ? parsed.messages : []));
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (!msg || String(msg.role || '').toLowerCase() !== 'assistant') continue;
+      const blocks = Array.isArray(msg.blocks) ? msg.blocks : (Array.isArray(msg.content) ? msg.content : []);
+      const text = blocks
+        .filter((b) => b && (b.type === 'text' || b.type === 'output_text' || b.type === 'input_text') && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('\n')
+        .trim();
+      if (text) return text;
+    }
+    return '';
+  } catch {
+    // Plain transcript fallback: take the last assistant text line.
+    const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = lines[i].match(/^\[assistant\]\s+(.*)$/i);
+      if (!m) continue;
+      const text = m[1].trim();
+      if (text && !text.startsWith('[tool')) return text;
+    }
+    return '';
+  }
 }
 
 function isPidAlive(pid) {
@@ -694,7 +769,7 @@ async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execF
       }
       if (parsed && parsed.ok !== false) {
         consecutiveErrors = 0;
-        const { status, reportText, errorText, signature } = extractWorkerVerdict(parsed);
+        const { status, reportText, errorText, signature, runId, taskId, terminal } = extractWorkerVerdict(parsed);
         if (previousSignature && signature && signature !== previousSignature) {
           sawTransition = true;
         }
@@ -709,9 +784,19 @@ async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execF
             return { ok: true, text: reportText };
           }
           const readTimeout = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
-          const read = execFn(['orchestration', 'worker-read', '--dispatch', dispatchId], readTimeout);
+          if (runId) {
+            const inbox = execFn(['orchestration', 'inbox', '--run', runId, '--full', '--json'], readTimeout);
+            if (inbox.status === 0 && inbox.stdout) {
+              const inboxText = extractInboxWorkerDoneText(inbox.stdout, { dispatchId, taskId, terminal });
+              if (inboxText) {
+                if (isQuotaErrorResponse(inboxText)) return { ok: false, error: inboxText };
+                return { ok: true, text: inboxText };
+              }
+            }
+          }
+          const read = execFn(['orchestration', 'worker-read', '--dispatch', dispatchId, '--json'], readTimeout);
           if (read.status === 0) {
-            const readText = String(read.stdout || '').trim();
+            const readText = extractOrcaTranscriptText(read.stdout);
             if (readText) {
               if (isQuotaErrorResponse(readText)) return { ok: false, error: readText };
               return { ok: true, text: readText };

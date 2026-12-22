@@ -174,5 +174,5 @@ Hãy cài đặt và cấu hình `agy-byom` cho Google Antigravity (`agy` CLI `1
      -Method Post -ContentType "application/json" -Body $body -TimeoutSec 60
    Write-Output "STATUS=$($resp.StatusCode) HAS_FUNCTION_CALL=$($resp.Content -match '"functionCall"')"
    ```
-6. Báo cáo ngắn gọn kết quả (không lộ API key), kèm gợi ý `/advisor byom/<model>-high,gemini-4-neon-high,inherit` nếu muốn dùng cho Review Gate.
+6. Báo cáo ngắn gọn kết quả (không lộ API key), kèm gợi ý `/advisor byom/<model>-high,gemini-helium-high,inherit` nếu muốn dùng cho Review Gate.
 ````

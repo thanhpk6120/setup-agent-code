@@ -466,6 +466,60 @@ rl.on('line', (line) => {
   }
 });
 
+test('runViaOrca extracts worker_done body from inbox and final assistant text from structured worker-read', async () => {
+  const tmpDir = mkTestDir('rg-orca-extract-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  const prevLocal = process.env.LOCALAPPDATA;
+  const prevXdg = process.env.XDG_CACHE_HOME;
+  process.env.REVIEW_GATE_ORCA_SESSIONS = path.join(tmpDir, 'orca-sessions.json');
+  process.env.LOCALAPPDATA = path.join(tmpDir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(tmpDir, 'cache');
+  let mode = 'inbox';
+  const execOrcaFn = (args) => {
+    if (args[1] === 'worker-start') {
+      const id = mode === 'inbox' ? 'ctx_ext_inbox' : 'ctx_ext_read';
+      return { status: 0, stdout: `dispatchId=${id} taskId=task_ext runId=run_ext state=ready\n`, stderr: '' };
+    }
+    if (args[1] === 'worker-show') {
+      const id = args[args.indexOf('--dispatch') + 1];
+      if (mode === 'inbox') {
+        return { status: 0, stdout: JSON.stringify({ result: { dispatchId: id, taskId: 'task_ext', runId: 'run_ext', state: 'succeeded', updatedAt: 't1' } }), stderr: '' };
+      }
+      return { status: 0, stdout: JSON.stringify({ result: { dispatchId: id, taskId: 'task_ext', state: 'succeeded', updatedAt: 't2' } }), stderr: '' };
+    }
+    if (args[1] === 'inbox') {
+      return { status: 0, stdout: JSON.stringify({ result: { messages: [{ type: 'worker_done', body: 'OK — no issues', payload: JSON.stringify({ dispatchId: 'ctx_ext_inbox', taskId: 'task_ext', outcome: 'succeeded' }), sequence: 1 }] } }), stderr: '' };
+    }
+    if (args[1] === 'worker-read') {
+      return { status: 0, stdout: JSON.stringify({ result: { transcript: { messages: [{ role: 'assistant', blocks: [{ type: 'tool-call' }] }, { role: 'assistant', blocks: [{ type: 'text', text: 'TRANSCRIPT_OK' }] }] } } }), stderr: '' };
+    }
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  try {
+    const inboxRes = await runViaOrca({
+      targetAgent: 'omp', cwd: tmpDir, parentSessionId: 'orca-extract-1', prompt: 'review', checkReady: false,
+      allowUnenforcedOrca: true, execOrcaFn, timeoutMs: 5_000, pollMs: 20
+    });
+    assert.equal(inboxRes.ok, true);
+    assert.equal(inboxRes.text, 'OK — no issues');
+
+    mode = 'read';
+    const readRes = await runViaOrca({
+      targetAgent: 'omp', cwd: tmpDir, parentSessionId: 'orca-extract-2', prompt: 'review', checkReady: false,
+      allowUnenforcedOrca: true, execOrcaFn, timeoutMs: 5_000, pollMs: 20
+    });
+    assert.equal(readRes.ok, true);
+    assert.equal(readRes.text, 'TRANSCRIPT_OK');
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
+    if (prevLocal === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocal;
+    if (prevXdg === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevXdg;
+  }
+});
+
 test('runViaOrca ignores stale round-1 verdict, awaits transition, and drops dead dispatchId', async () => {
   const tmpDir = mkTestDir('rg-orca-test-');
   const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;

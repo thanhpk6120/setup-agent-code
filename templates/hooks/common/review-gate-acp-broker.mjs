@@ -37,7 +37,7 @@ const DEFAULT_ACP_SPECS = Object.freeze({
   omp: { bin: 'omp', args: ['--mode', 'acp', '--tools', 'read,grep,glob'] },
   dsh: { bin: 'dsh', args: ['--profile', 'acp'] },
   opencode: { bin: 'opencode', args: ['acp'] },
-  claude: { bin: 'claude-code-acp', args: [] },
+  claude: { bin: 'claude-agent-acp', args: [] },
   codex: { bin: 'codex-acp', args: [] }
 });
 

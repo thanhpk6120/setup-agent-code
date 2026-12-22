@@ -40,6 +40,16 @@ interface ReviewGateConfig {
   cooldownMinutes: number;
   parallel: ParallelConfig;
   mcp?: McpConfig;
+  sessionPersistence?: string;
+  backends?: string[] | null;
+  sessionReuse?: Record<string, unknown> | null;
+  allowUnenforcedOrca?: boolean;
+}
+interface PendingReview {
+  seq: number;
+  report: boolean;
+  model: string;
+  isCli: boolean;
 }
 interface CooldownEntry {
   blockedUntil: number;
@@ -50,6 +60,14 @@ interface CooldownEntry {
 
 const DEFAULT_COOLDOWN_MINUTES = 30;
 const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'help', 'unlock', 'parallel', 'mcp', 'sessions']);
+const SAFE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
+const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|opencode|omp|dsh):/i;
+const SHELL_TOOLS: Record<string, true> = Object.fromEntries(['bash', 'shell', 'powershell', 'run_command', 'exec_command', 'shell_command'].map((name) => [name, true as const]));
+const NODE_BINS: Record<string, true> = Object.fromEntries(['node', 'node.exe'].map((name) => [name, true as const]));
+const NODE_ALLOWED_EXEC_FLAGS: Record<string, true> = Object.fromEntries(['--no-warnings', '--no-deprecation', '--experimental-vm-modules'].map((name) => [name, true as const]));
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OMP_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_SKIP|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT|PATH';
+const UNSAFE_CLI_ENV_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
+const PACKET_DIR_PREFIX = 'omp-review-gate-pkt-';
 const DEFAULT_MCP_DENY_SERVERS = ['cloakbrowser', 'agy-powertools_external'];
 const canonicalServerKeyOmp = (name: string) => String(name || '').trim().toLowerCase().replace(/[-_]+/g, '-');
 const READONLY_MCP_EXACT_TOOLS_BY_SERVER: Record<string, Set<string>> = {
@@ -525,10 +543,277 @@ function loadConfig(): ReviewGateConfig {
       models = collectValid([parsed.model]);
     }
     if (models.length === 0) models.push(DEFAULT_CONFIG.model);
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp };
+    const sessionPersistence = typeof parsed.sessionPersistence === 'string' ? parsed.sessionPersistence.trim().toLowerCase() : 'none';
+    const backends = Array.isArray(parsed.backends) ? parsed.backends.filter((b): b is string => typeof b === 'string') : null;
+    const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' && !Array.isArray(parsed.sessionReuse)
+      ? parsed.sessionReuse as Record<string, unknown>
+      : null;
+    const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
   } catch {
     return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: normalizeMcpConfig(null) };
   }
+}
+
+function getConfigModelsOmp(config: ReviewGateConfig): string[] {
+  if (Array.isArray(config.models) && config.models.length > 0) return config.models;
+  return config.model ? [config.model] : [DEFAULT_CONFIG.model];
+}
+
+function configRequiresCliReview(config: ReviewGateConfig): boolean {
+  if (Array.isArray(config.backends) && config.backends.some((b) => {
+    const v = String(b || '').trim().toLowerCase();
+    return v === 'acp' || v === 'orca';
+  })) return true;
+  return getConfigModelsOmp(config).some((m) => CROSS_AGENT_PREFIX_RE.test(String(m || '').trim()));
+}
+
+function getCliRunnerPath(): string {
+  const installed = path.resolve(SELF_DIR, '..', 'agent', 'hooks', 'review-gate-run.mjs');
+  const local = path.resolve(SELF_DIR, 'review-gate-run.mjs');
+  return (fs.existsSync(installed) ? installed : local).replace(/\\/g, '/');
+}
+
+function formatShellFileArg(filePath: string): string {
+  if (/[$`]/.test(filePath)) {
+    return process.platform === 'win32'
+      ? `'${filePath.replace(/'/g, "''")}'`
+      : `'${filePath.replace(/'/g, "'\\''")}'`;
+  }
+  return `"${filePath.replace(/"/g, '\\"')}"`;
+}
+
+function getPacketTempRootOmp(): string {
+  const override = (process.env.REVIEW_GATE_PACKET_DIR || '').trim();
+  if (override) {
+    const dir = path.resolve(override);
+    try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
+    return dir;
+  }
+  const cacheSub = process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, 'omp-review-gate', 'packets')
+    : (process.platform !== 'win32'
+      ? path.join(os.homedir(), '.cache', 'omp-review-gate', 'packets')
+      : path.join(os.tmpdir(), 'omp-review-gate-packets'));
+  try {
+    fs.mkdirSync(cacheSub, { recursive: true, mode: 0o700 });
+    return cacheSub;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'omp-review-gate-packets');
+    try { fs.mkdirSync(fallback, { recursive: true, mode: 0o700 }); } catch {}
+    return fallback;
+  }
+}
+
+function writeReviewRequestPacket({ cwd = '', files = [] }: { cwd?: string; files?: string[] } = {}): string | null {
+  try {
+    const root = getPacketTempRootOmp();
+    const dir = fs.mkdtempSync(path.join(root, PACKET_DIR_PREFIX));
+    try { if (process.platform !== 'win32') fs.chmodSync(dir, 0o700); } catch {}
+    const packetPath = path.join(dir, 'packet.json');
+    const payload = {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      cwd: cwd || '',
+      sessionId: '',
+      transcriptPath: '',
+      files: Array.isArray(files) ? files : [],
+      userRequest: '',
+      task: '',
+      autoCleanup: true
+    };
+    fs.writeFileSync(packetPath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    return packetPath;
+  } catch {
+    return null;
+  }
+}
+
+function getShellCommandText(input: unknown): string {
+  if (!input || typeof input !== 'object') return '';
+  const obj = input as Record<string, unknown>;
+  for (const key of ['command', 'CommandLine', 'cmd', 'script', 'Script']) {
+    if (typeof obj[key] === 'string' && (obj[key] as string).trim()) return obj[key] as string;
+  }
+  if (Array.isArray(obj.argv) && obj.argv.length > 0 && obj.argv.every((x) => typeof x === 'string')) {
+    return (obj.argv as string[]).join(' ');
+  }
+  return '';
+}
+
+interface ShellToken {
+  text: string;
+  startsQuoted: boolean;
+  hasSubexpr: boolean;
+}
+
+function splitShellStatements(raw: string, mode = 'posix', strictQuotes = true): ShellToken[][] {
+  const src = String(raw || '');
+  if (src.includes('\0')) return [];
+  if (strictQuotes && mode !== 'powershell' && /\r(?!\n)/.test(src)) return [];
+  const statements: ShellToken[][] = [];
+  let tokens: ShellToken[] = [];
+  let cur = '';
+  let startsQuoted = false;
+  let hasToken = false;
+  let hasSubexpr = false;
+  let quoteChar = '';
+  let prevUnquotedChar = '';
+  let prevDquoteChar = '';
+  const flushToken = () => {
+    prevUnquotedChar = '';
+    if (hasToken) {
+      tokens.push({ text: cur, startsQuoted, hasSubexpr });
+      cur = '';
+      startsQuoted = false;
+      hasToken = false;
+      hasSubexpr = false;
+    }
+  };
+  const flushStmt = () => {
+    flushToken();
+    if (tokens.length > 0) { statements.push(tokens); tokens = []; }
+  };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (quoteChar) {
+      if (quoteChar === "'") {
+        if (mode === 'powershell' && ch === "'" && next === "'") { cur += "'"; i += 1; continue; }
+      } else if (quoteChar === '"') {
+        if (mode !== 'powershell' && ch === '\\' && (next === '\n' || (next === '\r' && src[i + 2] === '\n'))) { i += next === '\r' ? 2 : 1; continue; }
+        if (mode === 'powershell' && ch === '`' && (next === '\n' || (next === '\r' && src[i + 2] === '\n'))) { i += next === '\r' ? 2 : 1; continue; }
+        if (mode !== 'powershell' && ch === '\\' && (next === '\\' || next === '"' || next === '$' || next === '`')) { cur += next; prevDquoteChar = ''; i += 1; continue; }
+        if (mode !== 'posix' && ch === '`' && (next === '`' || next === '"' || next === '$')) { cur += next; prevDquoteChar = ''; i += 1; continue; }
+        if (mode === 'powershell' && ch === '"' && next === '"') { cur += '"'; prevDquoteChar = ''; i += 1; continue; }
+      }
+      if (ch === quoteChar) { quoteChar = ''; prevDquoteChar = ''; prevUnquotedChar = ''; }
+      else {
+        if (quoteChar === '"' && (ch === '$' || ch === '@') && next === '(') hasSubexpr = true;
+        if (quoteChar === '"' && (prevDquoteChar === '$' || prevDquoteChar === '@') && ch === '(') hasSubexpr = true;
+        if (quoteChar === '"' && mode !== 'powershell' && ch === '`') hasSubexpr = true;
+        if (quoteChar === '"') prevDquoteChar = ch;
+        cur += ch;
+      }
+      continue;
+    }
+    if (mode !== 'powershell' && ch === '\\' && (next === '\n' || (next === '\r' && src[i + 2] === '\n'))) { i += next === '\r' ? 2 : 1; continue; }
+    if (mode === 'powershell' && ch === '`' && (next === '\n' || (next === '\r' && src[i + 2] === '\n'))) { flushToken(); i += next === '\r' ? 2 : 1; continue; }
+    if ((prevUnquotedChar === '$' && ch === "'") || (ch === '$' && next === "'") || (prevUnquotedChar === '@' && (ch === "'" || ch === '"')) || (ch === '@' && (next === "'" || next === '"')) || (prevUnquotedChar === '<' && ch === '<') || (ch === '<' && next === '<')) {
+      return [];
+    }
+    if (mode !== 'powershell' && ch === '\\' && next && ['"', "'", '\\', '`', ';', '&', '|', '(', ')', '{', '}', ' ', '\t', '#'].includes(next)) {
+      hasToken = true; cur += next; prevUnquotedChar = ''; i += 1; continue;
+    }
+    if (mode !== 'posix' && ch === '`' && next && ['"', "'", '`', ';', '&', '|', '{', '}', '#', '(', ')', '<', '>', ' ', '\t'].includes(next)) {
+      hasToken = true; cur += next; prevUnquotedChar = ''; i += 1; continue;
+    }
+    if (ch === '"' || ch === "'") { if (!hasToken) startsQuoted = true; hasToken = true; prevUnquotedChar = ''; prevDquoteChar = ''; quoteChar = ch; }
+    else if (ch === '#' && !hasToken) { prevUnquotedChar = ''; while (i + 1 < src.length && src[i + 1] !== '\n' && !(mode === 'powershell' && src[i + 1] === '\r')) i += 1; }
+    else if (mode === 'powershell' && ch === '<' && next === '#') {
+      const endIdx = src.indexOf('#>', i + 2);
+      if (endIdx === -1) {
+        if (strictQuotes) return [];
+        i = src.length;
+      } else { flushToken(); i = endIdx + 1; }
+    } else if (ch === ';' || ch === '&' || ch === '|' || ch === '\n' || (mode === 'powershell' && ch === '\r') || ch === '{' || ch === '}') flushStmt();
+    else if (/\s/.test(ch)) flushToken();
+    else {
+      if (ch === '(' || ((ch === '$' || ch === '@') && next === '(') || ((prevUnquotedChar === '$' || prevUnquotedChar === '@') && ch === '(')) hasSubexpr = true;
+      prevUnquotedChar = ch; hasToken = true; cur += ch;
+    }
+  }
+  if (strictQuotes && quoteChar !== '') return [];
+  flushStmt();
+  return statements;
+}
+
+function stripIdentEscapesOmp(text: string): string {
+  return String(text || '').replace(/`(?=[A-Za-z0-9_:\\/=.-])|\\(?=[A-Za-z0-9_-])/g, '');
+}
+
+function matchesWithUnescapedIdentOmp(text: string, re: RegExp): boolean {
+  return re.test(text) || re.test(stripIdentEscapesOmp(text));
+}
+
+function parseCliReviewCall(tool: string, input: unknown, config: ReviewGateConfig): { matched: boolean; model: string } {
+  if (!SHELL_TOOLS[tool]) return { matched: false, model: '' };
+  const cmd = getShellCommandText(input).trim();
+  if (!cmd) return { matched: false, model: '' };
+  const configured = getConfigModelsOmp(config);
+  const allowedLower = configured.some((m) => m.toLowerCase() === 'inherit')
+    ? null
+    : new Set(configured.map((m) => m.trim().toLowerCase()));
+  let foundModel = '';
+  const matchesInStatements = (stmts: ShellToken[][]): boolean => {
+    if (stmts.length === 0) return false;
+    for (const stmt of stmts) {
+      if (stmt.some((tok) => matchesWithUnescapedIdentOmp(tok.text, UNSAFE_CLI_ENV_RE))) continue;
+      let idx = 0;
+      while (idx < stmt.length && !stmt[idx].startsQuoted && (stmt[idx].text === 'env' || /^REVIEW_GATE_SKIP=(?:1|true|0|false)$/i.test(stmt[idx].text))) idx += 1;
+      if (idx >= stmt.length || stmt[idx].text.includes('=')) continue;
+      const bin = stmt[idx].text.split(/[/\\]/).pop()!.toLowerCase();
+      if (!NODE_BINS[bin] || idx + 1 >= stmt.length) continue;
+      let scriptIdx = -1;
+      for (let j = idx + 1; j < stmt.length; j++) {
+        if (stmt[j].text === '--') break;
+        if (stmt[j].text.startsWith('-')) {
+          if (NODE_ALLOWED_EXEC_FLAGS[stmt[j].text]) continue;
+          break;
+        }
+        scriptIdx = j;
+        break;
+      }
+      if (scriptIdx === -1) continue;
+      if (stmt[scriptIdx].text.split(/[/\\]/).pop()!.toLowerCase() !== 'review-gate-run.mjs') continue;
+      let hasRun = false;
+      let hasDryRun = false;
+      let hasUnknownFlag = false;
+      let hasInvalidFlagValue = false;
+      let hasModelFlag = false;
+      let cliModel = '';
+      const rawArgs = stmt.slice(scriptIdx + 1).map((t) => t.text);
+      const isKnownRunFlag = (tok: string): boolean => {
+        const base = tok.split('=')[0];
+        return base === '--run' || base === '--dry-run' || base === '--model' || base === '--cwd' || base === '--files' || base === '--max-inline-chars' || base === '--transcript' || base === '--session' || base === '--session-id' || base === '--task' || base === '--task-file' || base === '--packet' || base === '--full' || base === '--no-cache' || base === '--reset-checkpoint' || base === '--continue' || base === '--no-shard' || base === '--no-precheck' || base === '--';
+      };
+      const isEscapedFlagTok = (tok: string): boolean => /^(?:\\|`)*-/.test(tok.split('=')[0]) && /[\\`]/.test(tok.split('=')[0]);
+      for (let k = 0; k < rawArgs.length; k++) {
+        const a = rawArgs[k];
+        if (a === '--') break;
+        if (a === '--run') hasRun = true;
+        else if (a === '--dry-run') hasDryRun = true;
+        else if (a === '--full' || a === '--no-cache' || a === '--reset-checkpoint' || a === '--continue' || a === '--no-shard' || a === '--no-precheck') continue;
+        else if (a.startsWith('--model=')) { hasModelFlag = true; cliModel = a.slice('--model='.length).trim(); }
+        else if (a === '--model') {
+          hasModelFlag = true;
+          const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
+          cliModel = nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA) ? rawArgs[++k].trim() : '';
+        } else if (a === '--packet' || a === '--task-file') {
+          const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
+          if (nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA) && nextA.trim()) k += 1;
+          else hasInvalidFlagValue = true;
+        } else if (a.startsWith('--packet=') || a.startsWith('--task-file=')) {
+          const eqIdx = a.indexOf('=');
+          if (!a.slice(eqIdx + 1).trim()) hasInvalidFlagValue = true;
+        } else if (a === '--cwd' || a === '--transcript' || a === '--session' || a === '--session-id' || a === '--task' || a === '--max-inline-chars') {
+          const nextA = k + 1 < rawArgs.length ? rawArgs[k + 1] : '';
+          if (nextA && !isKnownRunFlag(nextA) && !isEscapedFlagTok(nextA)) k += 1;
+        } else if (a.startsWith('--cwd=') || a.startsWith('--transcript=') || a.startsWith('--session=') || a.startsWith('--session-id=') || a.startsWith('--task=') || a.startsWith('--max-inline-chars=')) continue;
+        else if (a === '--files') {
+          while (k + 1 < rawArgs.length && !isKnownRunFlag(rawArgs[k + 1]) && !/^(?:\\|`)*-/.test(rawArgs[k + 1])) k += 1;
+        } else if (/^(?:\\|`)*-/.test(a)) hasUnknownFlag = true;
+      }
+      const modelOk = !hasModelFlag || (SAFE_MODEL_RE.test(cliModel) && (!allowedLower || allowedLower.has(cliModel.toLowerCase())));
+      if (hasRun && !hasDryRun && !hasUnknownFlag && !hasInvalidFlagValue && modelOk) {
+        foundModel = cliModel;
+        return true;
+      }
+    }
+    return false;
+  };
+  const matched = ['posix', 'powershell'].every((mode) => matchesInStatements(splitShellStatements(cmd, mode, true)));
+  return { matched, model: matched ? foundModel : '' };
 }
 
 function resolveOmpTaskModel(input: unknown, config: ReviewGateConfig): string {
@@ -686,8 +971,8 @@ export default function (pi: PiInstance) {
   let pendingFindings = false;
   let editSeq = 0;
   let fallbackRetries = 0;
-  const pendingReviewById = new Map<string, { seq: number; report: boolean; model: string }>();
-  const pendingAnonymousReviewSeqs: Array<{ seq: number; report: boolean; model: string }> = [];
+  const pendingReviewById = new Map<string, PendingReview>();
+  const pendingAnonymousReviewSeqs: PendingReview[] = [];
   const failedReviewSeqs = new Set<number>();
   const batchFindingsSeqs = new Set<number>();
   const retriedBatchSeqs = new Set<number>();
@@ -734,8 +1019,17 @@ export default function (pi: PiInstance) {
       const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
       const shouldReport = isIndependentReviewerTask(obj.input);
       const taskModel = resolveOmpTaskModel(obj.input, cfg);
-      if (callId) pendingReviewById.set(callId, { seq: editSeq, report: shouldReport, model: taskModel });
-      else pendingAnonymousReviewSeqs.push({ seq: editSeq, report: shouldReport, model: taskModel });
+      if (callId) pendingReviewById.set(callId, { seq: editSeq, report: shouldReport, model: taskModel, isCli: false });
+      else pendingAnonymousReviewSeqs.push({ seq: editSeq, report: shouldReport, model: taskModel, isCli: false });
+      return;
+    }
+    const cliCall = parseCliReviewCall(tool, obj.input ?? obj.args ?? obj, cfg);
+    if (cliCall.matched) {
+      const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
+      const cliModel = cliCall.model || getConfigModelsOmp(cfg)[0] || 'inherit';
+      const rec: PendingReview = { seq: editSeq, report: true, model: cliModel, isCli: true };
+      if (callId) pendingReviewById.set(callId, rec);
+      else pendingAnonymousReviewSeqs.push(rec);
       return;
     }
 
@@ -762,26 +1056,34 @@ export default function (pi: PiInstance) {
     if (envReadOnly || activeAgent === 'advisor-readonly') return;
     const tool = String(obj.toolName || obj.name || '').trim().toLowerCase();
     const callId = String(obj.toolCallId || obj.callId || obj.id || '').trim();
-    let recorded: { seq: number; report: boolean; model: string } | undefined;
+    let recorded: PendingReview | undefined;
     if (callId && pendingReviewById.has(callId)) {
       recorded = pendingReviewById.get(callId);
       pendingReviewById.delete(callId);
-    } else if ((!callId || pendingReviewById.size === 0) && (!tool || tool === 'task') && pendingAnonymousReviewSeqs.length > 0) {
+    } else if ((!callId || pendingReviewById.size === 0) && (!tool || tool === 'task' || SHELL_TOOLS[tool]) && pendingAnonymousReviewSeqs.length > 0) {
       recorded = pendingAnonymousReviewSeqs.shift();
     }
     if (recorded === undefined) return;
     const statusStr = String(obj.status || '').trim().toLowerCase();
     const userCancelled = statusStr === 'cancelled' || statusStr === 'aborted';
     const statusFailed = Boolean(statusStr && !SUCCESS_STATUSES.has(statusStr));
+    const metadata = obj.metadata && typeof obj.metadata === 'object' ? obj.metadata as Record<string, unknown> : {};
+    const details = obj.details && typeof obj.details === 'object' ? obj.details as Record<string, unknown> : {};
+    const exitCode = obj.exitCode ?? obj.exit_code ?? metadata.exitCode ?? metadata.exit ?? details.exitCode;
+    const cliExitFailed = recorded.isCli && Number.isInteger(exitCode) && exitCode !== 0;
     const failed = obj.isError === true
       || obj.error != null
       || obj.ok === false
       || statusFailed
-      || userCancelled;
+      || userCancelled
+      || cliExitFailed;
     const hasSiblingPending = [...pendingReviewById.values()].some((p) => p.seq === recorded!.seq)
       || pendingAnonymousReviewSeqs.some((p) => p.seq === recorded!.seq);
     if (!failed) {
-      const reviewOutText = extractReviewResultText(obj);
+      const rawReviewOutText = extractReviewResultText(obj);
+      const reviewOutText = recorded.isCli
+        ? rawReviewOutText.split(/\r?\n/).filter((line) => !line.trimStart().startsWith('[Review Gate]')).join('\n')
+        : rawReviewOutText;
       if (recorded.seq === editSeq && /\[(?:Critical|High|Medium)\]/i.test(reviewOutText)) {
         batchFindingsSeqs.add(recorded.seq);
       }
@@ -809,7 +1111,7 @@ export default function (pi: PiInstance) {
       if (isCurrentBatch) {
         failedReviewSeqs.add(recorded.seq);
       }
-      if (!userCancelled) {
+      if (!userCancelled && !recorded.isCli) {
         const cfg = loadConfig();
         if (recorded.model) {
           if (isCurrentBatch) failedModelsInBatch.add(recorded.model.toLowerCase());
@@ -915,6 +1217,30 @@ export default function (pi: PiInstance) {
           parallelHint = ` (chế độ song song đang bật: hãy gọi \`task\` với mảng song song ${sw} subagents \`advisor-readonly\` chia theo nhóm file/module, rồi đối chiếu cross-module trước khi kết luận; dùng \`/advisor parallel off\` để tắt)`;
         }
       }
+    }
+    if (configRequiresCliReview(config)) {
+      const runnerPath = getCliRunnerPath();
+      const fileArgs = files.map((f) => formatShellFileArg(f)).join(' ');
+      const packetPath = writeReviewRequestPacket({ cwd: process.cwd(), files });
+      const cliHint = packetPath
+        ? `node "${runnerPath}" --run --packet ${formatShellFileArg(packetPath.replace(/\\/g, '/'))}`
+        : (fileArgs
+          ? `node "${runnerPath}" --run --files ${fileArgs}`
+          : `node "${runnerPath}" --run`);
+      if (typeof pi.sendUserMessage === 'function') {
+        return pi.sendUserMessage(
+          [
+            `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
+            `Hãy chạy review độc lập chế độ CHỈ ĐỌC (ACP → Orca → CLI) bằng đúng model ${modelHint} qua \`bash\` với lệnh \`${cliHint}\` (chạy đúng nguyên văn lệnh trên, không tự thêm flag ngoài; timeout 30 phút; dùng \`/advisor\` để đổi model hoặc tắt/bật) để review thật kỹ và chuẩn:`,
+            '1) Runner tự chạy reviewer ở chế độ chỉ đọc (`read`/`find`/`grep`/`glob`/`ast_grep`), tự soi `git diff` và đọc không giới hạn file liên quan — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite, KHÔNG gọi MCP ghi;',
+            '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
+            '3) Chỉ agent chính mới sửa lại file nếu có lỗi thật — PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ, kiểm chứng và chạy review lại cho tới khi sạch lỗi trước khi dừng (TUYỆT ĐỐI KHÔNG dừng lại giữa chừng để hỏi người dùng xác nhận như "vá đi?" hay chờ lệnh tiếp, trừ khi gặp thao tác phá hủy hoặc ngoài workspace);',
+            '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên (không xuất text trần rồi kết thúc lượt) về kết quả review và các điểm sẽ sửa/bác bỏ rồi tiến hành sửa ngay, không âm thầm sửa mà không báo. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
+          ].join(' '),
+          { deliverAs: 'followUp' }
+        );
+      }
+      return;
     }
     if (typeof pi.sendUserMessage === 'function') {
       return pi.sendUserMessage(
