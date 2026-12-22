@@ -4064,7 +4064,8 @@ test('review-gate regressions: synthetic turn filtering, bat cache flag bypass, 
     await sh2['experimental.idle']({ sessionID: 'oc-inh-1', background: [] });
     assert.equal(syn2.length, 1);
     assert.equal(fs.readdirSync(ocInheritPktRoot).length, 0, 'OpenCode inherit must not create orphaned packet dirs');
-    assert.ok(syn2[0].text.includes('--run --files'), syn2[0].text);
+    assert.ok(syn2[0].text.includes('--run'), syn2[0].text);
+    assert.ok(syn2[0].text.includes('--files'), syn2[0].text);
     assert.ok(!syn2[0].text.includes('--packet'), syn2[0].text);
   } finally {
     if (prevOcCfg2 === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;

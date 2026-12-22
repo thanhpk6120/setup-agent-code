@@ -17,6 +17,9 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.gemini/ant
 - `cooldownMinutes`: number of minutes to lock a `429` rate-limited model before retrying (default: `30`; `0` disables cooldown).
 - `mcp`: read-only MCP policy (`{"mode": "readonly", "allowServers": [], "denyServers": ["cloakbrowser", "agy-powertools_external"]}` by default; `"off"` disables all MCP servers). Only read-only MCP query tools are permitted in `advisor-readonly` mode; mutating/write MCP tools remain blocked.
 - `sessionPersistence`: `"none"` (default — auto-deletes ephemeral `--run` review conversations so `/resume` stays clean) | `"archive"` (hides from `/resume` while keeping transcripts) | `"keep"`.
+- `backends`: `string[]` (runtime default `["acp", "cli"]`; template default `["acp", "orca", "cli"]`). Explicitly declaring `acp`/`orca` routes same-agent reviews through the headless runner and shared 3-tier backend chain; `orca` is opt-in and fail-closed unless `allowUnenforcedOrca: true`. `<agent>:<model>` cross-agent models (e.g. `claude:claude-opus-5-high`, `omp:custom/claude-opus-5:high`, `opencode:anthropic/claude-sonnet-4#high`) are also supported.
+- `sessionReuse`: `{"enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 60}` — persistent ACP/Orca session reuse when a real `sessionId` is available.
+- `allowUnenforcedOrca`: `true` | `false` (default `false`) — explicitly opt in to Orca backend despite runtime read-only not being enforced on `--worktree current`.
 - `parallel`: multi-worker parallel review settings (default: `{"enabled": true, "mode": "auto", "maxWorkers": 3, "minFiles": 3, "minBytes": 25000, "synthesis": true}`):
   - `enabled`: `true` | `false` — toggle parallel subagent/worker execution.
   - `mode`: `"auto"` (file/module `shard` when multiple files qualify, `perspective` splitting for single-file large diffs) | `"shard"` (module/file sharding only) | `"perspective"` (specialized parallel angles on the same diff).
@@ -25,7 +28,7 @@ Manage the Stop-hook Independent Reviewer configuration stored at `~/.gemini/ant
   - `synthesis`: `true` | `false` (default `true`, fail-closed cross-cutting synthesis pass for 100% contract coverage).
 - Unlock command: `node ~/.gemini/antigravity-cli/hooks/review-gate.mjs --clear-cooldown` (or `/advisor unlock`) clears active cooldowns immediately.
 - Acceleration flags (`--run`): `--full`, `--no-cache`, `--reset-checkpoint`, `--continue`, `--no-shard`, `--no-precheck` (`review-gate-accel.mjs`).
-- Cross-agent backends (optional): `backends` (default `["acp", "cli"]`; `orca` is opt-in and fail-closed unless `allowUnenforcedOrca: true`), `sessionReuse` (`enabled`, `maxRounds`, `idleTimeoutMinutes`), and `<agent>:<model>` syntax in `models` (e.g. `claude:claude-opus-4-6[1m]`, `omp:custom/claude-opus-5:high`, `opencode:anthropic/claude-sonnet-4#high`). See `docs/review-gate.md` §5 for parallel same-workspace isolation details.
+- Execution policy: Independent Reviewer / Advisor operates in strict read-only mode (unlimited dependency-tracing file reads, bug + spec compliance review, `[Critical]`/`[High]`/`[Medium]` findings; never edits files or runs commands/tests).
 - Post-review reporting & auto-fix: After every review finishes, the main agent must display a concise natural-language review overview and planned fixes in the same turn alongside its first edit tool call, then immediately apply all valid fixes and re-verify without pausing to ask for user confirmation. Keep the final reply focused on the user's main session request, with only a brief 1–3 bullet recap of what Review Gate caught and fixed.
 
 ## Behavior by Argument
@@ -34,7 +37,7 @@ Read the existing JSON file first (if missing or invalid, treat as `{"enabled": 
 
 1. **No argument or `status`** (case-insensitive):
    - Do not modify the file.
-   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `mcp`, `sessionPersistence`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-antigravity.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-antigravity.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-antigravity.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `flash_lite`, `flash`, `pro`, `<model-id>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `mcp <readonly|off>`, `sessions <none|archive|keep>`, `on`, `off`, `unlock`).
+   - Report the current `enabled`, `models` (or fallback `model`), `cooldownMinutes`, `mcp`, `sessionPersistence`, `backends`, `allowUnenforcedOrca`, `sessionReuse`, `parallel` (`enabled`, `mode`, `maxWorkers`, `minFiles`, `minBytes`, `synthesis`), and any active locked models (`blockedUntil > Date.now()`) in `model-cooldown-antigravity.json` (Windows: `%LOCALAPPDATA%\review-gate\model-cooldown-antigravity.json`; macOS/Linux: `$XDG_CACHE_HOME` or `~/.cache/review-gate/model-cooldown-antigravity.json`; overridable via `REVIEW_GATE_COOLDOWN_FILE`), plus valid options (`inherit`, `flash_lite`, `flash`, `pro`, `<model-id>`, comma-separated list, `parallel <on|off|auto|shard|perspective> [1..5]`, `mcp <readonly|off>`, `sessions <none|archive|keep>`, `on`, `off`, `unlock`).
 2. **`on` or `enable`** (case-insensitive):
    - Set `enabled: true` (preserve existing `models`/`model`, `cooldownMinutes`, `mcp`, `sessionPersistence`, and `parallel`).
    - Write the updated JSON back and confirm.
