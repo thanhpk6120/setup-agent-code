@@ -3483,6 +3483,7 @@ async function runCliReview(opts) {
           stallTimeoutMs: passStallTimeoutMs,
           agentName: spec.isCrossAgent ? undefined : agentName,
           mcpPolicy: effMcp,
+          quiet,
           onBackendStart: (b) => {
             activeBackend = String(b || '').trim().toLowerCase() || activeBackend;
             lastProgress.reads = 0;

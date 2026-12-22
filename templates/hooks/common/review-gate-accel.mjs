@@ -663,10 +663,21 @@ export function collectExpandedDiff({ runGit, canonicalGitRoot, hasHead, diffPat
   return { diffText, partial, diffFlags: usedFlags };
 }
 
+const RUST_GENERIC_STEMS = new Set(['mod', 'lib', 'main']);
+
+function getRustEffectiveStem(normRel) {
+  const base = path.posix.basename(normRel, '.rs');
+  if (base === 'mod') {
+    const parent = path.posix.basename(path.posix.dirname(normRel));
+    if (parent && parent !== '.' && parent !== 'src') return parent;
+  }
+  return base;
+}
+
 function findMatchingTests(relPath, repoFilesSet, prefix = '') {
   const norm = relPath.replace(/\\/g, '/');
   const ext = path.extname(norm);
-  const stem = path.basename(norm, ext);
+  const stem = ext === '.rs' ? getRustEffectiveStem(norm) : path.basename(norm, ext);
   const dir = path.dirname(norm);
   const candidates = [
     `tests/${stem}.test${ext}`,
@@ -675,9 +686,175 @@ function findMatchingTests(relPath, repoFilesSet, prefix = '') {
     `tests/${stem}.spec.ts`,
     dir && dir !== '.' ? `${dir}/${stem}.test${ext}` : `${stem}.test${ext}`
   ];
-  return candidates
+  if (ext === '.rs' && stem && !RUST_GENERIC_STEMS.has(stem)) {
+    candidates.push(`tests/${stem}.rs`, `tests/${stem}_test.rs`);
+    const parts = norm.split('/');
+    const srcIdx = parts.lastIndexOf('src');
+    if (srcIdx > 0) {
+      const crateRoot = parts.slice(0, srcIdx).join('/');
+      candidates.push(`${crateRoot}/tests/${stem}.rs`, `${crateRoot}/tests/${stem}_test.rs`);
+    }
+  }
+  return [...new Set(candidates)]
     .map((c) => `${prefix}${c}`)
     .filter((c) => repoFilesSet.has(c) && c !== `${prefix}${norm}`);
+}
+
+function splitTopLevelCommas(expr) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}' && depth > 0) depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      const piece = expr.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = expr.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function expandRustUseTree(expr) {
+  const trimmed = String(expr || '').trim();
+  if (!trimmed) return [];
+  const braceIdx = trimmed.indexOf('{');
+  if (braceIdx === -1) {
+    const clean = trimmed.split(/\s+as\s+/)[0].trim();
+    const segs = clean.split('::').map((s) => s.trim()).filter((s) => s && s !== '*');
+    return segs.length > 0 ? [segs] : [];
+  }
+  const closeIdx = trimmed.lastIndexOf('}');
+  if (closeIdx <= braceIdx) return [];
+  const prefixRaw = trimmed.slice(0, braceIdx).replace(/::\s*$/, '').trim();
+  const prefixSegs = prefixRaw
+    ? prefixRaw.split('::').map((s) => s.trim()).filter((s) => s && s !== '*')
+    : [];
+  const inner = trimmed.slice(braceIdx + 1, closeIdx);
+  const out = [];
+  for (const item of splitTopLevelCommas(inner)) {
+    const cleanItem = item.trim();
+    if (!cleanItem || cleanItem === '*') continue;
+    const itemNoAlias = cleanItem.split(/\s+as\s+/)[0].trim();
+    if (itemNoAlias === 'self') {
+      if (prefixSegs.length > 0) out.push([...prefixSegs]);
+      continue;
+    }
+    for (const subSegs of expandRustUseTree(cleanItem)) {
+      out.push([...prefixSegs, ...subSegs]);
+    }
+  }
+  return out;
+}
+
+function resolveRustLocalImports(absFile, text, realBase, { repoSet = null, prefix = '' } = {}) {
+  const found = [];
+  const seenLocal = new Set();
+  let realAbs;
+  try {
+    realAbs = fs.realpathSync(absFile);
+  } catch {
+    realAbs = path.resolve(absFile);
+  }
+  const dir = path.dirname(realAbs);
+  const absKey = normalizePathKey(realAbs);
+  const realBaseKey = normalizePathKey(realBase);
+
+  const tryCandidate = (candidatePath) => {
+    if (!fs.existsSync(candidatePath)) return false;
+    try {
+      if (!fs.statSync(candidatePath).isFile()) return false;
+      const realCandidate = fs.realpathSync(candidatePath);
+      if (normalizePathKey(realCandidate) === absKey) return true;
+      const relFromBase = path.relative(realBase, realCandidate);
+      if (!relFromBase || relFromBase === '..' || relFromBase.startsWith(`..${path.sep}`) || path.isAbsolute(relFromBase)) {
+        return false;
+      }
+      const normRel = relFromBase.replace(/\\/g, '/');
+      if (seenLocal.has(normRel)) return true;
+      if (SECRET_FILE_RE.test(normRel) || GENERATED_OR_LOCK_RE.test(normRel)) return true;
+      const repoKey = prefix ? `${prefix}${normRel}` : normRel;
+      if (repoSet && repoSet.size > 0 && !repoSet.has(repoKey)) return false;
+      seenLocal.add(normRel);
+      found.push(normRel);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const tryModulePath = (baseSearchDir, segments) => {
+    const clean = segments.filter((seg) => seg && /^[A-Za-z_][A-Za-z0-9_]*$/.test(seg));
+    for (let len = clean.length; len >= 1; len--) {
+      const sub = clean.slice(0, len);
+      const joined = path.resolve(baseSearchDir, ...sub);
+      if (tryCandidate(`${joined}.rs`)) return true;
+      if (tryCandidate(path.join(joined, 'mod.rs'))) return true;
+    }
+    return false;
+  };
+
+  // Find nearest src/ root for `use crate::...` without escaping realBase
+  let crateSrcDir = null;
+  let cur = dir;
+  while (true) {
+    if (path.basename(cur) === 'src') {
+      crateSrcDir = cur;
+      break;
+    }
+    if (normalizePathKey(cur) === realBaseKey) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  // `mod foo;` / `pub mod foo;` / `pub(crate) mod foo;`
+  const modRe = /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/gm;
+  let m;
+  const baseName = path.basename(realAbs);
+  const stem = path.basename(realAbs, '.rs');
+  const isModEntry = baseName === 'mod.rs' || baseName === 'lib.rs' || baseName === 'main.rs';
+  while ((m = modRe.exec(text)) !== null) {
+    const name = m[1];
+    if (isModEntry) {
+      tryModulePath(dir, [name]);
+    } else {
+      if (!tryModulePath(path.join(dir, stem), [name])) {
+        tryModulePath(dir, [name]);
+      }
+    }
+  }
+
+  // `use crate::...;` / `use super::...;` / `use self::...;` (including grouped `{...}` and chained `super::super::`)
+  const useRe = /^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(crate|super|self)::([^;]+);/gm;
+  while ((m = useRe.exec(text)) !== null) {
+    const kind = m[1];
+    const expanded = expandRustUseTree(m[2]);
+    for (const rawSegs of expanded) {
+      if (rawSegs.length === 0) continue;
+      if (kind === 'crate' && crateSrcDir) {
+        tryModulePath(crateSrcDir, rawSegs);
+      } else if (kind === 'super') {
+        let superDir = isModEntry ? path.dirname(dir) : dir;
+        let idx = 0;
+        while (idx < rawSegs.length && rawSegs[idx] === 'super') {
+          superDir = path.dirname(superDir);
+          idx += 1;
+        }
+        const rem = rawSegs.slice(idx);
+        if (rem.length > 0) tryModulePath(superDir, rem);
+      } else if (kind === 'self') {
+        const selfDir = isModEntry ? dir : path.join(dir, stem);
+        tryModulePath(selfDir, rawSegs);
+      }
+    }
+  }
+
+  return found;
 }
 
 function resolveLocalImports(absFile, text, baseDir, { repoSet = null, prefix = '' } = {}) {
@@ -687,6 +864,9 @@ function resolveLocalImports(absFile, text, baseDir, { repoSet = null, prefix = 
     realBase = fs.realpathSync(baseDir);
   } catch {
     realBase = path.resolve(baseDir);
+  }
+  if (/\.rs$/i.test(absFile)) {
+    return resolveRustLocalImports(absFile, text, realBase, { repoSet, prefix });
   }
   const importRe = /(?:import\s+(?:(?:\{[^};]{0,300}\}|[^;\n]{0,200}?)\s*from\s+)?|require\s*\(\s*)['"](\.\.?\/[^'"\r\n]+)['"]/g;
   let m;
@@ -735,6 +915,28 @@ function resolveSafeRealPath(absPath, { mustStayUnder = null, blockSecrets = tru
   }
 }
 
+export function resolveAdaptivePrepackLimits({ totalMemBytes = os.totalmem(), cpuCount = (os.cpus() || []).length, env = process.env } = {}) {
+  const memGb = Number(totalMemBytes) / (1024 ** 3);
+  const cores = Math.max(1, Number(cpuCount) || 1);
+  let defaults;
+  if (memGb <= 8 || cores <= 4) {
+    defaults = { maxRelated: 6, maxBundleChars: 80_000, maxFileBytes: 12_288 };
+  } else if (memGb >= 24 && cores >= 8) {
+    defaults = { maxRelated: 16, maxBundleChars: 240_000, maxFileBytes: 32_768 };
+  } else {
+    defaults = { maxRelated: 10, maxBundleChars: 150_000, maxFileBytes: 20_480 };
+  }
+  const parsePosInt = (raw, fallback, minVal, maxVal) => {
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= minVal ? Math.min(maxVal, n) : fallback;
+  };
+  return {
+    maxRelated: parsePosInt(env?.REVIEW_GATE_PREPACK_MAX_RELATED, defaults.maxRelated, 1, 64),
+    maxBundleChars: parsePosInt(env?.REVIEW_GATE_PREPACK_MAX_BUNDLE_CHARS, defaults.maxBundleChars, 10_000, 1_000_000),
+    maxFileBytes: parsePosInt(env?.REVIEW_GATE_PREPACK_MAX_FILE_BYTES, defaults.maxFileBytes, 4_096, 256 * 1024)
+  };
+}
+
 export function collectPrepackedContext({
   cwd = process.cwd(),
   gitRoot = null,
@@ -742,8 +944,14 @@ export function collectPrepackedContext({
   fileMap = null,
   repoFilesList = [],
   skipRelSet = new Set(),
-  maxBundleChars = DEFAULT_MAX_BUNDLE_CHARS
+  maxBundleChars = 0,
+  maxRelated = 0,
+  maxFileBytes = 0
 } = {}) {
+  const adaptive = resolveAdaptivePrepackLimits();
+  const effMaxBundleChars = Number.isInteger(maxBundleChars) && maxBundleChars > 0 ? maxBundleChars : adaptive.maxBundleChars;
+  const effMaxRelated = Number.isInteger(maxRelated) && maxRelated > 0 ? maxRelated : adaptive.maxRelated;
+  const effMaxFileBytes = Number.isInteger(maxFileBytes) && maxFileBytes > 0 ? maxFileBytes : adaptive.maxFileBytes;
   const baseDir = gitRoot || cwd;
   const repoSet = new Set((repoFilesList || []).map((f) => f.replace(/\\/g, '/')));
   const normalizedSkipSet = new Set([...skipRelSet].map((s) => String(s || '').replace(/\\/g, '/')));
@@ -781,13 +989,13 @@ export function collectPrepackedContext({
       return null;
     }
     seen.add(normRel);
-    const raw = readSmallTextFile(entry.abs, MAX_PREPACK_FILE_BYTES);
+    const raw = readSmallTextFile(entry.abs, effMaxFileBytes);
     if (raw === null) {
       omittedCount += 1;
       return null;
     }
     const block = `=== ${label}: ${normRel} ===\n${formatNumberedLines(raw)}`;
-    if (usedChars + block.length > maxBundleChars) {
+    if (usedChars + block.length > effMaxBundleChars) {
       omittedCount += 1;
       return null;
     }
@@ -863,7 +1071,7 @@ export function collectPrepackedContext({
   };
 
   let relatedAdded = 0;
-  const MAX_RELATED = 8;
+  const MAX_RELATED = effMaxRelated;
   for (const info of editedInfos) {
     if (relatedAdded >= MAX_RELATED) break;
     let infoPrefix = '';
@@ -886,15 +1094,24 @@ export function collectPrepackedContext({
   }
 
   if (relatedAdded < MAX_RELATED && repoFilesList.length > 0 && repoFilesList.length <= 300 && editedInfos.length > 0) {
-    const editedStems = editedInfos.map((i) => path.basename(i.normRel, path.extname(i.normRel))).filter((s) => s.length >= 3);
+    const editedStems = editedInfos
+      .map((i) => {
+        const ext = path.extname(i.normRel);
+        if (ext === '.rs') {
+          const stem = getRustEffectiveStem(i.normRel);
+          return RUST_GENERIC_STEMS.has(stem) ? '' : stem;
+        }
+        return path.basename(i.normRel, ext);
+      })
+      .filter((s) => s.length >= 3);
     let reverseAdded = 0;
     for (const candidateRel of repoFilesList) {
       if (relatedAdded >= MAX_RELATED || reverseAdded >= 4) break;
       if (seen.has(candidateRel) || GENERATED_OR_LOCK_RE.test(candidateRel) || SECRET_FILE_RE.test(candidateRel)) continue;
-      if (!/\.(?:m?js|cjs|ts|tsx|jsx)$/i.test(candidateRel)) continue;
+      if (!/\.(?:m?js|cjs|ts|tsx|jsx|rs)$/i.test(candidateRel)) continue;
       const candEntry = resolveRepoEntry(candidateRel);
       if (!resolveSafeRealPath(candEntry.abs, { mustStayUnder: candEntry.gitRoot || baseDir, blockSecrets: true }).ok) continue;
-      const raw = readSmallTextFile(candEntry.abs, MAX_PREPACK_FILE_BYTES);
+      const raw = readSmallTextFile(candEntry.abs, effMaxFileBytes);
       if (!raw) continue;
       if (editedStems.some((stem) => raw.includes(stem))) {
         if (tryAddFile(candidateRel, 'RELATED CALLER', candEntry, { requireInsideRepo: true })) {
@@ -1554,6 +1771,9 @@ export function isReadOnlyMcpTool(rawToolName, rawArgs = null, mcpPolicy = DEFAU
   if (canonServer === 'process-tool') {
     return Boolean(serverExact && serverExact.has(tool));
   }
+  if (/^byom_(?:status|stats|routes|models)$/.test(tool)) {
+    return true;
+  }
   if (canonServer === 'memorix') {
     const memorixTool = tool.startsWith('memorix_') ? tool : `memorix_${tool}`;
     if (serverExact && serverExact.has(memorixTool)) return true;
@@ -1641,7 +1861,7 @@ export function buildDeterministicReviewPrompt(changes, {
   const readOnlyRule = allowReadOnlyMcp
     ? 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (plus read-only MCP tools from all MCP servers allowed by policy, e.g. `gitnexus`, `context7`, `memorix` search/detail, Atlassian get/search, read-only browser tools when enabled) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run mutating shell commands or tests, NEVER call mutating/write MCP tools or native WebFetch/WebSearch, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.'
     : 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run mutating shell commands or tests, NEVER call MCP or native WebFetch/WebSearch, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.';
-  const depthRule = 'THOROUGH REVIEW: Pre-packed context is included below for speed, and you still have unlimited read-only file inspection tools (`read_file` / `Read` / `grep_search` / `Grep` / `Glob`) to trace callers, schemas, manifests, configs, and tests before concluding.';
+  const depthRule = 'THOROUGH REVIEW: Pre-packed context is included below for speed, and you still have unlimited read-only access to files, callers, schemas, manifests, configs, tests, skills/rules, and allowed read-only MCP tools before concluding. BATCH INDEPENDENT READS: issue multiple independent read-only calls (`read_file` / `grep_search` / read-only MCP queries) in parallel within a single turn instead of reading one file per turn — adapting batch size to the task and available context — and conclude as soon as you have sufficient evidence for the changed code and its direct dependencies.';
   const convergenceRule = 'CONVERGENCE & PRACTICALITY: Focus on concrete bugs, spec gaps, and realistic security/safety defects — do NOT fail a review over contrived CTF/adversarial obfuscation or theoretical extremes outside the practical threat model. On Round 2+ confirmation passes, ONLY verify prior findings are resolved and check for regressions introduced by the new delta; do NOT expand scope onto untouched code.';
   const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
 

@@ -14,6 +14,7 @@ import {
   isQuotaErrorResponse,
   isWritePermissionRequest,
   pickPermissionOption,
+  resolveAdaptiveInitTimeoutMs,
   startBrokerServer
 } from '../templates/hooks/common/review-gate-acp-broker.mjs';
 
@@ -1571,8 +1572,8 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion 3 as outdated and 4 with noHttpRequestTimeout as healthy', async () => {
-  let payload = { ok: true, protocolVersion: 3, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true } };
+test('probeBrokerStatus marks protocolVersion 4 as outdated and 5 with emptyTurnNudge as healthy', async () => {
+  let payload = { ok: true, protocolVersion: 4, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(payload));
@@ -1582,7 +1583,7 @@ test('probeBrokerStatus marks protocolVersion 3 as outdated and 4 with noHttpReq
   try {
     const state = { port, token: 't' };
     assert.equal(await probeBrokerStatus(state), 'outdated');
-    payload = { ok: true, protocolVersion: 4, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true } };
+    payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -1743,4 +1744,288 @@ test('Antigravity Stop hook recognizes --run with --print-timeout 3600s instead 
   });
   assert.equal(res.status, 0);
   assert.deepEqual(JSON.parse(res.stdout.trim()), {});
+});
+
+test('Antigravity Stop hook rejects short or invalid --print-timeout values', async () => {
+  const tmpDir = mkTestDir('rg-agy-print-timeout-short-');
+  const hookPath = path.join(REPO_ROOT, 'templates/hooks/antigravity/review-gate.mjs');
+  const cfgPath = path.join(tmpDir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    enabled: true,
+    backends: ['acp', 'orca', 'cli'],
+    models: ['gemini-4-neon-high']
+  }), 'utf8');
+  for (const badArg of ['--print-timeout 10s', '--print-timeout=60s', '--print-timeout abc']) {
+    const transcript = path.join(tmpDir, `turn-${badArg.replace(/[^a-z0-9]/gi, '_')}.jsonl`);
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: `node "${hookPath}" --run --packet "${path.join(tmpDir, 'packet.json')}" ${badArg}` } }] })
+    ].join('\n'), 'utf8');
+    const res = await runNodeAsync([hookPath], {
+      input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: transcript, cwd: tmpDir }),
+      env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: cfgPath })
+    });
+    assert.equal(res.status, 0);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.decision, 'continue', `Stop hook must reject ${badArg}`);
+    assert.match(out.reason || '', /Review Gate/, `Stop hook reason must mention Review Gate for ${badArg}`);
+  }
+
+  // Direct agy CLI branch must also reject short --print-timeout
+  const cliCfg = path.join(tmpDir, 'review-gate-cli.json');
+  fs.writeFileSync(cliCfg, JSON.stringify({
+    enabled: true,
+    backends: ['cli'],
+    models: ['gemini-4-neon-high']
+  }), 'utf8');
+  const directTranscript = path.join(tmpDir, 'turn-direct-short.jsonl');
+  fs.writeFileSync(directTranscript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'agy --model gemini-4-neon-high --agent advisor-readonly --print-timeout 10s --print review' } }] })
+  ].join('\n'), 'utf8');
+  const directRes = await runNodeAsync([hookPath], {
+    input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: directTranscript, cwd: tmpDir }),
+    env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: cliCfg })
+  });
+  assert.equal(directRes.status, 0);
+  const directOut = JSON.parse(directRes.stdout.trim());
+  assert.equal(directOut.decision, 'continue', 'Stop hook must reject direct agy --print with short --print-timeout');
+});
+
+test('runBackendChain logs exact fallback reason, omits next when exhausted, and honors quiet/REVIEW_GATE_QUIET', async () => {
+  const origWrite = process.stderr.write.bind(process.stderr);
+  const origQuiet = process.env.REVIEW_GATE_QUIET;
+  let captured = '';
+  process.stderr.write = (chunk) => {
+    captured += String(chunk);
+    return true;
+  };
+  try {
+    // 1) Has next runnable backend -> logs reason + falling back to orca...
+    captured = '';
+    delete process.env.REVIEW_GATE_QUIET;
+    await runBackendChain({
+      config: { backends: ['acp', 'orca'], allowUnenforcedOrca: true },
+      targetAgent: 'antigravity',
+      isCrossAgent: false,
+      model: 'gemini-4-neon-high',
+      cwd: REPO_ROOT,
+      prompt: 'hi',
+      timeoutMs: 10_000,
+      acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'boom-acp-1' }),
+      orcaRunner: async () => ({ ok: true, backend: 'orca', text: 'OK' })
+    });
+    assert.match(captured, /Backend acp failed \(boom-acp-1\); falling back to orca\.\.\./);
+
+    // 2) No next runnable backend -> omits "falling back to"
+    captured = '';
+    await runBackendChain({
+      config: { backends: ['acp'] },
+      targetAgent: 'antigravity',
+      isCrossAgent: false,
+      model: 'gemini-4-neon-high',
+      cwd: REPO_ROOT,
+      prompt: 'hi',
+      timeoutMs: 10_000,
+      acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'only-acp-failed' })
+    });
+    assert.match(captured, /Backend acp failed \(only-acp-failed\)\n/);
+    assert.ok(!captured.includes('falling back to'), `must not claim fallback when none exists: ${captured}`);
+
+    // 3) Explicit quiet: true suppresses stderr
+    captured = '';
+    await runBackendChain({
+      config: { backends: ['acp', 'orca'], allowUnenforcedOrca: true },
+      targetAgent: 'antigravity',
+      isCrossAgent: false,
+      model: 'gemini-4-neon-high',
+      cwd: REPO_ROOT,
+      prompt: 'hi',
+      timeoutMs: 10_000,
+      quiet: true,
+      acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'quiet-opt' }),
+      orcaRunner: async () => ({ ok: true, backend: 'orca', text: 'OK' })
+    });
+    assert.equal(captured, '');
+
+    // 4) REVIEW_GATE_QUIET=1 env suppresses stderr when opts.quiet is omitted
+    captured = '';
+    process.env.REVIEW_GATE_QUIET = '1';
+    await runBackendChain({
+      config: { backends: ['acp', 'orca'], allowUnenforcedOrca: true },
+      targetAgent: 'antigravity',
+      isCrossAgent: false,
+      model: 'gemini-4-neon-high',
+      cwd: REPO_ROOT,
+      prompt: 'hi',
+      timeoutMs: 10_000,
+      acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'quiet-env' }),
+      orcaRunner: async () => ({ ok: true, backend: 'orca', text: 'OK' })
+    });
+    assert.equal(captured, '');
+  } finally {
+    process.stderr.write = origWrite;
+    if (origQuiet === undefined) delete process.env.REVIEW_GATE_QUIET;
+    else process.env.REVIEW_GATE_QUIET = origQuiet;
+  }
+});
+
+test('AcpStdioClient recovers from empty end_turn with one warm-session nudge and fails closed if still empty', async () => {
+  const tmpDir = mkTestDir('rg-acp-nudge-');
+  const makeMockScript = (fileName, recoverOnSecond) => {
+    const p = path.join(tmpDir, fileName);
+    fs.writeFileSync(p, [
+      'import readline from "node:readline";',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'let promptCount = 0;',
+      'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });',
+      '  } else if (msg.method === "session/new") {',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-nudge-1" } });',
+      '  } else if (msg.method === "session/prompt") {',
+      '    promptCount += 1;',
+      `    if (${recoverOnSecond ? 'true' : 'false'} && promptCount === 2) {`,
+      '      send({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "text_delta", delta: "OK — no issues" } } });',
+      '    }',
+      '    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+      '  }',
+      '});'
+    ].join('\n'), 'utf8');
+    return p;
+  };
+
+  const recoverClient = new AcpStdioClient({
+    agent: 'antigravity',
+    command: process.execPath,
+    args: [makeMockScript('recover.mjs', true)],
+    cwd: tmpDir,
+    initTimeoutMs: 5_000
+  });
+  try {
+    const r = await recoverClient.prompt({ text: 'review', cwd: tmpDir, timeoutMs: 25_000 });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, 'OK — no issues');
+    assert.equal(r.sessionId, 'sess-nudge-1');
+    assert.equal(r.rounds, 2);
+  } finally {
+    recoverClient.close();
+  }
+
+  const stillEmptyClient = new AcpStdioClient({
+    agent: 'antigravity',
+    command: process.execPath,
+    args: [makeMockScript('empty.mjs', false)],
+    cwd: tmpDir,
+    initTimeoutMs: 5_000
+  });
+  try {
+    const r2 = await stillEmptyClient.prompt({ text: 'review', cwd: tmpDir, timeoutMs: 25_000 });
+    assert.equal(r2.ok, false);
+    assert.match(r2.error, /ACP returned empty output/);
+    assert.equal(r2.rounds, 2);
+  } finally {
+    stillEmptyClient.close();
+  }
+
+  // Nudge stall/error while overall budget remains must return non-timeout fallback error so runBackendChain falls back to orca/cli.
+  const nudgeErrScript = path.join(tmpDir, 'nudge-err.mjs');
+  fs.writeFileSync(nudgeErrScript, [
+    'import readline from "node:readline";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'let promptCount = 0;',
+    'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });',
+    '  } else if (msg.method === "session/new") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-nudge-err" } });',
+    '  } else if (msg.method === "session/prompt") {',
+    '    promptCount += 1;',
+    '    if (promptCount === 1) {',
+    '      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+    '    } else {',
+    '      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "ACP request timeout after 90000ms: session/prompt" } });',
+    '    }',
+    '  }',
+    '});'
+  ].join('\n'), 'utf8');
+  const errClient = new AcpStdioClient({
+    agent: 'antigravity',
+    command: process.execPath,
+    args: [nudgeErrScript],
+    cwd: tmpDir,
+    initTimeoutMs: 5_000
+  });
+  try {
+    const r3 = await errClient.prompt({ text: 'review', cwd: tmpDir, timeoutMs: 25_000 });
+    assert.equal(r3.ok, false);
+    assert.match(r3.error, /ACP returned empty output \(nudge failed:/);
+    assert.doesNotMatch(r3.error, /ACP request timeout|ACP stalled/i);
+  } finally {
+    errClient.close();
+  }
+
+  // Nudge JSON-RPC 429/quota error must rethrow so runBackendChain short-circuits & records cooldown.
+  const nudgeQuotaScript = path.join(tmpDir, 'nudge-quota.mjs');
+  fs.writeFileSync(nudgeQuotaScript, [
+    'import readline from "node:readline";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'let promptCount = 0;',
+    'const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (msg.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });',
+    '  } else if (msg.method === "session/new") {',
+    '    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-nudge-429" } });',
+    '  } else if (msg.method === "session/prompt") {',
+    '    promptCount += 1;',
+    '    if (promptCount === 1) {',
+    '      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });',
+    '    } else {',
+    '      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "429: model overloaded", data: { status: "RESOURCE_EXHAUSTED", code: 429 } } });',
+    '    }',
+    '  }',
+    '});'
+  ].join('\n'), 'utf8');
+  const quotaClient = new AcpStdioClient({
+    agent: 'antigravity',
+    command: process.execPath,
+    args: [nudgeQuotaScript],
+    cwd: tmpDir,
+    initTimeoutMs: 5_000
+  });
+  try {
+    await assert.rejects(
+      () => quotaClient.prompt({ text: 'review', cwd: tmpDir, timeoutMs: 25_000 }),
+      /RESOURCE_EXHAUSTED|429/i
+    );
+  } finally {
+    quotaClient.close();
+  }
+});
+
+test('ACP read-only permission gate supports mcp(server/tool) and call_mcp_tool safely and scales initTimeoutMs', () => {
+  const roPolicy = { mode: 'readonly', allowServers: [], denyServers: ['cloakbrowser'] };
+  // Slash syntax used by Antigravity CLI ACP
+  assert.equal(isWritePermissionRequest({ toolCall: { title: 'mcp(process-tool/proc_search)' } }, roPolicy), false);
+  assert.equal(isWritePermissionRequest({ toolCall: { title: 'mcp(process-tool/proc_run)' } }, roPolicy), true);
+  assert.equal(isWritePermissionRequest({ toolCall: { title: 'mcp(cloakbrowser/get_text)' } }, roPolicy), true);
+  // Generic lazy MCP wrapper call_mcp_tool
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'agy-byom_agy-byom-telemetry', ToolName: 'byom_models', Arguments: {} } } }, roPolicy), false);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'company-atlassian', ToolName: 'jira_create_issue', Arguments: {} } } }, roPolicy), true);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', rawInput: {} } }, roPolicy), true);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', rawInput: '{not-json' } }, roPolicy), true);
+  // Adaptive initTimeoutMs
+  const weak = resolveAdaptiveInitTimeoutMs({ totalMemBytes: 8 * (1024 ** 3), cpuCount: 4, env: {} });
+  const mid = resolveAdaptiveInitTimeoutMs({ totalMemBytes: 16 * (1024 ** 3), cpuCount: 6, env: {} });
+  const strong = resolveAdaptiveInitTimeoutMs({ totalMemBytes: 32 * (1024 ** 3), cpuCount: 16, env: {} });
+  assert.ok(weak > mid && mid > strong);
+  assert.equal(resolveAdaptiveInitTimeoutMs({ totalMemBytes: 32 * (1024 ** 3), cpuCount: 16, env: { REVIEW_GATE_ACP_INIT_TIMEOUT_MS: '75000' } }), 75_000);
 });

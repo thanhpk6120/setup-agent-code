@@ -25,7 +25,7 @@
   "sessionReuse": {
     "enabled": true,
     "maxRounds": 20,
-    "idleTimeoutMinutes": 20
+    "idleTimeoutMinutes": 60
   },
   "parallel": {
     "enabled": true,

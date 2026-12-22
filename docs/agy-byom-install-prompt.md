@@ -101,7 +101,7 @@ Hãy cài đặt và cấu hình `agy-byom` cho Google Antigravity (`agy` CLI `1
 
 ### Bước 5 — Đồng bộ Antigravity & tương thích `agy` CLI `1.6.1+`
 - Chạy: `& "$env:LOCALAPPDATA\agy-byom\bin\agy-byom.exe" sync-antigravity`
-- Mở `%USERPROFILE%\.gemini\antigravity-cli\settings.json` và **xóa block `"customModelsConfig"`** (nếu có) để `agy` CLI `1.6.1+` không báo lỗi `Settings Error: invalid settings: customModelsConfig`. (`cliInSync: false` sau bước này là chủ đích.)
+- Với `agy-byom >= v1.5.13`, **không cần xóa** `"customModelsConfig"` vì đã ghi đúng dạng object/map (`{ "<id>": { ... } }`) tương thích `agy` CLI `1.6.1+`. Chỉ xóa block `"customModelsConfig"` trong `%USERPROFILE%\.gemini\antigravity-cli\settings.json` nếu đang dùng bản `< v1.5.13` ghi `customModels` dạng mảng (`[...]`).
 
 ### Bước 6 — Thiết lập biến môi trường bền cho terminal & Orca
 - Kiểm tra giá trị User-level hiện có của 4 biến trước khi ghi. **Nếu bất kỳ biến nào đã có giá trị khác** (đặc biệt `GEMINI_API_KEY` hoặc `GOOGLE_GEMINI_BASE_URL`), **dừng lại hỏi người dùng** trước khi ghi đè:
@@ -155,7 +155,7 @@ Hãy cài đặt và cấu hình `agy-byom` cho Google Antigravity (`agy` CLI `1
 ### Bước 7 — Kiểm chứng ở shell tách rời
 1. `Get-Process agy-byom` đang chạy (không bị tắt theo shell Bước 4).
 2. `Invoke-RestMethod http://127.0.0.1:24180/v1beta/models` trả đủ danh sách model.
-3. `& "$env:LOCALAPPDATA\agy-byom\bin\agy-byom.exe" doctor --json` có `ok: true`, `gatewayOnline: true`, `validationOk: true`, `plugin.upToDate: true`, `hub.inSync: true`, `userEnv: true` (`cliInSync: false` là bình thường trên `agy` `1.6.1+`).
+3. `& "$env:LOCALAPPDATA\agy-byom\bin\agy-byom.exe" doctor --json` có `ok: true`, `gatewayOnline: true`, `validationOk: true`, `plugin.upToDate: true`, `hub.inSync: true`, `cli.inSync: true` (trên `agy-byom >= v1.5.13` khi có `agy` CLI; chỉ `cli.inSync: false` nếu dùng bản `< v1.5.13` đã xóa tay `customModelsConfig` hoặc chế độ App-only không có `agy` CLI), `userEnv: true`.
 4. `pwsh -Command "agy models"` trả exit `0` và thấy đủ `byom/<model>-<effort>` (mỗi model × 4 mức `low/medium/high/xhigh`).
 5. Test streaming tool-call theo `:streamGenerateContent?alt=sse` với ít nhất 1 model nhẹ (vd. `claude-haiku-4-5-20251001`) đạt `STATUS=200 HAS_FUNCTION_CALL=True`:
    ```powershell

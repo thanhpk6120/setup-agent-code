@@ -216,10 +216,11 @@ export async function probeBrokerStatus(state) {
     const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
     if (res.status === 200 && res.data?.ok === true) {
       if (
-        Number(res.data?.protocolVersion) >= 4
+        Number(res.data?.protocolVersion) >= 5
         && res.data?.capabilities?.quotaDetect === true
         && res.data?.capabilities?.stallTimeout === true
         && res.data?.capabilities?.noHttpRequestTimeout === true
+        && res.data?.capabilities?.emptyTurnNudge === true
       ) {
         return 'healthy';
       }
@@ -387,6 +388,12 @@ export async function runViaAcp(opts) {
           maxRounds: reuseCfg.maxRounds,
           timeoutMs: attemptTimeoutMs,
           stallTimeoutMs: Number(opts.stallTimeoutMs) > 0 ? Number(opts.stallTimeoutMs) : 0,
+          nudgeTimeoutMs: Number(opts.nudgeTimeoutMs || process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS) >= 15_000
+            ? Number(opts.nudgeTimeoutMs || process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS)
+            : 0,
+          initTimeoutMs: Number(opts.initTimeoutMs || process.env.REVIEW_GATE_ACP_INIT_TIMEOUT_MS) >= 5_000
+            ? Number(opts.initTimeoutMs || process.env.REVIEW_GATE_ACP_INIT_TIMEOUT_MS)
+            : 0,
           readOnly: true,
           streamProgress: hasProgressCb,
           mcpPolicy: opts.mcpPolicy || null,
@@ -1140,7 +1147,7 @@ export async function runViaOrca(opts) {
  */
 const RATE_LIMIT_QUOTA_RE = /^(?:⚠\s*)?429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b|\b(?:HTTP\s+\[?429\]?|[A-Za-z0-9_]*(?:API\s+)?(?:Error|Failed)\s*:\s*(?:HTTP\s+)?\[?\s*429\s*\]?)\b|\[\s*429\s*\]|"(?:type|code|status)"\s*:\s*(?:429\b|"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)")|"(?:statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]?\s*429\b|\(\s*code\s+429\s*\)|ACP\s+RPC\s+error\s*\(\s*429\s*\)/i;
 
-const BACKEND_ERROR_WRAPPER_PREFIX_RE = /^(?:ACP\s+(?:RPC\s+error\s*\([^)]*\)|process\s+exited\s*\([^)]*\)|returned\s+empty\s+output|stopped\s+with\s+non-complete\s+reason:\s*[^:]+)|Orca\s+worker\s+ended\s+with\s+state=[a-z0-9_-]+)\s*:\s*/i;
+const BACKEND_ERROR_WRAPPER_PREFIX_RE = /^(?:ACP\s+(?:RPC\s+error\s*\([^)]*\)|process\s+exited\s*\([^)]*\)|returned\s+empty\s+output(?:\s*\(nudge\s+failed:\s*|\s*:)|stopped\s+with\s+non-complete\s+reason:\s*[^:]+)|Orca\s+worker\s+ended\s+with\s+state=[a-z0-9_-]+)\s*:?\s*/i;
 
 function isRateLimitQuotaError(reason) {
   const s = String(reason || '').trim();
@@ -1166,6 +1173,18 @@ export async function runBackendChain(opts) {
   let ranCount = 0;
   let lastBackend = '';
 
+  const isQuiet = opts.quiet ?? (process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true');
+  const allowOrcaGlobal = Boolean(opts.allowUnenforcedOrca || opts.config?.allowUnenforcedOrca);
+  const logBackendFailure = (failedBackend, reason) => {
+    if (isQuiet) return;
+    const reasonSnippet = String(reason || 'unknown error').replace(/\s+/g, ' ').trim().slice(0, 240);
+    const nextBackend = backends
+      .slice(backends.indexOf(failedBackend) + 1)
+      .find((b) => !(b === 'orca' && !allowOrcaGlobal) && !(b === 'cli' && opts.isCrossAgent));
+    const hasNext = Boolean(nextBackend) && deadline - Date.now() > 0;
+    const suffix = hasNext ? `; falling back to ${nextBackend}...` : '';
+    process.stderr.write(`[Review Gate] Backend ${failedBackend} failed (${reasonSnippet})${suffix}\n`);
+  };
   for (const backend of backends) {
     const remainingMs = deadline - Date.now();
     if (ranCount > 0 && remainingMs <= 0) {
@@ -1208,6 +1227,7 @@ export async function runBackendChain(opts) {
           attempts
         };
       }
+      logBackendFailure('acp', r.fallbackReason);
       continue;
     }
     if (backend === 'orca') {
@@ -1222,6 +1242,7 @@ export async function runBackendChain(opts) {
       if (isRateLimitQuotaError(r.fallbackReason)) {
         return { handled: false, rateLimited: true, rateLimitReason: r.fallbackReason, attempts };
       }
+      logBackendFailure('orca', r.fallbackReason);
       continue;
     }
   }

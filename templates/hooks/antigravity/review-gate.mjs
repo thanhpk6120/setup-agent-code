@@ -100,7 +100,25 @@ const DEFAULT_HEARTBEAT_MS = 15_000;
 const DEFAULT_THINK_POLL_MS = 1500;
 const DEFAULT_READONLY_AGENT = 'advisor-readonly';
 const DEFAULT_PRINT_TIMEOUT_SEC = 1800;
+const MIN_PRINT_TIMEOUT_SEC = 10;
+const MAX_PRINT_TIMEOUT_SEC = 14400;
 const DEFAULT_TIMEOUT_MS = (DEFAULT_PRINT_TIMEOUT_SEC + 10) * 1000;
+
+function parseDurationSec(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  const m = s.match(/^(\d+(?:\.\d+)?)(ms|s|m|h)?$/);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const unit = m[2] || 's';
+  let sec = val;
+  if (unit === 'ms') sec = val / 1000;
+  else if (unit === 'm') sec = val * 60;
+  else if (unit === 'h') sec = val * 3600;
+  const rounded = Math.round(sec);
+  if (!Number.isFinite(rounded) || rounded <= 0) return 0;
+  return Math.max(MIN_PRINT_TIMEOUT_SEC, Math.min(MAX_PRINT_TIMEOUT_SEC, rounded));
+}
 const DEFAULT_NOTIFICATION_TIMEOUT_SEC = 180;
 const READONLY_AGY_SETTINGS = Object.freeze({
   agentMode: '',
@@ -644,6 +662,9 @@ function parseReviewGateCliArgs(argv) {
     model: '',
     cwd: process.cwd(),
     maxInlineChars: 0,
+    printTimeoutSec: 0,
+    hasPrintTimeoutFlag: false,
+    hasInvalidPrintTimeoutFlag: false,
     transcript: '',
     sessionId: '',
     task: '',
@@ -755,9 +776,16 @@ function parseReviewGateCliArgs(argv) {
       }
       i = nextIdx;
     } else if (a.startsWith('--print-timeout=')) {
-      // Accepted so Stop hook recognizes commands where agy's --print-timeout is passed.
+      out.hasPrintTimeoutFlag = true;
+      const sec = parseDurationSec(a.slice('--print-timeout='.length));
+      if (sec > 0) out.printTimeoutSec = sec;
+      else out.hasInvalidPrintTimeoutFlag = true;
     } else if (a === '--print-timeout') {
-      const { nextIdx } = consumeValue(i);
+      out.hasPrintTimeoutFlag = true;
+      const { value, nextIdx } = consumeValue(i);
+      const sec = value !== null ? parseDurationSec(value) : 0;
+      if (sec > 0) out.printTimeoutSec = sec;
+      else out.hasInvalidPrintTimeoutFlag = true;
       i = nextIdx;
     } else if (a === '--files') {
       while (i + 1 < argv.length && !RUN_KNOWN_FLAGS.has(argv[i + 1].split('=')[0]) && !isFlagLikeTok(argv[i + 1])) {
@@ -932,6 +960,10 @@ function isCliReviewCall(call, expectedExactModel = null, { allowDirectAgyCli = 
             hasUnsafeBypass = true;
             break;
           }
+          if (flagBase === '--print-timeout' && parseDurationSec(val) < DEFAULT_PRINT_TIMEOUT_SEC) {
+            hasUnsafeBypass = true;
+            break;
+          }
           continue;
         }
         if (AGY_ALLOWED_BOOL_FLAGS.has(flagBase)) {
@@ -993,7 +1025,8 @@ function isCliReviewCall(call, expectedExactModel = null, { allowDirectAgyCli = 
             : (cliParsed.hasModelFlag && isValidExactModelId(cliParsed.model));
           const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
           const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
-          if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.report && !cliParsed.clearCooldown && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && modelMatches) {
+          const printTimeoutOk = !cliParsed.hasPrintTimeoutFlag || (!cliParsed.hasInvalidPrintTimeoutFlag && cliParsed.printTimeoutSec >= DEFAULT_PRINT_TIMEOUT_SEC);
+          if (cliParsed.run && !cliParsed.dryRun && !cliParsed.preTool && !cliParsed.report && !cliParsed.clearCooldown && !cliParsed.hasUnknownFlag && packetOk && taskFileOk && printTimeoutOk && modelMatches) {
             return true;
           }
         }
@@ -3132,6 +3165,11 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 }
 
 async function runCliReview(opts) {
+  if (opts.hasPrintTimeoutFlag && opts.hasInvalidPrintTimeoutFlag) {
+    process.stderr.write('[Review Gate] Invalid --print-timeout value\n');
+    process.exitCode = 2;
+    return;
+  }
   const cfg = loadConfig();
   const accel = await getAccel();
   let candidateModels = [];
@@ -3316,6 +3354,15 @@ async function runCliReview(opts) {
     mcpMode: effMcp.mode
   });
 
+  const rawTimeout = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
+  const hasEnvTimeout = Number.isInteger(rawTimeout) && rawTimeout > 0;
+  const effectiveTimeoutMsTop = hasEnvTimeout
+    ? rawTimeout
+    : (opts.printTimeoutSec > 0 ? (opts.printTimeoutSec + 10) * 1000 : DEFAULT_TIMEOUT_MS);
+  const effectivePrintTimeoutSec = hasEnvTimeout
+    ? Math.max(MIN_PRINT_TIMEOUT_SEC, Math.min(MAX_PRINT_TIMEOUT_SEC, Math.round(rawTimeout / 1000)))
+    : (opts.printTimeoutSec > 0 ? opts.printTimeoutSec : DEFAULT_PRINT_TIMEOUT_SEC);
+
   if (opts.dryRun) {
     process.stdout.write(`${JSON.stringify({
       model: rawModel,
@@ -3337,7 +3384,8 @@ async function runCliReview(opts) {
       hasUserRequest: Boolean(userRequest),
       hasTaskNotes: Boolean(taskNotes),
       readOnly: true,
-      printTimeoutSec: DEFAULT_PRINT_TIMEOUT_SEC,
+      printTimeoutSec: effectivePrintTimeoutSec,
+      timeoutMs: effectiveTimeoutMsTop,
       promptChars: prompt.length,
       accel: {
         diffFlags: changes.diffFlags || '--unified=3',
@@ -3379,8 +3427,7 @@ async function runCliReview(opts) {
       process.exitCode = 1;
       return;
     }
-    const rawTimeout = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
-    const timeoutMs = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_TIMEOUT_MS;
+    const timeoutMs = effectiveTimeoutMsTop;
     const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
     const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
 
@@ -3493,6 +3540,7 @@ async function runCliReview(opts) {
             stallTimeoutMs: passStallTimeoutMs,
             agentName: spec.isCrossAgent ? undefined : agentName,
             mcpPolicy: effMcp,
+            quiet,
             onBackendStart: (b) => {
               activeBackend = String(b || '').trim().toLowerCase() || activeBackend;
               lastProgress.reads = 0;
@@ -3664,7 +3712,7 @@ async function runCliReview(opts) {
           agyArgs.push(
             '--disable-slash-commands',
             '--settings', settingsInfo.arg,
-            '--print-timeout', `${DEFAULT_PRINT_TIMEOUT_SEC}s`,
+            '--print-timeout', `${effectivePrintTimeoutSec}s`,
           '--input-format', 'stream-json',
           '--output-format', 'stream-json',
           '--print='

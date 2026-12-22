@@ -1,7 +1,7 @@
 # Tham chiếu Setting/Config nội bộ — Antigravity CLI (`agy` `1.6.1`)
 
 - **Nơi lưu:** `~/.gemini/antigravity-cli/settings.json` (lưu kiểu *sparse*: chỉ ghi key khác mặc định). File phím tắt riêng: `keybindings.json` (cùng thư mục).
-  - **Cảnh báo strict-schema (`agy 1.6.1`):** CLI kiểm tra chặt `settings.json` khi khởi động và báo `Settings Error: invalid settings` nếu chứa key lạ/cũ hoặc đặt nhầm key thuộc file khác (`mcpServers` phải ở `~/.gemini/config/mcp_config.json`, `hooks` ở `~/.gemini/config/hooks.json`; không đặt `env`, `sandbox`, `telemetry`, `customModelsConfig`).
+  - **Cảnh báo strict-schema (`agy 1.6.1`):** CLI kiểm tra chặt `settings.json` khi khởi động và báo `Settings Error: invalid settings` nếu chứa key lạ/cũ hoặc đặt nhầm key thuộc file khác (`mcpServers` phải ở `~/.gemini/config/mcp_config.json`, `hooks` ở `~/.gemini/config/hooks.json`; không đặt `env`, `sandbox`, `telemetry`; riêng `customModelsConfig` hợp lệ khi `customModels` dạng object/map như `agy-byom >= v1.5.13`, chỉ lỗi với schema mảng cũ của `agy-byom < v1.5.13`).
 - **Cách chỉnh trong agent:** `/config` hoặc `/settings` (kèm `/effort` chỉnh reasoning effort, `/permissions` chỉnh allow/deny/ask).
 - **Ghi đè tạm theo phiên (không lưu đĩa):** `agy --settings <json-or-path>`.
 

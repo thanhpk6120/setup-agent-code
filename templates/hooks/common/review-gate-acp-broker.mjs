@@ -15,6 +15,16 @@ const DEFAULT_MAX_ROUNDS = 20;
 const DEFAULT_PROMPT_TIMEOUT_MS = 180_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 
+export function resolveAdaptiveInitTimeoutMs({ totalMemBytes = os.totalmem(), cpuCount = (os.cpus() || []).length, env = process.env } = {}) {
+  const envMs = Number(env?.REVIEW_GATE_ACP_INIT_TIMEOUT_MS);
+  if (Number.isFinite(envMs) && envMs >= 5_000) return Math.min(300_000, Math.floor(envMs));
+  const memGb = Number(totalMemBytes) / (1024 ** 3);
+  const cores = Math.max(1, Number(cpuCount) || 1);
+  if (memGb <= 8 || cores <= 4) return 90_000;
+  if (memGb >= 24 && cores >= 8) return 30_000;
+  return 60_000;
+}
+
 const AGENT_ALIASES = new Map([
   ['agy', 'antigravity'],
   ['antigravity-cli', 'antigravity'],
@@ -45,7 +55,7 @@ const READONLY_MCP_VERB_RE = /^(?:get|list|read|search|find|query|inspect|contex
 const READONLY_MCP_SUFFIX_RE = /(?:^|_)(?:get|list|read|search|find|query|inspect|context|impact|outline|slice|status|detail|timeline)$/i;
 const GITNEXUS_READONLY_TOOLS = new Set(['check', 'cypher', 'detect_changes', 'route_map', 'shape_check', 'tool_map', 'api_impact', 'pdg_query', 'context', 'impact', 'query', 'trace', 'explain', 'list_repos']);
 
-const ACP_BROKER_PROTOCOL_VERSION = 4;
+const ACP_BROKER_PROTOCOL_VERSION = 5;
 
 export function isQuotaErrorResponse(text) {
   if (typeof text !== 'string') return false;
@@ -204,6 +214,10 @@ function parseMcpToolRef(lowerName, mcpPolicy = null) {
   if (lowerName === 'call_mcp_tool' || lowerName === 'list_resources' || lowerName === 'read_resource') {
     return { server: '__generic__', tool: lowerName };
   }
+  const parenMatch = lowerName.match(/^mcp\(\s*([a-z0-9._-]+)\s*\/\s*([a-z0-9._:-]+)\s*\)$/);
+  if (parenMatch) {
+    return { server: parenMatch[1], tool: parenMatch[2] };
+  }
   if (lowerName.startsWith('mcp__')) {
     const parts = lowerName.slice(5).split('__');
     if (parts.length >= 2) {
@@ -271,40 +285,47 @@ export function isWritePermissionRequest(req, mcpPolicy = null) {
   const titleHead = fromTitle ? ((lower.split(/\s+/)[0] || '').replace(/:+$/, '')) : lower;
   const mcpRef = parseMcpToolRef(fromTitle ? titleHead : lower, mcpPolicy);
   if (mcpRef) {
-    if (mcpRef.tool === 'call_mcp_tool') return true; // Fail-closed for generic wrapper
     const mode = String(mcpPolicy?.mode || 'readonly').trim().toLowerCase();
     if (mode === 'off') return true;
     const params = req?.params || req || {};
     let rawArgs = params.toolCall?.rawInput || params.tool_call?.rawInput || params.arguments || {};
     if (typeof rawArgs === 'string') {
-      try { rawArgs = JSON.parse(rawArgs); } catch { rawArgs = {}; }
+      try { rawArgs = JSON.parse(rawArgs); } catch { return true; }
     }
     if (!rawArgs || typeof rawArgs !== 'object') rawArgs = {};
-    const serverName = mcpRef.server === '__generic__'
+    let resolvedServer = mcpRef.server;
+    let resolvedTool = mcpRef.tool;
+    if (mcpRef.tool === 'call_mcp_tool') {
+      resolvedServer = String(rawArgs.ServerName || rawArgs.serverName || rawArgs.server || '').trim().toLowerCase();
+      resolvedTool = String(rawArgs.ToolName || rawArgs.toolName || rawArgs.tool || '').trim().toLowerCase();
+      if (!resolvedServer || !resolvedTool) return true; // Fail-closed on malformed call_mcp_tool args
+    }
+    const serverName = resolvedServer === '__generic__'
       ? String(rawArgs.ServerName || rawArgs.serverName || rawArgs.server || '').trim()
-      : mcpRef.server;
+      : resolvedServer;
     const serverCanon = canonicalMcpServerKey(serverName);
     const keepAll = Boolean(mcpPolicy?.keepAllServers);
     const allowList = Array.isArray(mcpPolicy?.allowServers) ? mcpPolicy.allowServers.map(canonicalMcpServerKey).filter(Boolean) : [];
     const hasExplicitDeny = Array.isArray(mcpPolicy?.denyServers);
     const denyList = hasExplicitDeny ? mcpPolicy.denyServers.map(canonicalMcpServerKey).filter(Boolean) : [];
     if (!keepAll) {
-      if (mcpRef.server === '__generic__' && !serverCanon && (allowList.length > 0 || denyList.length > 0 || !hasExplicitDeny)) {
+      if (resolvedServer === '__generic__' && !serverCanon && (allowList.length > 0 || denyList.length > 0 || !hasExplicitDeny)) {
         return true;
       }
       if (serverCanon && denyList.includes(serverCanon)) return true;
       if (allowList.length > 0 && !allowList.includes(serverCanon)) return true;
       if (allowList.length === 0 && !hasExplicitDeny && serverCanon && DEFAULT_DENY_MCP_CANON.has(serverCanon)) return true;
     }
-    if (mcpRef.tool === 'list_resources' || mcpRef.tool === 'read_resource') return false;
-    if (SAFE_MCP_EXACT.has(mcpRef.tool)) return false;
-    if (serverCanon === 'gitnexus' && GITNEXUS_READONLY_TOOLS.has(mcpRef.tool)) return false;
+    if (resolvedTool === 'list_resources' || resolvedTool === 'read_resource') return false;
+    if (SAFE_MCP_EXACT.has(resolvedTool)) return false;
+    if (serverCanon === 'gitnexus' && GITNEXUS_READONLY_TOOLS.has(resolvedTool)) return false;
     if (serverCanon === 'processtool') {
-      return !['proc_search', 'proc_outline', 'proc_slice'].includes(mcpRef.tool);
+      return !['proc_search', 'proc_outline', 'proc_slice'].includes(resolvedTool);
     }
-    if (WRITE_OR_EXEC_TOOL_RE.test(mcpRef.tool)) return true;
-    const strippedTool = mcpRef.tool.replace(/^(?:jira|confluence|memorix)_/, '');
-    if (READONLY_MCP_VERB_RE.test(mcpRef.tool) || READONLY_MCP_VERB_RE.test(strippedTool) || READONLY_MCP_SUFFIX_RE.test(mcpRef.tool)) return false;
+    if (/^byom_(?:status|stats|routes|models)$/.test(resolvedTool)) return false;
+    if (WRITE_OR_EXEC_TOOL_RE.test(resolvedTool)) return true;
+    const strippedTool = resolvedTool.replace(/^(?:jira|confluence|memorix)_/, '');
+    if (READONLY_MCP_VERB_RE.test(resolvedTool) || READONLY_MCP_VERB_RE.test(strippedTool) || READONLY_MCP_SUFFIX_RE.test(resolvedTool)) return false;
     return true;
   }
 
@@ -422,7 +443,7 @@ export function extractTextFromUpdate(params) {
   const update = params?.update || params || {};
   const parts = [];
   const type = update.sessionUpdate || update.type || '';
-  if (type === 'agent_message_chunk' || type === 'message_chunk' || type === 'assistant_message') {
+  if (type === 'agent_message_chunk' || type === 'message_chunk' || type === 'assistant_message' || type === 'agent_message' || type === 'text_delta') {
     const content = update.content;
     if (typeof content === 'string') {
       parts.push(content);
@@ -433,6 +454,8 @@ export function extractTextFromUpdate(params) {
     } else if (content && typeof content === 'object') {
       if (content.type === 'text' && typeof content.text === 'string') parts.push(content.text);
     }
+    if (parts.length === 0 && typeof update.delta === 'string') parts.push(update.delta);
+    if (parts.length === 0 && typeof update.text === 'string') parts.push(update.text);
   } else if (typeof update.text === 'string' && !type) {
     parts.push(update.text);
   }
@@ -511,6 +534,7 @@ export class AcpStdioClient {
     this.pending = new Map();
     this.stderrChunks = [];
     this.activeTextChunks = null;
+    this.activeFullMessage = '';
     this.sessionId = null;
     this.rounds = 0;
     this.closed = false;
@@ -666,8 +690,15 @@ export class AcpStdioClient {
     if (msg.method && !hasId) {
       if (msg.method === 'session/update' && this.activeTextChunks) {
         this._touchActivity();
+        const updType = String(msg.params?.update?.sessionUpdate || msg.params?.update?.type || msg.params?.sessionUpdate || '');
         const text = extractTextFromUpdate(msg.params);
-        if (text) this.activeTextChunks.push(text);
+        if (text) {
+          if (updType === 'agent_message' || updType === 'assistant_message') {
+            this.activeFullMessage = text;
+          } else {
+            this.activeTextChunks.push(text);
+          }
+        }
         if (typeof this.activeOnUpdate === 'function') {
           try { this.activeOnUpdate(msg.params?.update || msg.params); } catch { /* ignore observer error */ }
         }
@@ -743,11 +774,11 @@ export class AcpStdioClient {
       const currentModelId = result?.models?.currentModelId || result?.modelId || '';
       if (currentModelId !== model) {
         try {
-          await this.request('session/set_model', { sessionId: newSessionId, modelId: model }, stepCap(30_000));
+          await this.request('session/set_model', { sessionId: newSessionId, modelId: model }, stepCap(this.initTimeoutMs));
         } catch (err) {
           const isMethodNotFound = /\(-32601\)|method not found/i.test(err?.message || '');
           if (isMethodNotFound) {
-            await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'model', value: model }, stepCap(30_000));
+            await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'model', value: model }, stepCap(this.initTimeoutMs));
           } else {
             throw err;
           }
@@ -756,7 +787,7 @@ export class AcpStdioClient {
     }
     if (effort) {
       try {
-        await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'effort', value: effort }, stepCap(30_000));
+        await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'effort', value: effort }, stepCap(this.initTimeoutMs));
       } catch {
         // Optional config option
       }
@@ -780,9 +811,10 @@ export class AcpStdioClient {
     return next;
   }
 
-  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, stallTimeoutMs = 0, onUpdate = null }) {
+  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, stallTimeoutMs = 0, nudgeTimeoutMs = 0, onUpdate = null }) {
     if (mcpPolicy !== undefined) this.mcpPolicy = mcpPolicy;
     this.activeTextChunks = [];
+    this.activeFullMessage = '';
     this.activeOnUpdate = typeof onUpdate === 'function' ? onUpdate : null;
     this.deniedTools = [];
     this.stderrChunks = [];
@@ -794,46 +826,110 @@ export class AcpStdioClient {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) throw new Error(`ACP request timeout after ${timeoutMs}ms: ensureSession`);
       const effectiveStallMs = Number(stallTimeoutMs) > 0 ? Math.max(200, Math.floor(Number(stallTimeoutMs))) : 0;
-      const useStall = effectiveStallMs > 0 && effectiveStallMs < remainingMs;
-      const promptPromise = this.request('session/prompt', {
-        sessionId,
-        prompt: [{ type: 'text', text: String(text || '') }]
-      }, remainingMs);
-      let result;
-      if (useStall) {
-        let stallReject = null;
-        const stallPromise = new Promise((_, reject) => {
-          stallReject = reject;
-        });
-        this._stallState = {
-          timeoutMs: effectiveStallMs,
-          done: false,
-          timer: null,
-          onStall: () => {
-            const err = new Error(`ACP stalled (no activity for ${effectiveStallMs}ms)${this.stderrTail()}`);
-            stallReject(err);
-            this.close();
+      const sendPromptOnce = async (promptText, reqTimeoutMs) => {
+        const useStall = effectiveStallMs > 0 && effectiveStallMs < reqTimeoutMs;
+        const promptPromise = this.request('session/prompt', {
+          sessionId,
+          prompt: [{ type: 'text', text: String(promptText || '') }]
+        }, reqTimeoutMs);
+        if (useStall) {
+          let stallReject = null;
+          const stallPromise = new Promise((_, reject) => {
+            stallReject = reject;
+          });
+          this._stallState = {
+            timeoutMs: effectiveStallMs,
+            done: false,
+            timer: null,
+            onStall: () => {
+              const err = new Error(`ACP stalled (no activity for ${effectiveStallMs}ms)${this.stderrTail()}`);
+              stallReject(err);
+              this.close();
+            }
+          };
+          this._touchActivity();
+          try {
+            return await Promise.race([promptPromise, stallPromise]);
+          } finally {
+            this._clearStallTimer();
+            promptPromise.catch(() => {});
           }
-        };
-        this._touchActivity();
-        try {
-          result = await Promise.race([promptPromise, stallPromise]);
-        } finally {
-          this._clearStallTimer();
-          promptPromise.catch(() => {});
         }
-      } else {
-        result = await promptPromise;
-      }
+        return await promptPromise;
+      };
+      const extractResultText = (resObj) => {
+        const chunked = this.activeTextChunks.join('').trim();
+        const fullMsg = String(this.activeFullMessage || '').trim();
+        let out = chunked || fullMsg;
+        if (fullMsg && chunked && fullMsg.length > chunked.length && fullMsg.includes(chunked)) {
+          out = fullMsg;
+        }
+        if (!out && typeof resObj?.text === 'string') out = resObj.text.trim();
+        if (!out && Array.isArray(resObj?.content)) {
+          out = resObj.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('').trim();
+        }
+        return out;
+      };
+      let result = await sendPromptOnce(text, remainingMs);
       this.rounds += 1;
       this.lastUsedAt = Date.now();
-      let combined = this.activeTextChunks.join('').trim();
-      if (!combined && typeof result?.text === 'string') combined = result.text.trim();
-      if (!combined && Array.isArray(result?.content)) {
-        combined = result.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('').trim();
+      let combined = extractResultText(result);
+      let stopReason = result?.stopReason || null;
+      let isOkStop = !stopReason || /^(?:end_turn|stop|complete|completed)$/i.test(String(stopReason));
+      if (!combined && isOkStop && !this.closed) {
+        const remainingAfterTurn = deadline - Date.now();
+        const optNudgeMs = Number(nudgeTimeoutMs);
+        const envNudgeMs = Number(process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS);
+        const explicitNudgeMs = Number.isFinite(optNudgeMs) && optNudgeMs >= 15_000
+          ? optNudgeMs
+          : (Number.isFinite(envNudgeMs) && envNudgeMs >= 15_000 ? envNudgeMs : 0);
+        const nudgeCap = explicitNudgeMs > 0
+          ? Math.floor(explicitNudgeMs)
+          : Math.min(300_000, Math.max(90_000, Math.floor(remainingAfterTurn * 0.25)));
+        const nudgeBudgetMs = Math.min(nudgeCap, remainingAfterTurn);
+        if (nudgeBudgetMs >= 15_000) {
+          this.activeTextChunks = [];
+          this.activeFullMessage = '';
+          try {
+            const nudgeResult = await sendPromptOnce(
+              'You ended the previous turn without outputting your final review verdict. Output your complete review verdict now (either exact `OK — no issues` or the full findings list).',
+              nudgeBudgetMs
+            );
+            this.rounds += 1;
+            this.lastUsedAt = Date.now();
+            combined = extractResultText(nudgeResult);
+            stopReason = nudgeResult?.stopReason || null;
+            isOkStop = !stopReason || /^(?:end_turn|stop|complete|completed)$/i.test(String(stopReason));
+          } catch (nudgeErr) {
+            this.close();
+            const nudgeMsg = String(nudgeErr?.message || nudgeErr);
+            const unwrappedNudge = nudgeMsg.replace(/^ACP\s+(?:RPC\s+error\s*\([^)]*\)|process\s+exited\s*\([^)]*\))\s*:\s*/i, '').trim();
+            const isNudgeQuota = (
+              isQuotaErrorResponse(nudgeMsg)
+              || isQuotaErrorResponse(unwrappedNudge)
+              || /ACP\s+RPC\s+error\s*\(\s*429\s*\)|"code"\s*:\s*429\b|\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|rate[_\s.-]?limit(?:ed|[_\s-]+(?:exceeded|error))?|too many requests)\b/i.test(nudgeMsg)
+            );
+            if (isNudgeQuota || deadline - Date.now() <= 0) {
+              throw nudgeErr;
+            }
+            const safeReason = nudgeMsg
+              .replace(/request timeout/gi, 'budget elapsed')
+              .replace(/ACP stalled/gi, 'ACP no-activity')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 240);
+            return {
+              ok: false,
+              error: `ACP returned empty output (nudge failed: ${safeReason})${this.stderrTail()}`,
+              sessionId,
+              reused,
+              rounds: this.rounds,
+              stopReason,
+              deniedTools: [...this.deniedTools]
+            };
+          }
+        }
       }
-      const stopReason = result?.stopReason || null;
-      const isOkStop = !stopReason || /^(?:end_turn|stop|complete|completed)$/i.test(String(stopReason));
       if (!combined || !isOkStop) {
         const snippet = combined ? `: ${combined.slice(0, 400)}` : '';
         const baseMsg = !combined ? 'ACP returned empty output' : `ACP stopped with non-complete reason: ${stopReason}`;
@@ -873,6 +969,7 @@ export class AcpStdioClient {
       throw err;
     } finally {
       this.activeTextChunks = null;
+    this.activeFullMessage = '';
       this.activeOnUpdate = null;
     }
   }
@@ -1173,6 +1270,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             && data?.capabilities?.quotaDetect === true
             && data?.capabilities?.stallTimeout === true
             && data?.capabilities?.noHttpRequestTimeout === true
+            && data?.capabilities?.emptyTurnNudge === true
           );
         } catch {
           done(false);
@@ -1288,7 +1386,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true },
+          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
@@ -1393,11 +1491,16 @@ export async function startBrokerServer({
             sendJson(res, 404, { ok: false, error: `No ACP adapter binary available for agent: ${targetAgent}` });
             return;
           }
+          const rawInitTimeout = Number(body.initTimeoutMs);
+          const initTimeoutMs = Number.isFinite(rawInitTimeout) && rawInitTimeout >= 5_000
+            ? Math.min(300_000, Math.floor(rawInitTimeout))
+            : resolveAdaptiveInitTimeoutMs();
           const client = new AcpStdioClient({
             command: cmdSpec.command,
             args: cmdSpec.args,
             cwd,
             readOnly,
+            initTimeoutMs,
             mcpPolicy: body.mcpPolicy || null
           });
           entry = { client, key };
@@ -1487,7 +1590,7 @@ export async function startBrokerServer({
             emitProgress(changedState);
             return;
           }
-          if (kind === 'agent_message_chunk') {
+          if (kind === 'agent_message_chunk' || kind === 'message_chunk' || kind === 'text_delta' || kind === 'agent_message' || kind === 'assistant_message') {
             const changedState = lastActivity !== 'writing review';
             lastActivity = 'writing review';
             emitProgress(changedState);
@@ -1504,6 +1607,7 @@ export async function startBrokerServer({
             effort,
             timeoutMs,
             stallTimeoutMs,
+            nudgeTimeoutMs: Number(body.nudgeTimeoutMs) > 0 ? Number(body.nudgeTimeoutMs) : 0,
             onUpdate
           });
           lastActivityAt = Date.now();

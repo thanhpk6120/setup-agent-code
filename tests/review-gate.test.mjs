@@ -1023,8 +1023,9 @@ test('antigravity review-gate --run collects inline git diff, untracked files, n
     '  process.exit(3);',
     '}',
     'const timeoutIdx = process.argv.indexOf("--print-timeout");',
-    'if (timeoutIdx === -1 || process.argv[timeoutIdx + 1] !== "1800s") {',
-    '  console.error("expected --print-timeout 1800s:", JSON.stringify(process.argv));',
+    'const expectedTimeout = process.argv.includes("hang-model") ? "10s" : "1800s";',
+    'if (timeoutIdx === -1 || process.argv[timeoutIdx + 1] !== expectedTimeout) {',
+    '  console.error(`expected --print-timeout ${expectedTimeout}:`, JSON.stringify(process.argv));',
     '  process.exit(5);',
     '}',
     'const settingsIdx = process.argv.indexOf("--settings");',
@@ -5093,4 +5094,53 @@ test('claude review-gate treats explicit shell file writes as edits and ignores 
   });
   assert.notEqual(editGuard.status, 0);
   assert.ok(editGuard.stdout.includes('block'));
+});
+
+test('antigravity --run --dry-run honors --print-timeout in seconds and minutes', () => {
+  const dir = makeTempDir();
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo, { recursive: true });
+  execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, 'app.rs'), 'fn main() {}\n', 'utf8');
+  execFileSync('git', ['add', 'app.rs'], { cwd: repo, stdio: 'ignore' });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+  fs.writeFileSync(path.join(repo, 'app.rs'), 'fn main() { println!("hi"); }\n', 'utf8');
+
+  const cfgPath = path.join(dir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ model: 'byom/claude-opus-5-high' }), 'utf8');
+  const env = isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfgPath });
+
+  const r1 = spawnSync(process.execPath, [HOOK, '--run', '--dry-run', '--cwd', repo, '--print-timeout', '3600s'], {
+    encoding: 'utf8',
+    env
+  });
+  assert.equal(r1.status, 0, r1.stderr);
+  const j1 = JSON.parse(r1.stdout);
+  assert.equal(j1.printTimeoutSec, 3600);
+  assert.equal(j1.timeoutMs, 3610000);
+
+  const r2 = spawnSync(process.execPath, [HOOK, '--run', '--dry-run', '--cwd', repo, '--print-timeout=60m'], {
+    encoding: 'utf8',
+    env
+  });
+  assert.equal(r2.status, 0, r2.stderr);
+  const j2 = JSON.parse(r2.stdout);
+  assert.equal(j2.printTimeoutSec, 3600);
+  assert.equal(j2.timeoutMs, 3610000);
+
+  const r3 = spawnSync(process.execPath, [HOOK, '--run', '--dry-run', '--cwd', repo, '--print-timeout', '3600s'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfgPath, REVIEW_GATE_TIMEOUT_MS: '2400000' })
+  });
+  assert.equal(r3.status, 0, r3.stderr);
+  const j3 = JSON.parse(r3.stdout);
+  assert.equal(j3.timeoutMs, 2400000);
+  assert.equal(j3.printTimeoutSec, 2400);
+
+  const rBad = spawnSync(process.execPath, [HOOK, '--run', '--dry-run', '--cwd', repo, '--print-timeout', 'abc'], {
+    encoding: 'utf8',
+    env
+  });
+  assert.equal(rBad.status, 2);
+  assert.match(rBad.stderr, /Invalid --print-timeout/i);
 });

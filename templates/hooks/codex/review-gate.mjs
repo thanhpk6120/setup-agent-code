@@ -2278,7 +2278,8 @@ async function runCliReview(opts) {
         prompt,
         timeoutMs: passTimeoutMs,
         stallTimeoutMs: passStallTimeoutMs,
-        mcpPolicy: effMcp
+        mcpPolicy: effMcp,
+        quiet
       });
       if (chainRes.handled && String(chainRes.text || '').trim()) {
         const outText = String(chainRes.text).trim();

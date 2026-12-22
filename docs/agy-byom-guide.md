@@ -162,7 +162,7 @@ Nếu dùng Antigravity App/IDE, đồng bộ tiếp bằng:
 agy-byom sync-antigravity
 ```
 
-> **Cảnh báo `agy` CLI `1.6.1+`:** `agy-byom sync-antigravity` (và cờ `--sync`) ghi block `"customModelsConfig"` theo schema cũ vào `%USERPROFILE%\.gemini\antigravity-cli\settings.json`, khiến `agy` CLI `1.6.1` báo `Settings Error: invalid settings: customModelsConfig` ngay khi khởi động. Sau mỗi lần chạy `sync-antigravity` / `--sync`, hãy xóa block `"customModelsConfig"` trong file đó (xem thêm Mục 6).
+> **Cảnh báo `agy` CLI `1.6.1+`:** Các bản `agy-byom < v1.5.13` ghi `customModelsConfig.customModels` dạng mảng (`[...]`) vào `%USERPROFILE%\.gemini\antigravity-cli\settings.json`, khiến `agy` CLI `1.6.1+` báo `Settings Error: invalid settings: customModelsConfig`. Từ **`agy-byom v1.5.13+`**, `sync-antigravity` đã ghi đúng dạng object/map (`{ "<id>": { ... } }`) tương thích trực tiếp với `agy` CLI `1.6.1+` nên **không cần xóa** nữa (chỉ cần cập nhật lên `v1.5.13+` rồi chạy `sync-antigravity`; chỉ xóa tay `"customModelsConfig"` nếu chưa thể nâng cấp). Xem thêm Mục 6.
 
 ### 3.3. Local LLM (Ollama, LM Studio, vLLM, llama.cpp)
 
@@ -204,7 +204,7 @@ agy-byom import-config --file config-export.json --mode merge --sync
 |---|---|
 | **BYOM Studio (Sidecar UI)** | Mở panel **BYOM Studio** bên phải trong Antigravity App/IDE (các tab: `Models`, `Usage`, `Connect`, `More`, `Advanced`; có nút chuyển ngôn ngữ `EN \| VI`) |
 | **Browser Studio** | Mở trình duyệt tại `http://127.0.0.1:24180/studio` (chỉ truy cập được qua loopback) |
-| **Antigravity App / IDE** | Chạy `agy-byom sync-antigravity` (trên `agy` CLI `1.6.1+` cần xóa lại block `customModelsConfig` trong `~/.gemini/antigravity-cli/settings.json` sau đó) rồi **thoát hoàn toàn** Antigravity và mở lại |
+| **Antigravity App / IDE** | Chạy `agy-byom sync-antigravity` (`agy-byom >= v1.5.13` tương thích trực tiếp với `agy` CLI `1.6.1+`; chỉ xóa block `customModelsConfig` trong `~/.gemini/antigravity-cli/settings.json` nếu dùng `< v1.5.13`) rồi **thoát hoàn toàn** Antigravity và mở lại |
 | **Antigravity CLI (`agy`)** | `agy` CLI `1.6.1+` tự nạp model `byom/<model>-<effort>` qua gateway khi đặt đủ 4 biến môi trường (xem bên dưới) rồi kiểm tra bằng `agy models` |
 
 > **Chạy `agy` CLI với model `agy-byom` trên Windows (PATH & đủ 4 biến môi trường):**
@@ -253,6 +253,7 @@ agy-byom import-config --file config-export.json --mode merge --sync
 | `agy-byom fix` | Tự sửa các lỗi an toàn (vault permissions, gateway down, sync, plugin) |
 | `agy-byom update --check --json` | Kiểm tra bản cập nhật mới |
 | `agy-byom update --yes --json` | Tự cập nhật có xác minh SHA-256 + refresh plugin + restart service |
+| `npm run update:byom` | Chạy `scripts/update-agy-byom.ps1`: kiểm tra/cập nhật `agy-byom`, chỉ dừng `agy-byom.exe serve` (giữ nguyên `mcp`), khởi chạy lại tách Job Object qua Startup `agy-byom.vbs`, và kiểm tra `/v1beta/models` (truyền cờ qua npm cần dấu `--`: `npm run update:byom -- -CheckOnly` / `-SkipUpdate` / `-ForceRestart`, hoặc gọi trực tiếp `scripts/update-agy-byom.ps1`) |
 
 ### 5.2. Lưu ý quan trọng khi `test-tools` báo `invalid character 'd' after top-level value`
 
@@ -306,7 +307,7 @@ Kết quả đạt chuẩn là `STATUS=200` và `HAS_FUNCTION_CALL=True` (có `"
 | App có model BYOM nhưng CLI `/model` chỉ có 7 họ native (`agy models` ra 23) | Shell/terminal (vd. Orca) giữ env block cũ, thiếu 4 biến gateway; nếu đủ env mà gateway tắt thì `agy models` timeout | Export 4 biến env trong pane đó rồi chạy `agy` (hoặc `agy-byom agy`); sửa bền bằng `$PROFILE` hoặc restart hẳn daemon Orca (xem mục 4) |
 | `agy-byom agy` báo `agy` CLI not found in PATH or ~/.gemini/bin | Shell thiếu `%LOCALAPPDATA%\agy\bin` trong `PATH` (thường do terminal/daemon giữ env cũ) | `$env:Path = "$env:LOCALAPPDATA\agy\bin;$env:Path"` rồi chạy lại, hoặc gọi trực tiếp `& "$env:LOCALAPPDATA\agy\bin\agy.exe"` |
 | `test-tools` lỗi `invalid character 'd' after top-level value` (HTTP `200`) | Upstream luôn trả SSE (`data: ...`) cho request non-stream | Chạy test streaming `:streamGenerateContent?alt=sse` ở mục 5.2 để xác minh thực tế |
-| `Settings Error: invalid settings: customModelsConfig` trên `agy` CLI `1.6.1` | `agy-byom sync-antigravity` ghi block `customModelsConfig` theo schema cũ không tương thích `agy` CLI `1.6.1` | Xóa block `"customModelsConfig": { ... }` khỏi `%USERPROFILE%\.gemini\antigravity-cli\settings.json`. `agy` CLI vẫn tự nạp đủ các model `byom/<model>-<effort>` qua 4 biến môi trường gateway |
+| `Settings Error: invalid settings: customModelsConfig` trên `agy` CLI `1.6.1+` | `agy-byom < v1.5.13` ghi `customModelsConfig.customModels` dạng mảng (`[...]`) thay vì object/map (`{ "<id>": { ... } }`) | Cập nhật lên `agy-byom v1.5.13+` (`npm run update:byom` hoặc `agy-byom update --yes --json`) rồi chạy lại `agy-byom sync-antigravity`. Fallback nếu chưa thể nâng cấp: xóa block `"customModelsConfig": { ... }` khỏi `%USERPROFILE%\.gemini\antigravity-cli\settings.json` (`agy` CLI vẫn tự nạp `byom/<model>-<effort>` qua 4 biến môi trường gateway) |
 | `failed to create Gemini client: api key is required for Google AI backend` | Chạy `agy` CLI chỉ set `CLOUD_CODE_URL` mà thiếu biến môi trường Gemini client | Đặt thêm `GOOGLE_GEMINI_BASE_URL`, `AICODE_ENDPOINT_URL` (`http://127.0.0.1:24180`) và `GEMINI_API_KEY=agy-byom-local` (xem mục 4) |
 | `Picker (agy CLI) - skipped` | Chưa tìm thấy `agy` CLI trong `PATH` hoặc `~/.gemini/bin` (chế độ App-only) | Bình thường nếu dùng Antigravity App/IDE; nếu dùng CLI hãy kiểm tra `PATH` |
 
@@ -426,7 +427,7 @@ Hãy cài đặt và cấu hình `agy-byom` cho Google Antigravity (`agy` CLI `1
 
 ### Bước 5 — Đồng bộ Antigravity & tương thích `agy` CLI `1.6.1+`
 - Chạy: `& "$env:LOCALAPPDATA\agy-byom\bin\agy-byom.exe" sync-antigravity`
-- Mở `%USERPROFILE%\.gemini\antigravity-cli\settings.json` và **xóa block `"customModelsConfig"`** (nếu có) để `agy` CLI `1.6.1+` không báo lỗi `Settings Error: invalid settings: customModelsConfig`. (`cliInSync: false` sau bước này là chủ đích.)
+- Với `agy-byom >= v1.5.13`, **không cần xóa** `"customModelsConfig"` vì đã ghi đúng dạng object/map (`{ "<id>": { ... } }`) tương thích `agy` CLI `1.6.1+`. Chỉ xóa block `"customModelsConfig"` trong `%USERPROFILE%\.gemini\antigravity-cli\settings.json` nếu đang dùng bản `< v1.5.13` ghi `customModels` dạng mảng (`[...]`).
 
 ### Bước 6 — Thiết lập biến môi trường bền cho terminal & Orca
 - Kiểm tra giá trị User-level hiện có của 4 biến trước khi ghi. **Nếu bất kỳ biến nào đã có giá trị khác** (đặc biệt `GEMINI_API_KEY` hoặc `GOOGLE_GEMINI_BASE_URL`), **dừng lại hỏi người dùng** trước khi ghi đè:
@@ -480,7 +481,7 @@ Hãy cài đặt và cấu hình `agy-byom` cho Google Antigravity (`agy` CLI `1
 ### Bước 7 — Kiểm chứng ở shell tách rời
 1. `Get-Process agy-byom` đang chạy (không bị tắt theo shell Bước 4).
 2. `Invoke-RestMethod http://127.0.0.1:24180/v1beta/models` trả đủ danh sách model.
-3. `& "$env:LOCALAPPDATA\agy-byom\bin\agy-byom.exe" doctor --json` có `ok: true`, `gatewayOnline: true`, `validationOk: true`, `plugin.upToDate: true`, `hub.inSync: true`, `userEnv: true` (`cliInSync: false` là bình thường trên `agy` `1.6.1+`).
+3. `& "$env:LOCALAPPDATA\agy-byom\bin\agy-byom.exe" doctor --json` có `ok: true`, `gatewayOnline: true`, `validationOk: true`, `plugin.upToDate: true`, `hub.inSync: true`, `cli.inSync: true` (trên `agy-byom >= v1.5.13` khi có `agy` CLI; chỉ `cli.inSync: false` nếu dùng bản `< v1.5.13` đã xóa tay `customModelsConfig` hoặc chế độ App-only không có `agy` CLI), `userEnv: true`.
 4. `pwsh -Command "agy models"` trả exit `0` và thấy đủ `byom/<model>-<effort>` (mỗi model × 4 mức `low/medium/high/xhigh`).
 5. Test streaming tool-call theo `:streamGenerateContent?alt=sse` với ít nhất 1 model nhẹ (vd. `claude-haiku-4-5-20251001`) đạt `STATUS=200 HAS_FUNCTION_CALL=True`:
    ```powershell

@@ -44,6 +44,7 @@ import {
   normalizeReviewGateConfig,
   normalizeSessionPersistence,
   planModelCandidates,
+  resolveAdaptivePrepackLimits,
   planReviewShards,
   prefixHttpStatus,
   readModelCooldowns,
@@ -3939,5 +3940,113 @@ test('Security and edge-case regressions for read-only MCP and ephemeral session
     if (savedClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = savedClaudeDir;
     trashTempDir(dir);
+  }
+});
+
+test('collectPrepackedContext resolves Rust mod, grouped use, super::super::, crate tests, and .rs reverse callers without mod.rs noise', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-accel-rust-'));
+  try {
+    const srcDir = path.join(dir, 'operator-rs', 'src');
+    const subDir = path.join(srcDir, 'handlers');
+    const deepDir = path.join(subDir, 'nested');
+    const testsDir = path.join(dir, 'operator-rs', 'tests');
+    fs.mkdirSync(deepDir, { recursive: true });
+    fs.mkdirSync(testsDir, { recursive: true });
+
+    const files = {
+      'operator-rs/src/lib.rs': 'pub mod util;\npub mod handlers;\n',
+      'operator-rs/src/util.rs': 'pub fn helper() -> usize { 42 }\n',
+      'operator-rs/src/config.rs': 'pub struct Config;\n',
+      'operator-rs/src/model_noise.rs': 'pub struct ModelNoise { pub mode: usize }\n',
+      'operator-rs/src/handlers/mod.rs': 'mod item;\npub mod nested;\n',
+      'operator-rs/src/handlers/item.rs': 'use crate::{util::helper, config::Config};\nuse crate::handlers::mod_dep::A;\nuse crate::handlers::mod_dep::B;\npub fn run_item() -> usize { helper() }\n',
+      'operator-rs/src/handlers/mod_dep.rs': 'pub const A: usize = 1;\npub const B: usize = 2;\n',
+      'operator-rs/src/handlers/nested/sub.rs': 'use super::super::mod_dep::A;\npub fn f() -> usize { A }\n',
+      'operator-rs/src/consumer.rs': 'use crate::handlers::item;\npub fn call_it() { let _ = item::run_item(); }\n',
+      'operator-rs/tests/item_test.rs': '#[test] fn ok() { assert_eq!(1, 1); }\n',
+      'operator-rs/tests/handlers.rs': '#[test] fn ok_handlers() { assert_eq!(1, 1); }\n'
+    };
+    for (const [rel, content] of Object.entries(files)) {
+      fs.writeFileSync(path.join(dir, rel), content, 'utf8');
+    }
+
+    // 1) Grouped use + repeated submodule imports must not pull parent handlers/mod.rs
+    const resItem = collectPrepackedContext({
+      cwd: dir,
+      gitRoot: dir,
+      changedFiles: ['operator-rs/src/handlers/item.rs'],
+      repoFilesList: Object.keys(files)
+    });
+    assert.ok(resItem.prepackedFiles.includes('operator-rs/src/handlers/item.rs'), 'edited file included');
+    assert.ok(resItem.prepackedFiles.includes('operator-rs/src/util.rs'), 'grouped use crate::util resolved');
+    assert.ok(resItem.prepackedFiles.includes('operator-rs/src/config.rs'), 'grouped use crate::config resolved');
+    assert.ok(resItem.prepackedFiles.includes('operator-rs/src/handlers/mod_dep.rs'), 'repeated use crate::handlers::mod_dep resolved');
+    assert.ok(!resItem.text.includes('=== RELATED IMPORT: operator-rs/src/handlers/mod.rs ==='), 'repeated submodule use must not walk up to handlers/mod.rs');
+    assert.ok(resItem.prepackedFiles.includes('operator-rs/tests/item_test.rs'), 'crate tests/item_test.rs resolved');
+    assert.ok(resItem.prepackedFiles.includes('operator-rs/src/consumer.rs'), '.rs reverse caller resolved');
+
+    // 2) Chained super::super:: resolves parent-of-parent module
+    const resSub = collectPrepackedContext({
+      cwd: dir,
+      gitRoot: dir,
+      changedFiles: ['operator-rs/src/handlers/nested/sub.rs'],
+      repoFilesList: Object.keys(files)
+    });
+    assert.ok(resSub.prepackedFiles.includes('operator-rs/src/handlers/mod_dep.rs'), 'use super::super::mod_dep resolved');
+
+    // 3) mod.rs resolves `mod item;`, maps test lookup to `tests/handlers.rs`, and avoids "mod" noise matches
+    const resMod = collectPrepackedContext({
+      cwd: dir,
+      gitRoot: dir,
+      changedFiles: ['operator-rs/src/handlers/mod.rs'],
+      repoFilesList: Object.keys(files)
+    });
+    assert.ok(resMod.prepackedFiles.includes('operator-rs/src/handlers/item.rs'), 'mod item; resolved from mod.rs');
+    assert.ok(resMod.prepackedFiles.includes('operator-rs/tests/handlers.rs'), 'mod.rs maps to tests/handlers.rs');
+    assert.ok(!resMod.prepackedFiles.includes('operator-rs/src/model_noise.rs'), 'mod.rs must not match model_noise.rs via stem "mod"');
+  } finally {
+    trashTempDir(dir);
+  }
+});
+
+test('buildDeterministicReviewPrompt instructs reviewer to batch independent read calls in parallel', () => {
+  const prompt = buildDeterministicReviewPrompt(
+    { text: 'diff --git a/x.rs b/x.rs\n+fn f() {}', truncated: false, partial: false, repoFiles: 'x.rs' },
+    { userRequest: 'check x.rs' }
+  );
+  assert.match(prompt, /BATCH INDEPENDENT READS:/);
+  assert.match(prompt, /parallel within a single turn/i);
+  assert.match(prompt, /read-only MCP/i);
+  assert.doesNotMatch(prompt, /5–8/);
+});
+
+test('resolveAdaptivePrepackLimits scales by hardware profile and honors env overrides', () => {
+  const weak = resolveAdaptivePrepackLimits({ totalMemBytes: 8 * (1024 ** 3), cpuCount: 4, env: {} });
+  const mid = resolveAdaptivePrepackLimits({ totalMemBytes: 16 * (1024 ** 3), cpuCount: 6, env: {} });
+  const strong = resolveAdaptivePrepackLimits({ totalMemBytes: 32 * (1024 ** 3), cpuCount: 16, env: {} });
+  assert.ok(weak.maxRelated < mid.maxRelated && mid.maxRelated < strong.maxRelated);
+  assert.ok(weak.maxBundleChars < mid.maxBundleChars && mid.maxBundleChars < strong.maxBundleChars);
+  assert.ok(weak.maxFileBytes < mid.maxFileBytes && mid.maxFileBytes < strong.maxFileBytes);
+
+  const custom = resolveAdaptivePrepackLimits({
+    totalMemBytes: 32 * (1024 ** 3),
+    cpuCount: 16,
+    env: {
+      REVIEW_GATE_PREPACK_MAX_RELATED: '12',
+      REVIEW_GATE_PREPACK_MAX_BUNDLE_CHARS: '200000',
+      REVIEW_GATE_PREPACK_MAX_FILE_BYTES: '24576'
+    }
+  });
+  assert.deepEqual(custom, { maxRelated: 12, maxBundleChars: 200_000, maxFileBytes: 24_576 });
+});
+
+test('isReadOnlyMcpTool allows byom telemetry read-only tools consistently with ACP broker', () => {
+  const policy = { mode: 'readonly', allowServers: [], denyServers: ['cloakbrowser'] };
+  for (const tool of ['byom_status', 'byom_stats', 'byom_routes', 'byom_models']) {
+    assert.equal(
+      isReadOnlyMcpTool('call_mcp_tool', { ServerName: 'agy-byom_agy-byom-telemetry', ToolName: tool, Arguments: {} }, policy),
+      true,
+      `${tool} must be allowed in readonly mode`
+    );
   }
 });

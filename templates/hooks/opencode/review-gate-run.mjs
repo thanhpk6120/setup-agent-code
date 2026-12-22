@@ -1903,7 +1903,8 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         timeoutMs: passTimeoutMs,
         stallTimeoutMs: passStallTimeoutMs,
         agentName: spec.isCrossAgent ? undefined : agentName,
-        mcpPolicy: effMcp
+        mcpPolicy: effMcp,
+        quiet
       });
       if (chainRes.handled && String(chainRes.text || '').trim()) {
         const outText = String(chainRes.text).trim();
