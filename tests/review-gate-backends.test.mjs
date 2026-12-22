@@ -1571,8 +1571,8 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion 2 as outdated and 3 with capabilities as healthy', async () => {
-  let payload = { ok: true, protocolVersion: 2, capabilities: { streamProgress: true } };
+test('probeBrokerStatus marks protocolVersion 3 as outdated and 4 with noHttpRequestTimeout as healthy', async () => {
+  let payload = { ok: true, protocolVersion: 3, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(payload));
@@ -1582,11 +1582,53 @@ test('probeBrokerStatus marks protocolVersion 2 as outdated and 3 with capabilit
   try {
     const state = { port, token: 't' };
     assert.equal(await probeBrokerStatus(state), 'outdated');
-    payload = { ok: true, protocolVersion: 3, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true } };
+    payload = { ok: true, protocolVersion: 4, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('startBrokerServer disables Node default HTTP requestTimeout/timeout', async () => {
+  const tmpDir = mkTestDir('rg-broker-no-timeout-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'no-to-token', forceReadOnly: true });
+  try {
+    assert.equal(broker.server.requestTimeout, 0);
+    assert.equal(broker.server.timeout, 0);
+  } finally {
+    await broker.stop();
+  }
+});
+
+test('runBackendChain short-circuits on ACP prompt stall/timeout/budget-exhausted but falls back on handshake timeout', async () => {
+  for (const [fallbackReason, expectStalled] of [
+    ['ACP stalled (no activity for 300000ms)', true],
+    ['ACP request timeout after 1800000ms: session/prompt', false],
+    ['Broker HTTP timeout after 310000ms', false],
+    ['ACP timeout budget exhausted before retry', false]
+  ]) {
+    const res = await runBackendChain({
+      config: { backends: ['acp', 'orca', 'cli'], allowUnenforcedOrca: true },
+      acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason }),
+      orcaRunner: async () => { throw new Error(`must not call orcaRunner after ${fallbackReason}`); }
+    });
+    assert.equal(res.handled, false, fallbackReason);
+    assert.equal(res.timedOut, true, fallbackReason);
+    assert.equal(res.timedOutBackend, 'acp', fallbackReason);
+    assert.equal(res.stalled, expectStalled, fallbackReason);
+    assert.equal(res.attempts.length, 1, fallbackReason);
+  }
+
+  // Handshake timeout (session/new, initialize) must continue falling back to Orca/CLI
+  const resHandshake = await runBackendChain({
+    config: { backends: ['acp', 'orca', 'cli'], allowUnenforcedOrca: true },
+    acpRunner: async () => ({ ok: false, backend: 'acp', fallbackReason: 'ACP request timeout after 30000ms: session/new' }),
+    orcaRunner: async () => ({ ok: true, backend: 'orca', text: 'OK — no issues' })
+  });
+  assert.equal(resHandshake.handled, true);
+  assert.equal(resHandshake.backend, 'orca');
+  assert.equal(resHandshake.attempts.length, 2);
 });
 
 test('runViaOrca rejects quota text on succeeded state and preserves error detail on failed state', async () => {
@@ -1677,4 +1719,28 @@ test('runViaOrca rejects quota text on succeeded state and preserves error detai
     if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
     else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
   }
+});
+
+test('Antigravity Stop hook recognizes --run with --print-timeout 3600s instead of looping', async () => {
+  const tmpDir = mkTestDir('rg-agy-print-timeout-');
+  const hookPath = path.join(REPO_ROOT, 'templates/hooks/antigravity/review-gate.mjs');
+  const cfgPath = path.join(tmpDir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    enabled: true,
+    backends: ['acp', 'orca', 'cli'],
+    models: ['gemini-4-neon-high']
+  }), 'utf8');
+  const transcript = path.join(tmpDir, 'turn.jsonl');
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file', args: { Path: path.join(tmpDir, 'a.js') } }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: `node "${hookPath}" --run --packet "${path.join(tmpDir, 'packet.json')}" --print-timeout 3600s` } }] })
+  ].join('\n'), 'utf8');
+
+  const res = await runNodeAsync([hookPath], {
+    input: JSON.stringify({ terminationReason: 'NO_TOOL_CALL', transcriptPath: transcript, cwd: tmpDir }),
+    env: isolatedEnv(tmpDir, { REVIEW_GATE_CONFIG: cfgPath })
+  });
+  assert.equal(res.status, 0);
+  assert.deepEqual(JSON.parse(res.stdout.trim()), {});
 });

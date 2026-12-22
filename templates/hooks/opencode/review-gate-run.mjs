@@ -1950,6 +1950,21 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
         continue;
       }
+      if (chainRes.timedOut || chainRes.stalled) {
+        const reasonDetail = String(chainRes.timeoutReason || detail).trim();
+        const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled) };
+        failed = true;
+        emptyOutput = true;
+        if (!quiet) {
+          const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
+          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+          const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
+          process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
+        }
+        if (!hasFallbackBudget) break;
+        continue;
+      }
       if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
         const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
         res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };

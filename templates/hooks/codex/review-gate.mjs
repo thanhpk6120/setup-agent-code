@@ -75,7 +75,7 @@ const DEFAULT_HEARTBEAT_MS = 15_000;
 const SELF_SCRIPT = fileURLToPath(import.meta.url);
 const RUN_KNOWN_FLAGS = new Set([
   '--run', '--pre-tool', '--force-readonly', '--post-tool', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
-  '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
+  '--max-inline-chars', '--print-timeout', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
 
@@ -690,6 +690,11 @@ function parseReviewGateCliArgs(argv) {
     } else if (a === '--max-inline-chars') {
       const { value, nextIdx } = consumeValue(i);
       if (value !== null) { const n = Number(value); if (Number.isInteger(n) && n > 0) out.maxInlineChars = n; }
+      i = nextIdx;
+    } else if (a.startsWith('--print-timeout=')) {
+      // Accepted so Stop hook recognizes commands where agy's --print-timeout is passed.
+    } else if (a === '--print-timeout') {
+      const { nextIdx } = consumeValue(i);
       i = nextIdx;
     } else if (a === '--files') {
       while (i + 1 < argv.length && !RUN_KNOWN_FLAGS.has(argv[i + 1].split('=')[0]) && !isFlagLikeTok(argv[i + 1])) out.files.push(argv[++i]);
@@ -2328,6 +2333,21 @@ async function runCliReview(opts) {
           process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
         }
         if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+        continue;
+      }
+      if (chainRes.timedOut || chainRes.stalled) {
+        const reasonDetail = String(chainRes.timeoutReason || detail).trim();
+        const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled) };
+        failed = true;
+        emptyOutput = true;
+        if (!quiet) {
+          const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
+          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+          const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
+          process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
+        }
+        if (!hasFallbackBudget) break;
         continue;
       }
       if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {

@@ -172,5 +172,5 @@ Trong trường `models` của `review-gate.json`, có thể dùng tiền tố a
 - **Template mặc định & HUD hiển thị trực tiếp:**
   - `templates/{antigravity,claude,codex,opencode}/review-gate.json` bật sẵn `"backends": ["acp", "orca", "cli"]`, `"allowUnenforcedOrca": true` và `"sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 20 }` (mặc định runtime nếu bỏ trống `backends` vẫn là `["acp", "cli"]` và `allowUnenforcedOrca: false`).
   - HUD (`~/.gemini/antigravity-cli/hud/hud.mjs` và `~/.claude/hud/hud.mjs`) hiển thị chính xác phương thức trên cả badge và dòng live (`[ACP]`, `[Orca]`, `[CLI]`, `[sub]`, `[blocked]`).
-  - ACP broker (`protocolVersion: 3`, `capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true }`) stream tiến độ **NDJSON real-time** (`reads`, `lastActivity`, `lastThinking`) lên HUD; `ensureBroker()` tự phát hiện và nâng cấp các daemon cũ chạy nền thiếu capability này.
+  - ACP broker (`protocolVersion: 4`, `capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true }`) stream tiến độ **NDJSON real-time** (`reads`, `lastActivity`, `lastThinking`) lên HUD, tắt HTTP `requestTimeout` mặc định 5 phút của Node.js; `ensureBroker()` tự phát hiện và nâng cấp các daemon cũ chạy nền thiếu capability này.
 

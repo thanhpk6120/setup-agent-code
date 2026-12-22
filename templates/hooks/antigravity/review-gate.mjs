@@ -67,7 +67,7 @@ const AGY_ALLOWED_BOOL_FLAGS = new Set(['--disable-slash-commands', '--sandbox']
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
 const RUN_KNOWN_FLAGS = new Set([
   '--run', '--pre-tool', '--report', '--clear-cooldown', '--dry-run', '--model', '--cwd', '--files',
-  '--max-inline-chars', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
+  '--max-inline-chars', '--print-timeout', '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
 const GENERATED_FILE_RE = /(?:^|[/\\])(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|composer\.lock|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum)$|\.(?:min\.(?:js|css)|map|snap|svg)$/i;
@@ -753,6 +753,11 @@ function parseReviewGateCliArgs(argv) {
         const n = Number(value);
         if (Number.isInteger(n) && n > 0) out.maxInlineChars = n;
       }
+      i = nextIdx;
+    } else if (a.startsWith('--print-timeout=')) {
+      // Accepted so Stop hook recognizes commands where agy's --print-timeout is passed.
+    } else if (a === '--print-timeout') {
+      const { nextIdx } = consumeValue(i);
       i = nextIdx;
     } else if (a === '--files') {
       while (i + 1 < argv.length && !RUN_KNOWN_FLAGS.has(argv[i + 1].split('=')[0]) && !isFlagLikeTok(argv[i + 1])) {
@@ -3566,6 +3571,22 @@ async function runCliReview(opts) {
           if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
           continue;
         }
+        if (chainRes.timedOut || chainRes.stalled) {
+          const reasonDetail = String(chainRes.timeoutReason || detail).trim();
+          const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled), reads: lastProgress.reads, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+          failed = true;
+          hasAgyStderrError = false;
+          emptyOutput = true;
+          if (!quiet) {
+            const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
+            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+            const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
+            process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
+          }
+          if (!hasFallbackBudget) break;
+          continue;
+        }
         if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
           const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
           res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
@@ -4428,7 +4449,7 @@ async function main() {
       }
       const invokeHint = isTierPrimary
         ? `Hãy gọi \`invoke_subagent\` với \`TypeName: "research"\` (chỉ đọc), \`Model: "${activePrimary}"\` (dùng \`/advisor\` để đổi model hoặc tắt/bật), \`Role: "Independent Reviewer"\`${parallelTierHint} để review thật kỹ và chuẩn:`
-        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC (read-only) bằng đúng model \`${activePrimary}\`${fallbackNote} (tự đính kèm \`git diff\` hoặc nội dung file nếu không có git) qua \`run_command\` với lệnh \`${cliHint}\` (đặt \`NotificationTimeoutSeconds: ${DEFAULT_NOTIFICATION_TIMEOUT_SEC}\`; sau khi task chạy nền hoàn tất hãy đọc kết quả review, tự sửa mọi lỗi thật nếu có — nếu phải sửa code hãy chạy review xác nhận lại thêm 1 lượt — rồi mới trả lời kết luận cho người dùng; dùng \`/advisor\` để đổi model hoặc tắt/bật):`;
+        : `Hãy chạy review độc lập chế độ CHỈ ĐỌC (read-only) bằng đúng model \`${activePrimary}\`${fallbackNote} (tự đính kèm \`git diff\` hoặc nội dung file nếu không có git) qua \`run_command\` với lệnh \`${cliHint}\` (chạy đúng nguyên văn lệnh trên, không tự thêm flag ngoài; đặt \`NotificationTimeoutSeconds: ${DEFAULT_NOTIFICATION_TIMEOUT_SEC}\`; sau khi task chạy nền hoàn tất hãy đọc kết quả review, tự sửa mọi lỗi thật nếu có — nếu phải sửa code hãy chạy review xác nhận lại thêm 1 lượt — rồi mới trả lời kết luận cho người dùng; dùng \`/advisor\` để đổi model hoặc tắt/bật):`;
       const effMcpMode = accel.resolveEffectiveMcpConfig(config.mcp).mode;
       const mcpStopRule = effMcpMode !== 'off'
         ? '1) Advisor/Reviewer CHỈ ĐƯỢC đọc file, soi `git diff`, gọi MCP tool CHỈ ĐỌC (`gitnexus`, `context7`, `memorix` tra cứu chỉ đọc, Atlassian `get`/`search` nếu bật) và phân tích, đánh giá, nhận xét, review — TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, KHÔNG chạy test suite hay lệnh thay đổi trạng thái, KHÔNG gọi MCP ghi/xóa hay web/browser. Đọc không giới hạn số file liên quan theo dấu vết phụ thuộc (`read_file`/`view_file`, `grep_search`, `find_by_name`, `list_dir`) và đối chiếu đúng/đủ với yêu cầu người dùng;'

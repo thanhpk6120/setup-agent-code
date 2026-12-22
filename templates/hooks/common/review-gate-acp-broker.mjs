@@ -45,7 +45,7 @@ const READONLY_MCP_VERB_RE = /^(?:get|list|read|search|find|query|inspect|contex
 const READONLY_MCP_SUFFIX_RE = /(?:^|_)(?:get|list|read|search|find|query|inspect|context|impact|outline|slice|status|detail|timeline)$/i;
 const GITNEXUS_READONLY_TOOLS = new Set(['check', 'cypher', 'detect_changes', 'route_map', 'shape_check', 'tool_map', 'api_impact', 'pdg_query', 'context', 'impact', 'query', 'trace', 'explain', 'list_repos']);
 
-const ACP_BROKER_PROTOCOL_VERSION = 3;
+const ACP_BROKER_PROTOCOL_VERSION = 4;
 
 export function isQuotaErrorResponse(text) {
   if (typeof text !== 'string') return false;
@@ -743,11 +743,11 @@ export class AcpStdioClient {
       const currentModelId = result?.models?.currentModelId || result?.modelId || '';
       if (currentModelId !== model) {
         try {
-          await this.request('session/set_model', { sessionId: newSessionId, modelId: model }, stepCap(10_000));
+          await this.request('session/set_model', { sessionId: newSessionId, modelId: model }, stepCap(30_000));
         } catch (err) {
           const isMethodNotFound = /\(-32601\)|method not found/i.test(err?.message || '');
           if (isMethodNotFound) {
-            await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'model', value: model }, stepCap(10_000));
+            await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'model', value: model }, stepCap(30_000));
           } else {
             throw err;
           }
@@ -756,7 +756,7 @@ export class AcpStdioClient {
     }
     if (effort) {
       try {
-        await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'effort', value: effort }, stepCap(10_000));
+        await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'effort', value: effort }, stepCap(30_000));
       } catch {
         // Optional config option
       }
@@ -1172,6 +1172,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             && Number(data?.protocolVersion) >= ACP_BROKER_PROTOCOL_VERSION
             && data?.capabilities?.quotaDetect === true
             && data?.capabilities?.stallTimeout === true
+            && data?.capabilities?.noHttpRequestTimeout === true
           );
         } catch {
           done(false);
@@ -1287,7 +1288,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true },
+          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
@@ -1560,6 +1561,10 @@ export async function startBrokerServer({
       sendJson(res, 500, { ok: false, error: err?.message || String(err) });
     }
   });
+  // Disable Node.js default 5-minute requestTimeout so long ACP/BYOM reviews are governed solely by timeoutMs/stallTimeoutMs.
+  server.requestTimeout = 0;
+  server.timeout = 0;
+  server.keepAliveTimeout = 65_000;
 
   let state;
   let serverListening = false;

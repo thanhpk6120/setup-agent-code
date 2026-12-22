@@ -216,9 +216,10 @@ export async function probeBrokerStatus(state) {
     const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
     if (res.status === 200 && res.data?.ok === true) {
       if (
-        Number(res.data?.protocolVersion) >= 3
+        Number(res.data?.protocolVersion) >= 4
         && res.data?.capabilities?.quotaDetect === true
         && res.data?.capabilities?.stallTimeout === true
+        && res.data?.capabilities?.noHttpRequestTimeout === true
       ) {
         return 'healthy';
       }
@@ -247,7 +248,9 @@ function buildSanitizedChildEnv({ forBroker = false } = {}) {
       lower === 'claude_config_dir' ||
       lower === 'codex_home' ||
       lower.startsWith('opencode_config') ||
-      lower.startsWith('antigravity_') ||
+      lower === 'antigravity_ls_address' ||
+      lower === 'antigravity_csrf_token' ||
+      lower === 'antigravity_conversation_id' ||
       lower === 'omp_review_gate_config' ||
       lower === 'opencode_review_gate_config'
     ) {
@@ -1150,6 +1153,8 @@ function isRateLimitQuotaError(reason) {
   return false;
 }
 
+const ACP_TIMEOUT_OR_STALL_RE = /ACP stalled|ACP request timeout[^:]*:\s*session\/prompt|Broker HTTP timeout|ACP timeout budget exhausted/i;
+
 export async function runBackendChain(opts) {
   const { backends, sessionReuse } = resolveBackendsConfig(opts.config);
   const attempts = [];
@@ -1159,12 +1164,13 @@ export async function runBackendChain(opts) {
   const overallTimeoutMs = Number(opts.timeoutMs) || 180_000;
   const deadline = Date.now() + overallTimeoutMs;
   let ranCount = 0;
+  let lastBackend = '';
 
   for (const backend of backends) {
     const remainingMs = deadline - Date.now();
     if (ranCount > 0 && remainingMs <= 0) {
       attempts.push({ backend, ok: false, reason: 'timeout-budget-exhausted' });
-      return { handled: false, timedOut: true, attempts };
+      return { handled: false, timedOut: true, timedOutBackend: lastBackend || backend, attempts };
     }
     if (backend === 'cli') {
       if (opts.isCrossAgent) {
@@ -1181,6 +1187,7 @@ export async function runBackendChain(opts) {
       continue;
     }
     ranCount += 1;
+    lastBackend = backend;
     if (typeof opts.onBackendStart === 'function') {
       try { opts.onBackendStart(backend); } catch { /* ignore observer error */ }
     }
@@ -1190,6 +1197,16 @@ export async function runBackendChain(opts) {
       if (r.ok) return { handled: true, ...r, attempts };
       if (isRateLimitQuotaError(r.fallbackReason)) {
         return { handled: false, rateLimited: true, rateLimitReason: r.fallbackReason, attempts };
+      }
+      if (ACP_TIMEOUT_OR_STALL_RE.test(String(r.fallbackReason || ''))) {
+        return {
+          handled: false,
+          timedOut: true,
+          timedOutBackend: 'acp',
+          stalled: /ACP stalled/i.test(String(r.fallbackReason || '')),
+          timeoutReason: r.fallbackReason,
+          attempts
+        };
       }
       continue;
     }
@@ -1208,5 +1225,6 @@ export async function runBackendChain(opts) {
       continue;
     }
   }
-  return { handled: false, timedOut: Boolean(ranCount > 0 && deadline - Date.now() <= 0), attempts };
+  const timedOutFinal = Boolean(ranCount > 0 && deadline - Date.now() <= 0);
+  return { handled: false, timedOut: timedOutFinal, ...(timedOutFinal && lastBackend ? { timedOutBackend: lastBackend } : {}), attempts };
 }
