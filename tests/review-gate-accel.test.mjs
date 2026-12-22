@@ -4018,6 +4018,8 @@ test('buildDeterministicReviewPrompt instructs reviewer to batch independent rea
   assert.match(prompt, /parallel within a single turn/i);
   assert.match(prompt, /read-only MCP/i);
   assert.doesNotMatch(prompt, /5–8/);
+  assert.match(prompt, /SCOPE BOUNDARY:/);
+  assert.match(prompt, /unrelated repositories/i);
 });
 
 test('resolveAdaptivePrepackLimits scales by hardware profile and honors env overrides', () => {
