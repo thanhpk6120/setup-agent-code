@@ -1923,6 +1923,123 @@ test('omp review-gate runner dry-run emits read-only prompt and CLI fallback par
   assert.ok(runRes.stderr.includes('Starting OMP read-only review'));
   assert.ok(runRes.stderr.includes('Thinking: Reviewing the diff'));
 });
+test('omp review-gate re-prompts after a failed CLI review and stops after retry budget', async () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, 'omp-rg-cli-retry.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['inherit'], backends: ['acp', 'cli'] }));
+  const prevCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+  const prevPkt = process.env.REVIEW_GATE_PACKET_DIR;
+  process.env.OMP_REVIEW_GATE_CONFIG = cfgPath;
+  process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'packets');
+  try {
+    const { default: register } = await import(`${pathToFileURL(OMP_HOOK).href}?t=${Date.now()}`);
+    const handlers = {};
+    const followUps = [];
+    register({
+      on: (ev, fn) => { handlers[ev] = fn; },
+      sendUserMessage: (content, opts) => { followUps.push({ content, opts }); }
+    });
+
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/app.js' } }, { agent: { name: 'default' } });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+
+    // Failed CLI review must reset blockedOnce so the next agent_end re-prompts.
+    handlers.tool_call({ toolCallId: 'cli-fail-1', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run --packet "C:/tmp/p.json"' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-fail-1', toolName: 'bash', status: 'error', exitCode: 1, content: [{ type: 'text', text: '[Review Gate] Reviewer failed' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 2, 'failed CLI review must trigger a retry reminder');
+
+    // Retry budget is max(1, models.length - 1): the next failed run stays silent.
+    handlers.tool_call({ toolCallId: 'cli-fail-2', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run --packet "C:/tmp/p.json"' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-fail-2', toolName: 'bash', status: 'error', exitCode: 1, content: [{ type: 'text', text: '[Review Gate] Reviewer failed again' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 2, 'retry budget must prevent an endless reminder loop');
+  } finally {
+    if (prevCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+    else process.env.OMP_REVIEW_GATE_CONFIG = prevCfg;
+    if (prevPkt === undefined) delete process.env.REVIEW_GATE_PACKET_DIR;
+    else process.env.REVIEW_GATE_PACKET_DIR = prevPkt;
+  }
+});
+
+test('omp runner plans and executes sharded CLI reviews with fail-closed synthesis', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+  for (const name of ['a.js', 'b.js', 'c.js']) fs.writeFileSync(path.join(repoDir, 'src', name), `export const ${name[0]} = 1;\n`);
+  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+  execFileSync('git', ['add', '.'], { cwd: repoDir });
+  execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-qm', 'init'], { cwd: repoDir });
+  for (const name of ['a.js', 'b.js', 'c.js']) fs.writeFileSync(path.join(repoDir, 'src', name), `export const ${name[0]} = 2;\n`);
+
+  const shardCfg = path.join(dir, 'omp-shard.json');
+  fs.writeFileSync(shardCfg, JSON.stringify({
+    enabled: true,
+    models: ['inherit'],
+    backends: ['cli'],
+    parallel: { enabled: true, mode: 'auto', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+  }));
+  const dryRes = spawnSync(process.execPath, [OMP_RUNNER, '--run', '--dry-run', '--no-cache', '--cwd', repoDir, '--files', 'src/a.js', 'src/b.js', 'src/c.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { OMP_REVIEW_GATE_CONFIG: shardCfg })
+  });
+  assert.equal(dryRes.status, 0, dryRes.stderr);
+  const dryOut = JSON.parse(dryRes.stdout);
+  assert.equal(dryOut.accel.sharded, true);
+  assert.equal(dryOut.accel.strategy, 'shard');
+  assert.equal(dryOut.accel.shardCount, 3);
+  assert.equal(dryOut.accel.synthesis, true);
+
+  const offCfg = path.join(dir, 'omp-shard-off.json');
+  fs.writeFileSync(offCfg, JSON.stringify({
+    enabled: true,
+    models: ['inherit'],
+    backends: ['cli'],
+    parallel: { enabled: false, mode: 'auto', maxWorkers: 3, minFiles: 3, minBytes: 25_000, synthesis: true }
+  }));
+  const offRes = spawnSync(process.execPath, [OMP_RUNNER, '--run', '--dry-run', '--no-cache', '--cwd', repoDir, '--files', 'src/a.js', 'src/b.js', 'src/c.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { OMP_REVIEW_GATE_CONFIG: offCfg })
+  });
+  assert.equal(offRes.status, 0, offRes.stderr);
+  const offOut = JSON.parse(offRes.stdout);
+  assert.equal(offOut.accel.sharded, false);
+  assert.equal(offOut.accel.strategy, 'single');
+
+  const callsLog = path.join(dir, 'omp-shard-calls.jsonl');
+  const mockScript = path.join(dir, 'mock-omp-shard.mjs');
+  fs.writeFileSync(mockScript, [
+    'import fs from "node:fs";',
+    'const prompt = fs.readFileSync(0, "utf8");',
+    'const shard = prompt.match(/\\[Shard (shard-\\d+):/);',
+    'const synth = /Independent Reviewer \\(Cross-Cutting Synthesis Pass\\):/.test(prompt);',
+    'fs.appendFileSync(process.env.CALLS_LOG, JSON.stringify({ shard: shard ? shard[1] : null, synth }) + "\\n");',
+    'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "OK — no issues" }] } }));'
+  ].join('\n'));
+  const shim = path.join(dir, process.platform === 'win32' ? 'mock-omp-shard.cmd' : 'mock-omp-shard.sh');
+  if (process.platform === 'win32') fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`);
+  else { fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`); fs.chmodSync(shim, 0o755); }
+
+  fs.writeFileSync(callsLog, '');
+  const runRes = spawnSync(process.execPath, [OMP_RUNNER, '--run', '--no-cache', '--cwd', repoDir, '--files', 'src/a.js', 'src/b.js', 'src/c.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, {
+      OMP_REVIEW_GATE_CONFIG: shardCfg,
+      REVIEW_GATE_OMP_BIN: shim,
+      REVIEW_GATE_HEARTBEAT_MS: '0',
+      CALLS_LOG: callsLog
+    })
+  });
+  assert.equal(runRes.status, 0, runRes.stderr);
+  assert.equal(runRes.stdout.trim(), 'OK — no issues');
+  assert.match(runRes.stderr, /Parallel review \(shard, 3 workers, concurrency=3\)/, runRes.stderr);
+  const calls = fs.readFileSync(callsLog, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  assert.equal(calls.length, 4, `Expected 3 shard passes + 1 synthesis pass: ${runRes.stderr}`);
+  assert.deepEqual(calls.filter((c) => c.shard).map((c) => c.shard).sort(), ['shard-1', 'shard-2', 'shard-3']);
+  assert.equal(calls.filter((c) => c.synth).length, 1);
+  assert.ok(calls.filter((c) => c.shard).every((c) => !c.synth));
+});
 
 test('antigravity runner buffers thinking_delta chunks, deduplicates tool updates, and keeps default heartbeat on empty env', () => {
   const dir = makeTempDir();

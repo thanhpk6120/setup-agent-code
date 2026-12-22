@@ -49,6 +49,7 @@ const MAX_PACKET_BYTES = 2 * 1024 * 1024;
 const MAX_REPO_FILES = 2_000;
 const MAX_INLINE_UNTRACKED_FILES = 50;
 const PACKET_DIR_PREFIX = 'omp-review-gate-pkt-';
+const PACKET_STALE_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_TIMEOUT_SEC = 1800;
 const DEFAULT_TIMEOUT_MS = (DEFAULT_TIMEOUT_SEC + 10) * 1000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
@@ -357,6 +358,29 @@ function trashDirSafe(dirPath) {
   }
   const xdgTrashFiles = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash', 'files');
   try { fs.mkdirSync(xdgTrashFiles, { recursive: true }); fs.renameSync(dirPath, path.join(xdgTrashFiles, `${path.basename(dirPath)}.${Date.now()}`)); } catch {}
+}
+
+function pruneStalePackets(rootDir, maxCount = 20) {
+  try {
+    if (!rootDir || !fs.existsSync(rootDir)) return;
+    const now = Date.now();
+    let pruned = 0;
+    for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+      if (pruned >= maxCount) break;
+      if (!entry.isDirectory() || !entry.name.startsWith(PACKET_DIR_PREFIX)) continue;
+      const full = path.join(rootDir, entry.name);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs <= PACKET_STALE_MS) continue;
+        const pktFile = path.join(full, 'packet.json');
+        if (fs.existsSync(pktFile)) {
+          try { fs.writeFileSync(pktFile, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+        }
+        trashDirSafe(full);
+        pruned += 1;
+      } catch {}
+    }
+  } catch {}
 }
 
 function isManagedPacketFile(filePath) {
@@ -1142,6 +1166,7 @@ async function runCliReview(opts) {
     if (packetData.autoCleanup && isManagedPacketFile(resolvedPacketPath)) packetToCleanup = resolvedPacketPath;
   }
 
+  const extraTempPatchPaths = [];
   let changes = null;
   try {
     const effectiveCwd = opts.hasCwdFlag ? opts.cwd : (packetData?.cwd || opts.cwd);
@@ -1208,6 +1233,15 @@ async function runCliReview(opts) {
     const prevSessionId = (wantContinue && incrementalPlan.mode === 'incremental' && priorCkpt?.sessionId && /^[A-Za-z0-9_-]{4,128}$/.test(String(priorCkpt.sessionId)))
       ? String(priorCkpt.sessionId)
       : '';
+    const shardPlan = accel.planReviewShards({
+      changedFiles: changes.changedFiles,
+      diffLength: (changes.rawDiffText || '').length,
+      fileWeights: accel.buildFileWeightsFromSnapshots(currentSnapshots),
+      forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
+      isContinue: Boolean(prevSessionId),
+      isIncremental: incrementalPlan.mode === 'incremental',
+      parallelConfig: cfg.parallel
+    });
 
     const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
     const effSessionPersistence = accel.resolveEffectiveSessionPersistence(cfg.sessionPersistence);
@@ -1238,6 +1272,21 @@ async function runCliReview(opts) {
         readOnly: true,
         timeoutSec: DEFAULT_TIMEOUT_SEC,
         promptChars: prompt.length,
+        accel: {
+          diffFlags: changes.diffFlags || ['--unified=3'],
+          prepackedFiles: prepackedContext.prepackedFiles,
+          prepackedOmitted: prepackedContext.omittedCount,
+          mode: incrementalPlan.mode,
+          round: incrementalPlan.round,
+          fallbackReason: incrementalPlan.fallbackReason || null,
+          precheckWarnings: prechecks?.warnings?.length || 0,
+          precheckFailures: prechecks?.failures?.length || 0,
+          sharded: shardPlan.enabled,
+          strategy: shardPlan.strategy || 'single',
+          shardCount: shardPlan.shards.length,
+          synthesis: shardPlan.synthesis !== false,
+          continueSessionId: prevSessionId || null
+        },
         prompt
       })}\n`);
       return;
@@ -1293,7 +1342,8 @@ async function runCliReview(opts) {
           timeoutMs: passTimeoutMs,
           stallTimeoutMs: passStallTimeoutMs,
           agentName: spec.isCrossAgent ? undefined : agentName,
-          mcpPolicy: effMcp
+          mcpPolicy: effMcp,
+          quiet
         });
         if (chainRes.handled && String(chainRes.text || '').trim()) {
           const outText = String(chainRes.text).trim();
@@ -1368,18 +1418,131 @@ async function runCliReview(opts) {
       if (effSessionPersistence === 'none') ompArgs.push('--no-session');
       ompArgs.push('--cwd', effectiveCwd);
       if (cliModel && cliModel.toLowerCase() !== 'inherit') ompArgs.push('--model', cliModel);
-      const execPass = async (sid) => {
-        const args = [...ompArgs];
-        if (sid) args.push('--session', sid);
-        return spawnOmpReview(buildCliLaunch(ompTarget, args), {
-          cwd: effectiveCwd, input: prompt, timeoutMs: passTimeoutMs, stallTimeoutMs: passStallTimeoutMs,
-          model: activeModel, agentName: agentName || 'advisor-readonly', heartbeatMs: resolveHeartbeatMs(), quiet
-        });
+      const runSingleOmpPass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
+        const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+        const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
+        const execPass = async (sid) => {
+          const args = [...ompArgs];
+          if (sid) args.push('--session', sid);
+          return spawnOmpReview(buildCliLaunch(ompTarget, args), {
+            cwd: effectiveCwd, input: passPrompt, timeoutMs: effectiveTimeoutMs, stallTimeoutMs: effectiveStallTimeoutMs,
+            model: activeModel, agentName: agentName || 'advisor-readonly', heartbeatMs: resolveHeartbeatMs(), quiet
+          });
+        };
+        let passRes = await execPass(resumeId);
+        if (resumeId && isOmpResultFailed(passRes)) {
+          if (!quiet) process.stderr.write('[Review Gate] OMP session --continue failed; falling back to fresh review...\n');
+          passRes = await execPass('');
+        }
+        return passRes;
       };
-      res = await execPass(prevSessionId && candIdx === 0 ? prevSessionId : '');
-      if (prevSessionId && candIdx === 0 && isOmpResultFailed(res)) {
-        if (!quiet) process.stderr.write('[Review Gate] OMP session --continue failed; falling back to fresh review...\n');
-        res = await execPass('');
+
+      if (shardPlan.enabled) {
+        const shardQueue = [...shardPlan.shards];
+        const shardOutputs = new Array(shardPlan.shards.length);
+        const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+        }
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (shardQueue.length > 0) {
+            const shard = shardQueue.shift();
+            if (!shard) break;
+            const shardIdx = shardPlan.shards.indexOf(shard);
+            const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
+            let shardChanges = changes;
+            let shardPrepacked = prepackedContext;
+            let shardPrechecks = prechecks;
+            if (!isPerspective) {
+              const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
+              shardChanges = collectChanges({
+                cwd: effectiveCwd, files: shardRealFiles, maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS
+              });
+              if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+              shardPrepacked = accel.collectPrepackedContext({
+                cwd: effectiveCwd, gitRoot: shardChanges.gitRoot, changedFiles: shardChanges.changedFiles,
+                fileMap: shardChanges.changedFileMap, repoFilesList: shardChanges.allRepoFiles,
+                skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+              });
+              shardPrechecks = runPrechecks
+                ? accel.runLocalStaticPrechecks({ cwd: effectiveCwd, gitRoot: shardChanges.gitRoot, files: shardChanges.changedFiles, fileMap: shardChanges.changedFileMap, diffText: shardChanges.rawDiffText })
+                : null;
+            }
+            const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
+            const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
+              userRequest,
+              taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
+              promptTemplate,
+              prechecks: shardPrechecks,
+              incrementalPlan,
+              prepackedContext: shardPrepacked,
+              mcpMode: effMcp.mode
+            });
+            const r = await runSingleOmpPass(shardPrompt);
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: isOmpResultFailed(r),
+              text: r.parsedText,
+              error: r.parsedError || (r.stalled ? 'Stalled (no progress)' : (r.timedOut ? 'Timed out' : (r.error?.message || ''))),
+              raw: r
+            };
+          }
+        });
+        await Promise.all(workers);
+
+        const okShards = shardOutputs.filter((s) => s && !s.failed);
+        let synthRes = null;
+        if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
+          const synthRemainingMs = overallDeadline - Date.now();
+          if (synthRemainingMs >= 5_000) {
+            const synthPrompt = accel.buildSynthesisPrompt({
+              allChangedFiles: changes.changedFiles,
+              shardReports: okShards,
+              userRequest,
+              taskNotes,
+              prechecks,
+              promptTemplate,
+              strategy: shardPlan.strategy || 'shard',
+              mcpMode: effMcp.mode
+            });
+            synthRes = await runSingleOmpPass(synthPrompt, {
+              timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+            });
+          } else {
+            if (!quiet) process.stderr.write('[Review Gate] Overall timeout budget exhausted before synthesis pass; failing closed.\n');
+            synthRes = { timedOut: true, status: 1, parsedText: '', parsedError: 'Overall timeout budget exhausted before synthesis pass', stderr: '', error: null };
+          }
+        }
+        const synthFailed = synthRes ? isOmpResultFailed(synthRes) : false;
+        const synthErr = synthRes
+          ? (synthRes.parsedError || (synthRes.stalled ? 'Stalled (no progress)' : (synthRes.timedOut ? 'Timed out' : (synthRes.error?.message || (synthRes.status !== 0 ? `exit ${synthRes.status}` : '')))))
+          : '';
+        const merged = accel.mergeShardResults(
+          shardOutputs,
+          synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
+        );
+        const failedRawPasses = [
+          ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
+          ...(synthFailed ? [synthRes] : [])
+        ].filter(Boolean);
+        const firstFail = failedRawPasses[0] || null;
+        const failedParsedErrors = failedRawPasses.map((r) => r?.parsedError).filter((s) => typeof s === 'string' && s.trim());
+        const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
+        res = {
+          status: merged.failed ? (firstFail?.status || 1) : 0,
+          parsedText: merged.text,
+          parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
+          stderr: failedStderr,
+          error: merged.failed ? (firstFail?.error || null) : null,
+          timedOut: failedRawPasses.some((r) => r?.timedOut),
+          stalled: failedRawPasses.some((r) => r?.stalled),
+          failedPasses: failedRawPasses,
+          sessionId: ''
+        };
+      } else {
+        res = await runSingleOmpPass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
       }
       emptyOutput = !res.parsedText || !res.parsedText.trim();
       failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
@@ -1387,7 +1550,9 @@ async function runCliReview(opts) {
         accel.clearModelCooldown('omp', activeModel);
         break;
       }
-      const cls = accel.classifyModelFailure(res);
+      const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
+        ? accel.classifyModelFailures(res.failedPasses)
+        : accel.classifyModelFailure(res);
       const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
       if (locked) accel.markModelCooldown('omp', activeModel, { cooldownMinutes: cfg.cooldownMinutes, reason: cls.reason, detail: cls.detail });
       if (cls.shouldFallback === false) break;
@@ -1425,10 +1590,11 @@ async function runCliReview(opts) {
     process.exitCode = res.status !== 0 ? (res.status ?? 1) : ((res.parsedError || emptyOutput) ? 1 : 0);
   } finally {
     if (!opts.dryRun) {
-      if (changes?.patchPath) {
+      for (const pPath of [changes?.patchPath, ...extraTempPatchPaths]) {
+        if (!pPath) continue;
         try {
-          if (fs.existsSync(changes.patchPath)) fs.writeFileSync(changes.patchPath, '', { encoding: 'utf8', mode: 0o600 });
-          trashDirSafe(path.dirname(changes.patchPath));
+          if (fs.existsSync(pPath)) fs.writeFileSync(pPath, '', { encoding: 'utf8', mode: 0o600 });
+          trashDirSafe(path.dirname(pPath));
         } catch {}
       }
       if (packetToCleanup) {
@@ -1437,6 +1603,7 @@ async function runCliReview(opts) {
           trashDirSafe(path.dirname(packetToCleanup));
         } catch {}
       }
+      pruneStalePackets(getPacketTempRoot({ create: false }));
     }
   }
 }

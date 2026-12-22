@@ -66,7 +66,7 @@ const SHELL_TOOLS: Record<string, true> = Object.fromEntries(['bash', 'shell', '
 const NODE_BINS: Record<string, true> = Object.fromEntries(['node', 'node.exe'].map((name) => [name, true as const]));
 const NODE_ALLOWED_EXEC_FLAGS: Record<string, true> = Object.fromEntries(['--no-warnings', '--no-deprecation', '--experimental-vm-modules'].map((name) => [name, true as const]));
 const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OMP_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_SKIP|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT|PATH';
-const UNSAFE_CLI_ENV_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
+const UNSAFE_CLI_ENV_RE = new RegExp(`(?<![\\\\/])\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b(?![\\\\/])`, 'i');
 const PACKET_DIR_PREFIX = 'omp-review-gate-pkt-';
 const DEFAULT_MCP_DENY_SERVERS = ['cloakbrowser', 'agy-powertools_external'];
 const canonicalServerKeyOmp = (name: string) => String(name || '').trim().toLowerCase().replace(/[-_]+/g, '-');
@@ -1111,18 +1111,19 @@ export default function (pi: PiInstance) {
       if (isCurrentBatch) {
         failedReviewSeqs.add(recorded.seq);
       }
-      if (!userCancelled && !recorded.isCli) {
+      if (!userCancelled) {
         const cfg = loadConfig();
-        if (recorded.model) {
+        if (!recorded.isCli && recorded.model) {
           if (isCurrentBatch) failedModelsInBatch.add(recorded.model.toLowerCase());
           const errDetail = extractErrorDetail(obj, statusStr);
-          markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
+          if (cfg.cooldownMinutes > 0) markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
         }
-        const maxRetries = Math.max(1, cfg.models.length - 1);
+        const maxRetries = Math.max(1, getConfigModelsOmp(cfg).length - 1);
         if (isCurrentBatch && blockedOnce && !retriedBatchSeqs.has(recorded.seq) && fallbackRetries < maxRetries) {
           retriedBatchSeqs.add(recorded.seq);
           fallbackRetries += 1;
           blockedOnce = false;
+          pendingFindings = false;
         }
       }
       if (!hasSiblingPending) {
