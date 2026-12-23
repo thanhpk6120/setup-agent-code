@@ -223,6 +223,7 @@ export async function probeBrokerStatus(state) {
         && res.data?.capabilities?.emptyTurnNudge === true
         && res.data?.capabilities?.quotaStderrFailFast === true
         && res.data?.capabilities?.messageStream === true
+        && res.data?.capabilities?.mcpExecuteReadonly === true
       ) {
         return 'healthy';
       }

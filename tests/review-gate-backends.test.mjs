@@ -1637,7 +1637,7 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion 5 and pre-messageStream brokers as outdated and current brokers as healthy', async () => {
+test('probeBrokerStatus marks protocolVersion 5, pre-messageStream, and pre-mcpExecuteReadonly brokers as outdated and current brokers as healthy', async () => {
   let payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1651,6 +1651,8 @@ test('probeBrokerStatus marks protocolVersion 5 and pre-messageStream brokers as
     payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
     assert.equal(await probeBrokerStatus(state), 'outdated');
     payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));

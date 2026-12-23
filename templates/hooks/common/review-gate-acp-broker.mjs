@@ -1308,6 +1308,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             && data?.capabilities?.emptyTurnNudge === true
             && data?.capabilities?.quotaStderrFailFast === true
             && data?.capabilities?.messageStream === true
+            && data?.capabilities?.mcpExecuteReadonly === true
           );
         } catch {
           done(false);
@@ -1423,7 +1424,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true },
+          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
