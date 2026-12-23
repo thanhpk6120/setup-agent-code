@@ -986,6 +986,7 @@ test('antigravity & claude hud: renders live review-gate heartbeat, thinking exc
       outputTokens: 300,
       lastActivity: 'read_file hud.mjs',
       lastThinking: 'Inspecting live bridge and timestamp guards',
+      lastMessage: 'Streaming cross-agent reviewer message',
       thinkingStep: 'step #2',
       status: 'running',
       finishedAt: null,
@@ -1039,6 +1040,7 @@ test('antigravity & claude hud: renders live review-gate heartbeat, thinking exc
     );
     assert.match(agyOut, /🔍 RG neon-xhigh \d+s [♥♡] │ reads:5 │ think:1k │ read_file hud\.mjs/);
     assert.match(agyOut, /💭 \[step #2\] Inspecting live bridge and timestamp guards/);
+    assert.match(agyOut, /💬 Streaming cross-agent reviewer message/);
     assert.doesNotMatch(agyOut, /dead-model|stale-model|expired-model/);
 
     const claudeOut = runHud(
@@ -1048,6 +1050,7 @@ test('antigravity & claude hud: renders live review-gate heartbeat, thinking exc
     );
     assert.match(claudeOut, /🔍 RG opus-4-6 \d+s [♥♡] │ reads:5 │ think:1k │ read_file hud\.mjs/);
     assert.match(claudeOut, /💭 \[step #2\] Inspecting live bridge and timestamp guards/);
+    assert.match(claudeOut, /💬 Streaming cross-agent reviewer message/);
 
     // Finished verdict within 20s renders ✓ RG / ⚠ RG
     const doneNow = Date.now();

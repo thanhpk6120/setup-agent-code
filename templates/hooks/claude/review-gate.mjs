@@ -2625,6 +2625,7 @@ function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoo
     outputTokens: 0,
     lastActivity: 'starting',
     lastThinking: '',
+    lastMessage: '',
     thinkingStep: '',
     status: 'running',
     finishedAt: null,
@@ -3442,6 +3443,7 @@ async function runCliReview(opts) {
         reads: 0,
         lastActivity: `reviewing via ${spec.targetAgent}`,
         lastThinking: '',
+        lastMessage: '',
         thinkingStep: ''
       };
       liveTracker = createLiveStatusTracker({
@@ -3489,6 +3491,7 @@ async function runCliReview(opts) {
             lastProgress.reads = 0;
             lastProgress.lastActivity = `reviewing via ${spec.targetAgent}`;
             lastProgress.lastThinking = '';
+            lastProgress.lastMessage = '';
             lastProgress.thinkingStep = '';
             liveTracker?.update({ status: 'running', backend: activeBackend, ...lastProgress });
           },
@@ -3496,6 +3499,7 @@ async function runCliReview(opts) {
             if (Number.isFinite(evt?.reads)) lastProgress.reads = evt.reads;
             if (typeof evt?.lastActivity === 'string' && evt.lastActivity.trim()) lastProgress.lastActivity = evt.lastActivity.trim();
             if (typeof evt?.lastThinking === 'string') lastProgress.lastThinking = evt.lastThinking;
+            if (typeof evt?.lastMessage === 'string') lastProgress.lastMessage = evt.lastMessage;
             if (typeof evt?.thinkingStep === 'string') lastProgress.thinkingStep = evt.thinkingStep;
             liveTracker?.update({ status: 'running', backend: activeBackend, ...lastProgress });
           }

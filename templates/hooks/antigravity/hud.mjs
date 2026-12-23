@@ -1656,6 +1656,12 @@ function renderReviewGateLiveLines(runs, terminalWidth) {
         const excerpt = rawThink.length > avail ? `${rawThink.slice(0, avail - 3)}...` : rawThink;
         lines.push(`${ANSI.dim}${contPrefix}${ANSI.reset}  ${ANSI.cyan}💭${ANSI.reset} ${ANSI.dim}${stepTag}${excerpt}${ANSI.reset}`);
       }
+      const rawMsg = typeof run.lastMessage === "string" ? run.lastMessage.replace(/[\r\n]+/g, " ").trim() : "";
+      if (rawMsg) {
+        const avail = Math.max(24, maxThinkWidth);
+        const excerpt = rawMsg.length > avail ? `${rawMsg.slice(0, avail - 3)}...` : rawMsg;
+        lines.push(`${ANSI.dim}${contPrefix}${ANSI.reset}  ${ANSI.cyan}💬${ANSI.reset} ${ANSI.dim}${excerpt}${ANSI.reset}`);
+      }
     } else {
       const dur = formatRequestDuration(Math.max(0, (Number(run.finishedAt) || now) - (Number(run.startedAt) || now)));
       const verdict = String(run.verdict || (run.status === "error" ? "Error" : "Done")).replace(/[\r\n]+/g, " ").trim().slice(0, 80);

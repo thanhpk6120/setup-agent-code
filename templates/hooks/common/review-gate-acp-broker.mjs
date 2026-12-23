@@ -1300,6 +1300,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             && data?.capabilities?.noHttpRequestTimeout === true
             && data?.capabilities?.emptyTurnNudge === true
             && data?.capabilities?.quotaStderrFailFast === true
+            && data?.capabilities?.messageStream === true
           );
         } catch {
           done(false);
@@ -1415,7 +1416,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true },
+          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
@@ -1568,6 +1569,7 @@ export async function startBrokerServer({
         const countedReadToolCalls = new Set();
         let lastActivity = `reviewing via ${targetAgent}`;
         let lastThinking = '';
+        let lastMessage = '';
         let thinkingStep = '';
         let lastEmitAt = 0;
         const emitProgress = (force = false) => {
@@ -1575,7 +1577,7 @@ export async function startBrokerServer({
           const now = Date.now();
           if (!force && now - lastEmitAt < 400) return;
           lastEmitAt = now;
-          writeNdjson({ type: 'progress', reads, lastActivity, lastThinking: lastThinking.trim(), thinkingStep });
+          writeNdjson({ type: 'progress', reads, lastActivity, lastThinking: lastThinking.trim(), lastMessage: lastMessage.trim(), thinkingStep });
         };
         const onUpdate = streamProgress ? (update) => {
           if (!update || typeof update !== 'object') return;
@@ -1620,7 +1622,13 @@ export async function startBrokerServer({
             return;
           }
           if (kind === 'agent_message_chunk' || kind === 'message_chunk' || kind === 'text_delta' || kind === 'agent_message' || kind === 'assistant_message') {
-            const changedState = lastActivity !== 'writing review';
+            const hadMessage = Boolean(lastMessage.trim());
+            const chunk = extractTextFromUpdate({ update });
+            if (chunk) {
+              const merged = `${lastMessage}${chunk}`.replace(/\s+/g, ' ');
+              lastMessage = merged.length > 200 ? merged.slice(-200) : merged;
+            }
+            const changedState = lastActivity !== 'writing review' || (!hadMessage && Boolean(lastMessage.trim()));
             lastActivity = 'writing review';
             emitProgress(changedState);
           }

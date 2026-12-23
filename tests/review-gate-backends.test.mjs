@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -460,6 +461,7 @@ rl.on('line', (line) => {
     assert.ok(events.length >= 1, 'Expected at least one progress event');
     assert.ok(events.some((e) => e.reads >= 1 && /read_file hud\.mjs/.test(e.lastActivity || '')), `Got events: ${JSON.stringify(events)}`);
     assert.ok(events.some((e) => /Checking live stream/.test(e.lastThinking || '')), `Expected lastThinking in: ${JSON.stringify(events)}`);
+    assert.ok(events.some((e) => /OK — no issues/.test(e.lastMessage || '')), `Expected lastMessage in: ${JSON.stringify(events)}`);
     assert.ok(events.some((e) => e.lastActivity === 'writing review'), `Expected writing review in: ${JSON.stringify(events)}`);
   } finally {
     await broker.stop();
@@ -691,6 +693,11 @@ test('claude and antigravity review-gate --run succeed via ACP broker without Re
     });
     assert.equal(resOk.status, 0, resOk.stderr);
     assert.match(resOk.stdout || '', /OK — no issues/);
+    const realTmpDir = fs.realpathSync(tmpDir);
+    const liveKey = crypto.createHash('sha1').update(process.platform === 'win32' ? realTmpDir.toLowerCase() : realTmpDir).digest('hex').slice(0, 12);
+    const claudeLive = JSON.parse(fs.readFileSync(path.join(tmpDir, 'tmp', `claude-review-gate-live-${liveKey}.json`), 'utf8'));
+    const claudeLiveRun = Object.values(claudeLive.runs || {}).find((r) => r?.status === 'done' && r?.backend === 'acp');
+    assert.ok(String(claudeLiveRun?.lastMessage || '').length > 0, 'cross-agent ACP stream message is persisted for HUD');
 
     const agyCfgPath = path.join(tmpDir, 'agy-review-gate.json');
     fs.writeFileSync(agyCfgPath, JSON.stringify({
@@ -710,6 +717,9 @@ test('claude and antigravity review-gate --run succeed via ACP broker without Re
     });
     assert.equal(resAgyOk.status, 0, resAgyOk.stderr);
     assert.match(resAgyOk.stdout || '', /OK — no issues/);
+    const agyLive = JSON.parse(fs.readFileSync(path.join(tmpDir, 'tmp', `agy-review-gate-live-${liveKey}.json`), 'utf8'));
+    const agyLiveRun = Object.values(agyLive.runs || {}).find((r) => r?.status === 'done' && r?.backend === 'acp');
+    assert.ok(String(agyLiveRun?.lastMessage || '').length > 0, 'Antigravity cross-agent ACP stream message is persisted for HUD');
 
     const codexCfgPath = path.join(tmpDir, 'codex-review-gate.json');
     fs.writeFileSync(codexCfgPath, JSON.stringify({
@@ -1627,7 +1637,7 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion 5 as outdated and 6 with quotaStderrFailFast as healthy', async () => {
+test('probeBrokerStatus marks protocolVersion 5 and pre-messageStream brokers as outdated and current brokers as healthy', async () => {
   let payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1639,6 +1649,8 @@ test('probeBrokerStatus marks protocolVersion 5 as outdated and 6 with quotaStde
     const state = { port, token: 't' };
     assert.equal(await probeBrokerStatus(state), 'outdated');
     payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));

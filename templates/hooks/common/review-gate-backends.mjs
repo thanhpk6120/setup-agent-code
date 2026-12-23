@@ -222,6 +222,7 @@ export async function probeBrokerStatus(state) {
         && res.data?.capabilities?.noHttpRequestTimeout === true
         && res.data?.capabilities?.emptyTurnNudge === true
         && res.data?.capabilities?.quotaStderrFailFast === true
+        && res.data?.capabilities?.messageStream === true
       ) {
         return 'healthy';
       }
