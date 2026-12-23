@@ -2190,3 +2190,23 @@ test('AcpStdioClient fails fast on stderr 429/RESOURCE_EXHAUSTED without waiting
     longClient.close();
   }
 });
+
+test('isWritePermissionRequest allows explicit call_mcp_tool read-only calls with kind=execute and blocks write/delete/fromTitle bypasses', () => {
+  const mcpPolicy = { mode: 'readonly', allowServers: [], denyServers: ['cloakbrowser', 'agy-powertools_external'] };
+
+  // Allowed explicit read-only MCP calls even when agy acp tags kind="execute"
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool proc_search', rawInput: { ServerName: 'process-tool', ToolName: 'proc_search' } } }, mcpPolicy), false);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool memorix_search', rawInput: { ServerName: 'memorix', ToolName: 'memorix_search' } } }, mcpPolicy), false);
+
+  // Blocked write/denied MCP calls and non-MCP execute calls
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', kind: 'execute', rawInput: { ServerName: 'memorix', ToolName: 'memorix_store' } } }, mcpPolicy), true);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'call_mcp_tool', kind: 'execute', rawInput: { ServerName: 'cloakbrowser', ToolName: 'get_text' } } }, mcpPolicy), true);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'run_command', kind: 'execute', rawInput: { CommandLine: 'ls' } } }, mcpPolicy), true);
+
+  // Blocked mutating kinds even with MCP-like names or keepAllServers=true
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'cache:status', kind: 'delete' } }, mcpPolicy), true);
+  assert.equal(isWritePermissionRequest({ toolCall: { name: 'list_resources', kind: 'edit' } }, { ...mcpPolicy, keepAllServers: true }), true);
+
+  // Blocked free-text title with kind="execute" matching VALID_COLON_MCP_RE
+  assert.equal(isWritePermissionRequest({ toolCall: { title: 'git:diff && rm -rf /', kind: 'execute' } }, mcpPolicy), true);
+});

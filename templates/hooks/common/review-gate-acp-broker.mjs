@@ -273,14 +273,17 @@ const DEFAULT_DENY_MCP_CANON = new Set([...DEFAULT_DENY_MCP_SERVERS].map(canonic
 
 export function isWritePermissionRequest(req, mcpPolicy = null) {
   const kind = extractToolKind(req);
-  if (kind) {
-    if (['edit', 'delete', 'move', 'execute', 'write', 'terminal', 'shell', 'fetch'].includes(kind)) {
-      return true;
-    }
+  if (kind && ['edit', 'delete', 'move', 'write', 'terminal', 'shell', 'fetch'].includes(kind)) {
+    return true;
   }
 
   const { name, fromTitle } = extractToolInfo(req);
   if (!name) return true; // Fail-closed when tool cannot be identified
+
+  // Only allow explicit tool names (not free-text titles) to bypass kind="execute" into MCP policy checks.
+  if (kind === 'execute' && fromTitle) {
+    return true;
+  }
 
   const lower = name.toLowerCase();
   const titleHead = fromTitle ? ((lower.split(/\s+/)[0] || '').replace(/:+$/, '')) : lower;
@@ -327,6 +330,10 @@ export function isWritePermissionRequest(req, mcpPolicy = null) {
     if (WRITE_OR_EXEC_TOOL_RE.test(resolvedTool)) return true;
     const strippedTool = resolvedTool.replace(/^(?:jira|confluence|memorix)_/, '');
     if (READONLY_MCP_VERB_RE.test(resolvedTool) || READONLY_MCP_VERB_RE.test(strippedTool) || READONLY_MCP_SUFFIX_RE.test(resolvedTool)) return false;
+    return true;
+  }
+
+  if (kind === 'execute') {
     return true;
   }
 
