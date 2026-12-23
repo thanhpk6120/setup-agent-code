@@ -89,11 +89,11 @@ export function trash(target, dryRun = false) {
       windowsHide: true
     });
     if (r.status !== 0) {
-      log.warn(`Khong chuyen duoc vao Recycle Bin: ${target} (${(r.stderr || '').trim()})`);
-      return false;
+      log.warn(`Khong chuyen duoc vao Recycle Bin: ${target} (${(r.stderr || '').trim()}); dung thu muc ~/.Trash`);
+    } else {
+      log.debug(`trash: ${target}`);
+      return true;
     }
-    log.debug(`trash: ${target}`);
-    return true;
   }
   const trashDir = path.join(os.homedir(), '.Trash');
   ensureDir(trashDir);
@@ -103,7 +103,10 @@ export function trash(target, dryRun = false) {
     log.debug(`trash: ${target} -> ${dest}`);
     return true;
   } catch (err) {
-    if (err?.code !== 'EXDEV') throw err;
+    if (err?.code !== 'EXDEV') {
+      log.warn(`Khong chuyen duoc vao Trash: ${target} (${err?.message || err})`);
+      return false;
+    }
     for (const [cmd, args] of [['gio', ['trash', '--', target]], ['trash-put', ['--', target]]]) {
       const r = spawnSync(cmd, args, { encoding: 'utf8' });
       if (r.status === 0) {

@@ -955,6 +955,18 @@
           "dest": "<dir>/hooks/memorix-gate.mjs",
           "register": {
             "file": "<dir>/hooks.json",
+            "event": "PreCompact",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event pre-compact",
+            "timeout": 5
+          }
+        },
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/codex/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
             "event": "UserPromptSubmit",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event start",
@@ -1190,9 +1202,26 @@
           "dest": "<dir>/local-plugins/review-gate.js",
           "patch": "<profile>/cordis.patch.yml",
           "comment": "Review Gate DSH plugin: reviewer doc lap read-only khi luot co file thay doi."
+        },
+        {
+          "id": "memorix-gate",
+          "label": "Memorix Gate (tu dong luu checkpoint truoc compact va recall sau compact)",
+          "template": "dsh/local-plugins/memorix-gate.js",
+          "dest": "<dir>/local-plugins/memorix-gate.js",
+          "patch": "<profile>/cordis.patch.yml",
+          "whenMcp": "memorix",
+          "cleanup": [
+            "<dir>/hooks/memorix-recall.mjs"
+          ],
+          "comment": "Memorix Gate DSH plugin: checkpoint truoc compact, recall sau compact/context-gap."
         }
       ],
       "hooks": [
+        {
+          "whenMcp": "memorix",
+          "template": "hooks/common/memorix-recall.mjs",
+          "dest": "<dir>/hooks/memorix-recall.mjs"
+        },
         {
           "template": "hooks/common/review-gate-accel.mjs",
           "dest": "<dir>/hooks/review-gate-accel.mjs"

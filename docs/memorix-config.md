@@ -73,12 +73,12 @@ Memorix đặt `DEFAULT_FORMATION_TIMEOUT_MS = 12000` (12 giây) và yêu cầu 
 
 ## 3. Cơ chế Event-Driven Auto-Recall (`memorix-gate` + `memorix-recall.mjs`)
 
-Để **không làm chậm các lượt chat bình thường** nhưng **luôn chắc chắn nạp đủ memory khi cần**, các agent có hook (Antigravity CLI, Claude Code, Codex CLI, OpenCode, OMP) dùng chung module `memorix-recall.mjs`:
+Để **không làm chậm các lượt chat bình thường** nhưng **luôn chắc chắn nạp đủ memory khi cần**, các agent có hook (Antigravity CLI, Claude Code, Codex CLI, OpenCode, OMP, DSH) dùng chung module `memorix-recall.mjs`:
 
 1. **0ms overhead ở lượt chat bình thường:** Khi session đã có ngữ cảnh và không xảy ra compaction hay câu hỏi thiếu context, hook trả `{}` ngay mà không mở DB hay gọi MCP.
 2. **Chỉ tự động nạp ở đúng 3 thời điểm quan trọng:**
    - **Đầu session mới (`session-start`):** Tự nạp top ký ức khớp từ khóa prompt + ký ức gần nhất của dự án (bỏ qua lời chào ngắn kiểu `hi`/`ok` để vẫn nạp ở lượt hỏi thật kế tiếp).
-   - **Ngay sau compaction (`post-compact`):** Tự phát hiện bước `CHECKPOINT` (Antigravity), `compact_boundary` / `SessionStart[compact]` (Claude Code), `compacted` (Codex), `compaction` (OpenCode), `session_compact` (OMP) và bơm lại bộ nhớ ngay lập tức.
+   - **Ngay sau compaction (`post-compact`):** Tự phát hiện bước `CHECKPOINT` (Antigravity), `compact_boundary` / `SessionStart[compact]` (Claude Code), `compacted` (Codex), `compaction` (OpenCode), `session_compact` (OMP), `compaction/start` → `compaction/end` (DSH) và bơm lại bộ nhớ ngay lập tức. DSH dùng local Cordis plugin `memorix-gate.js` (nạp qua `~/.dsh/profiles/web/cordis.patch.yml`) thay cho hook JSON kiểu CLI.
    - **Khi phát hiện thiếu context / hỏi quá khứ (`context-gap`):** Tự kích hoạt khi người dùng nhắc `compact xong`, `quên`, `thiếu context`, `lần trước`, `tiếp tục task`, `vì sao trước đây`...
 3. **Siêu nhanh & Fail-open tuyệt đối (~50–100ms):**
    - Đọc trực tiếp `~/.memorix/data/memorix.db` ở chế độ **`readOnly: true` (`PRAGMA busy_timeout = 300`)** bằng `node:sqlite` built-in -> không chờ `serve-http`, không đụng lock ghi, không bị cắt sạch bởi giới hạn 180 token của `memorix_project_context`.

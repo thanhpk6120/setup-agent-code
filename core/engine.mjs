@@ -511,7 +511,34 @@ const PHASE_IMPL = {
     for (const cfg of c.agent.configs || []) {
       const dest = M.resolveToken(cfg.dest, c.tokens);
       // Optional config: only written when the MCP server it belongs to is selected.
-      if (cfg.whenMcp && (!ctx.selectedMcp.has(cfg.whenMcp) || ctx.blockedMcp.has(cfg.whenMcp))) continue;
+      if (cfg.whenMcp && (!ctx.selectedMcp.has(cfg.whenMcp) || ctx.blockedMcp.has(cfg.whenMcp))) {
+        if (cfg.layerMerge && U.exists(dest) && (cfg.managedInserts || []).length) {
+          let next = U.readText(dest);
+          let removedAny = false;
+          for (const insertId of cfg.managedInserts || []) {
+            const stripped = stripYamlInsertEntry(next, insertId);
+            if (stripped.removed) {
+              next = stripped.text;
+              removedAny = true;
+            }
+          }
+          if (removedAny) {
+            const hasYamlContent = next.split(/\r?\n/).some((line) => {
+              const trimmed = line.trim();
+              return trimmed && !trimmed.startsWith('#');
+            });
+            if (!hasYamlContent) {
+              if (!U.trash(dest, false) && U.exists(dest)) {
+                U.log.warn(`Khong xoa duoc ${dest} sau khi go ${cfg.managedInserts.join(', ')}`);
+              }
+            } else {
+              U.backupFile(dest);
+              U.writeFileAtomic(dest, next);
+            }
+          }
+        }
+        continue;
+      }
       const rendered = R.renderTemplate(ROOT, cfg.template, vars, { json: cfg.kind === 'json' });
       if (cfg.kind === 'json') {
         let obj;
@@ -795,6 +822,12 @@ const PHASE_IMPL = {
       await ensurePlugin(c, plugin);
     }
     for (const localPlugin of c.agent.localPlugins || []) {
+      const selected = !localPlugin.whenMcp
+        || (ctx.selectedMcp.has(localPlugin.whenMcp) && !ctx.blockedMcp.has(localPlugin.whenMcp));
+      if (!selected) {
+        removeLocalPlugin(c, localPlugin);
+        continue;
+      }
       await ensureLocalPlugin(c, localPlugin);
     }
     await ensureAgentNpmDeps(c);
@@ -1952,13 +1985,157 @@ async function ensurePlugin(c, plugin) {
   c.rows.push(row);
 }
 
+function stripYamlInsertEntry(text, id) {
+  const lines = String(text || '').match(/[^\r\n]*(?:\r\n|\n|\r|$)/g) || [];
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const bodyOf = (line) => line.replace(/\r\n$|\n$|\r$/, '');
+  const escaped = String(id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const insertRe = /^(\s*)- insert:\s*(?:#.*)?$/;
+  const itemRe = new RegExp(`^\\s*-\\s+id:\\s*["']?${escaped}["']?\\s*(?:#.*)?$`);
+  const blockScalarRe = /^\s*(?:-\s+|[^#\n]+:\s*)[|>][-+\d]*\s*(?:#.*)?$/;
+  const indentOf = (line) => (line.match(/^\s*/) || [''])[0].length;
+  const out = [];
+  let removed = false;
+  let insertIndent = null;
+  let itemIndent = null;
+  let scalarIndent = null;
+  let insertHeaderIndex = -1;
+  let insertHasContent = false;
+  const finalizeInsert = () => {
+    if (insertHeaderIndex >= 0 && !insertHasContent) out.splice(insertHeaderIndex, 1);
+    insertHeaderIndex = -1;
+    insertHasContent = false;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const body = bodyOf(raw);
+    const trimmed = body.trim();
+    const indent = indentOf(body);
+    if (scalarIndent !== null) {
+      if (!trimmed || indent > scalarIndent) {
+        out.push(raw);
+        continue;
+      }
+      scalarIndent = null;
+    }
+    if (trimmed.startsWith('#')) {
+      out.push(raw);
+      continue;
+    }
+    if (insertIndent !== null && trimmed && indent <= insertIndent) {
+      finalizeInsert();
+      insertIndent = null;
+      itemIndent = null;
+    }
+    if (insertIndent === null) {
+      const ins = body.match(insertRe);
+      if (ins) {
+        insertIndent = ins[1].length;
+        itemIndent = null;
+        insertHeaderIndex = out.length;
+        insertHasContent = false;
+      } else if (blockScalarRe.test(body)) {
+        scalarIndent = indent;
+      }
+      out.push(raw);
+      continue;
+    }
+    const dash = body.match(/^(\s*)-(?:\s|$)/);
+    if (dash) {
+      if (itemIndent === null) itemIndent = dash[1].length;
+      if (dash[1].length === itemIndent && itemRe.test(body)) {
+        removed = true;
+        while (out.length > insertHeaderIndex + 1) {
+          const prevBody = bodyOf(out[out.length - 1]);
+          const prevTrim = prevBody.trim();
+          if (!prevTrim) {
+            out.pop();
+            continue;
+          }
+          if (prevTrim.startsWith('#') && indentOf(prevBody) <= itemIndent) {
+            out.pop();
+            continue;
+          }
+          break;
+        }
+        while (i + 1 < lines.length) {
+          const nextBody = bodyOf(lines[i + 1]);
+          if (!nextBody.trim()) {
+            let j = i + 2;
+            while (j < lines.length && !bodyOf(lines[j]).trim()) j++;
+            if (j < lines.length && indentOf(bodyOf(lines[j])) > itemIndent) {
+              i += 1;
+              continue;
+            }
+            break;
+          }
+          if (indentOf(nextBody) <= itemIndent) break;
+          i += 1;
+        }
+        continue;
+      }
+    }
+    if (blockScalarRe.test(body)) scalarIndent = indent;
+    if (trimmed) insertHasContent = true;
+    out.push(raw);
+  }
+  finalizeInsert();
+  return { text: out.join(''), removed };
+}
+
+function removeLocalPlugin(c, lp) {
+  const rowId = `plugin:${lp.id}`;
+  if (ctx.mode === 'dry-run') {
+    U.log.info(`[dry-run] se go ${lp.id}`);
+    c.rows.push(V.result(rowId, 'SKIP', 'dry-run'));
+    return;
+  }
+  const patch = M.resolveToken(lp.patch, c.tokens);
+  const targets = [patch];
+  if (U.isWin && c.agent.id === 'dsh') {
+    const desktopPatch = path.join(process.env.APPDATA || '', 'dsh-desktop', 'harness', 'profiles', 'web', 'cordis.patch.yml');
+    if (path.resolve(desktopPatch).toLowerCase() !== path.resolve(patch).toLowerCase()) targets.push(desktopPatch);
+  }
+  let changed = false;
+  const failed = [];
+  for (const file of targets) {
+    if (!U.exists(file)) continue;
+    const stripped = stripYamlInsertEntry(U.readText(file), lp.id);
+    if (!stripped.removed) continue;
+    U.backupFile(file);
+    U.writeFileAtomic(file, stripped.text);
+    changed = true;
+  }
+  for (const rel of [lp.dest, ...(lp.cleanup || [])]) {
+    const file = M.resolveToken(rel, c.tokens);
+    if (!file || !U.exists(file)) continue;
+    if (!U.trash(file, false) && U.exists(file)) {
+      failed.push(file);
+      U.log.warn(`${lp.id}: khong go duoc ${file} (van con tren dia)`);
+    } else {
+      changed = true;
+      U.log.ok(`${lp.id}: da go ${file}`);
+    }
+  }
+  if (failed.length) {
+    const detail = `khong go duoc: ${failed.join(', ')}`;
+    U.log.error(`${lp.id}: ${detail}`);
+    c.rows.push(V.result(rowId, 'WARN', detail));
+  } else if (changed) {
+    U.log.ok(`${lp.id}: da go vi bo chon ${lp.whenMcp}`);
+    c.rows.push(V.result(rowId, 'PASS', `da go vi bo chon ${lp.whenMcp}`));
+  } else {
+    U.log.skip(`${lp.id}: khong co de go`);
+    c.rows.push(V.result(rowId, 'PASS', 'khong co de go'));
+  }
+}
+
 /**
  * Local DSH plugins are a single .js file plus an `- insert:` entry in the
  * profile patch layer. They are not npm bundles, so nothing to install; we copy
  * the file and append the entry once (idempotent by plugin id).
  */
-async function ensureLocalPlugin(c, lp) {
-  const dest = M.resolveToken(lp.dest, c.tokens);
+async function ensureLocalPlugin(c, lp) {  const dest = M.resolveToken(lp.dest, c.tokens);
   const patch = M.resolveToken(lp.patch, c.tokens);
   const rowId = `plugin:${lp.id}`;
   const content = R.renderTemplate(ROOT, lp.template, buildVars(c));
@@ -1973,7 +2150,7 @@ async function ensureLocalPlugin(c, lp) {
     const desktopPatch = path.join(desktopProfileDir, 'cordis.patch.yml');
     if (U.exists(desktopPatch) && path.resolve(desktopPatch).toLowerCase() !== path.resolve(patch).toLowerCase()) {
       const dText = U.readText(desktopPatch);
-      if (!dText.includes(`- id: ${lp.id}`)) {
+      if (!stripYamlInsertEntry(dText, lp.id).removed) {
         const marker = '# dsh-desktop legacy presets begin';
         const mIdx = dText.indexOf(marker);
         const insertBlock = `\n${banner}- insert:\n  - id: ${lp.id}\n    name: "${url}"\n`;
@@ -1993,7 +2170,7 @@ async function ensureLocalPlugin(c, lp) {
     return;
   }
   const text = U.readText(patch);
-  if (text.includes(`- id: ${lp.id}`)) {
+  if (stripYamlInsertEntry(text, lp.id).removed) {
     U.log.skip(`${lp.id}: da dang ky trong patch`);
     c.rows.push(V.result(rowId, 'PASS', 'da dang ky'));
     return;

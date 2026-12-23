@@ -24,6 +24,26 @@ function tempHome() {
   return fs.mkdtempSync(path.join(TMP_ROOT, 'sac-test-'));
 }
 
+function hasEmptyInsertBlock(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(/^(\s*)- insert:\s*(?:#.*)?$/);
+    if (!match) continue;
+    const headerIndent = match[1].length;
+    let hasItem = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const trimmed = lines[j].trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const indent = (lines[j].match(/^\s*/) || [''])[0].length;
+      if (indent <= headerIndent) break;
+      hasItem = true;
+      break;
+    }
+    if (!hasItem) return true;
+  }
+  return false;
+}
+
 function runEngine(args, home) {
   const temp = path.join(home, 'temp');
   fs.mkdirSync(temp, { recursive: true });
@@ -1062,14 +1082,69 @@ test('dsh install never overwrites existing credentials', () => {
 
 test('dsh install writes the home-level memorix patch only when memorix is selected', () => {
   const withMemorix = tempHome();
+  const cliWeb = path.join(withMemorix, '.dsh', 'profiles', 'web');
+  fs.mkdirSync(cliWeb, { recursive: true });
+  const desktopPatch = U.isWin
+    ? path.join(withMemorix, 'AppData', 'Roaming', 'dsh-desktop', 'harness', 'profiles', 'web', 'cordis.patch.yml')
+    : '';
+  if (desktopPatch) {
+    fs.mkdirSync(path.dirname(desktopPatch), { recursive: true });
+    const legacyDesktop = [
+      '# dsh-desktop legacy presets begin',
+      '- insert:',
+      '    - id: preset-architect',
+      '      config:',
+      '        description: |',
+      '          - id: memorix-gate',
+      '          scalar line kept verbatim',
+      '# dsh-desktop legacy presets end',
+      ''
+    ].join('\r\n');
+    fs.writeFileSync(desktopPatch, `- id: ui-theme\n  config:\n    fontSize: 14\n${legacyDesktop}`);
+  }
   runEngine(['--target', 'dsh', '--yes', '--skip-install', '--memorix'], withMemorix);
   const homePatch = path.join(withMemorix, '.dsh', 'cordis.patch.yml');
   assert.ok(fs.existsSync(homePatch), 'home patch is written when memorix is on');
   assert.ok(fs.readFileSync(homePatch, 'utf8').includes('memory-memorix'));
+  assert.ok(fs.existsSync(path.join(withMemorix, '.dsh', 'hooks', 'memorix-recall.mjs')), 'DSH shared memorix-recall hook is installed');
+  assert.ok(fs.existsSync(path.join(withMemorix, '.dsh', 'local-plugins', 'memorix-gate.js')), 'DSH memorix-gate plugin is installed');
+  const webPatch = fs.readFileSync(path.join(withMemorix, '.dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+  assert.equal(webPatch.split('- id: memorix-gate').length - 1, 1, 'memorix-gate plugin is registered exactly once');
+  assert.ok(webPatch.includes('local-plugins/memorix-gate.js'), 'memorix-gate plugin URL points to the installed plugin');
+  if (desktopPatch) {
+    const deskInstalled = fs.readFileSync(desktopPatch, 'utf8');
+    const installedLegacyIdx = deskInstalled.indexOf('# dsh-desktop legacy presets begin');
+    const installedBase = installedLegacyIdx === -1 ? deskInstalled : deskInstalled.slice(0, installedLegacyIdx);
+    assert.ok(installedBase.includes('- id: memorix-gate'), 'memorix-gate plugin is synced to the desktop web profile');
+    assert.ok(installedBase.includes('local-plugins/memorix-gate.js'), 'desktop registration points to the installed plugin');
+    assert.ok(installedBase.split('- id: memorix-gate').length - 1 === 1, 'desktop registration is added exactly once despite legacy scalar text');
+  }
 
   const without = tempHome();
   runEngine(['--target', 'dsh', '--yes', '--skip-install', '--no-memorix'], without);
   assert.ok(!fs.existsSync(path.join(without, '.dsh', 'cordis.patch.yml')), 'home patch is not written without memorix');
+  assert.ok(!fs.existsSync(path.join(without, '.dsh', 'local-plugins', 'memorix-gate.js')), 'memorix-gate plugin is not installed without memorix');
+  assert.ok(!fs.readFileSync(path.join(without, '.dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8').includes('- id: memorix-gate'), 'memorix-gate plugin is not registered without memorix');
+
+  const off = runEngine(['--target', 'dsh', '--yes', '--skip-install', '--no-memorix'], withMemorix);
+  assert.equal(off.status, 0, off.stderr);
+  assert.ok(!fs.existsSync(path.join(withMemorix, '.dsh', 'local-plugins', 'memorix-gate.js')), 'memorix-gate plugin file is removed when memorix is disabled');
+  assert.ok(!fs.existsSync(path.join(withMemorix, '.dsh', 'hooks', 'memorix-recall.mjs')), 'memorix-recall hook file is removed when memorix is disabled');
+  assert.ok(!fs.existsSync(homePatch), 'home patch is removed when memorix is disabled and no other entries remain');
+  const webAfter = fs.readFileSync(path.join(withMemorix, '.dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8');
+  assert.ok(!webAfter.includes('- id: memorix-gate'), 'memorix-gate registration is removed from the CLI patch');
+  assert.equal(hasEmptyInsertBlock(webAfter), false, 'empty insert block is removed from the CLI patch');
+  if (desktopPatch) {
+    const deskAfter = fs.readFileSync(desktopPatch, 'utf8');
+    const legacyIdx = deskAfter.indexOf('# dsh-desktop legacy presets begin');
+    const deskBase = legacyIdx === -1 ? deskAfter : deskAfter.slice(0, legacyIdx);
+    const deskLegacy = legacyIdx === -1 ? '' : deskAfter.slice(legacyIdx);
+    assert.ok(!deskBase.includes('- id: memorix-gate'), 'memorix-gate registration is removed from the desktop patch');
+    assert.ok(deskBase.includes('- id: ui-theme'), 'unrelated desktop patch entries survive removal');
+    assert.equal(hasEmptyInsertBlock(deskBase), false, 'empty insert block is removed from the desktop patch');
+    assert.ok(deskLegacy.includes('          - id: memorix-gate\r\n'), 'block scalar content that looks like the plugin id is preserved');
+    assert.ok(deskLegacy.includes('          scalar line kept verbatim\r\n'), 'legacy block scalar bytes and CRLF survive removal');
+  }
 });
 
 test('mergeYamlLayer lets an existing entry win unless the template owns it', () => {
@@ -1850,6 +1925,10 @@ test('engine preserves existing non-empty MCP secrets across agents and strips l
   assert.ok(
     (codexHooksJson.SessionStart || []).some((g) => (g.hooks || []).some((h) => /memorix-gate\.mjs.*\-\-event compact/.test(h.command || ''))),
     'Codex SessionStart compact hook must be registered for memorix'
+  );
+  assert.ok(
+    (codexHooksJson.PreCompact || []).some((g) => (g.hooks || []).some((h) => /memorix-gate\.mjs.*\-\-event pre-compact/.test(h.command || ''))),
+    'Codex PreCompact hook must be registered for memorix'
   );
   const claudeHooksJson = JSON.parse(fs.readFileSync(path.join(home, '.claude', 'settings.json'), 'utf8')).hooks;
   assert.ok(
