@@ -2605,6 +2605,201 @@ export function clearModelCooldown(runner = 'default', model = '*', { now = Date
   return true;
 }
 
+function getReviewGateCacheDir() {
+  return process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+    : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate');
+}
+
+function safeRunnerName(runner) {
+  return String(runner || 'default').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_') || 'default';
+}
+
+export function getWarmSessionPath(runner = 'default') {
+  const override = (process.env.REVIEW_GATE_WARM_SESSION_FILE || '').trim();
+  if (override) return path.resolve(override);
+  return path.join(getReviewGateCacheDir(), `model-sessions-${safeRunnerName(runner)}.json`);
+}
+
+export function buildWarmSessionKey({ cwd = process.cwd(), parentSessionId = '', model = '', effort = '', agentName = '' } = {}) {
+  const root = path.resolve(String(cwd || process.cwd()));
+  const normRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+  const parent = String(parentSessionId || '').trim() || 'warm-default';
+  return crypto.createHash('sha1').update(JSON.stringify({
+    cwd: normRoot,
+    parent,
+    model: String(model || '').trim().toLowerCase(),
+    effort: String(effort || '').trim().toLowerCase(),
+    agentName: String(agentName || '').trim().toLowerCase()
+  })).digest('hex');
+}
+
+export function readWarmSessions(runner = 'default', { now = Date.now(), idleTimeoutMinutes = 20, sessionPath = '' } = {}) {
+  const filePath = sessionPath || getWarmSessionPath(runner);
+  const idleMs = Math.max(1, Number(idleTimeoutMinutes) || 20) * 60_000;
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const map = parsed?.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions) ? parsed.sessions : {};
+    const active = {};
+    for (const [key, entry] of Object.entries(map)) {
+      if (!entry || typeof entry !== 'object' || typeof entry.sessionId !== 'string' || !entry.sessionId.trim()) continue;
+      const updatedAt = Number(entry.updatedAt);
+      if (!Number.isFinite(updatedAt) || now - updatedAt > idleMs) continue;
+      active[key] = {
+        sessionId: entry.sessionId.trim(),
+        model: typeof entry.model === 'string' ? entry.model : '',
+        effort: typeof entry.effort === 'string' ? entry.effort : '',
+        updatedAt
+      };
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+export function getWarmSession(runner = 'default', key = '', opts = {}) {
+  if (!key) return null;
+  const map = readWarmSessions(runner, opts);
+  const entry = map[key];
+  return entry?.sessionId ? entry : null;
+}
+
+export function saveWarmSession(runner = 'default', key = '', { sessionId = '', model = '', effort = '', idleTimeoutMinutes = 20, now = Date.now(), sessionPath = '' } = {}) {
+  const sid = String(sessionId || '').trim();
+  if (!key || !sid || !/^[A-Za-z0-9._:-]{4,200}$/.test(sid)) return null;
+  const filePath = sessionPath || getWarmSessionPath(runner);
+  const current = readWarmSessions(runner, { now, idleTimeoutMinutes, sessionPath: filePath });
+  current[key] = { sessionId: sid, model: String(model || ''), effort: String(effort || ''), updatedAt: now };
+  const keys = Object.keys(current);
+  const maxEntries = 64;
+  if (keys.length > maxEntries) {
+    keys.sort((a, b) => (current[a].updatedAt || 0) - (current[b].updatedAt || 0));
+    for (const oldKey of keys.slice(0, keys.length - maxEntries)) delete current[oldKey];
+  }
+  writeModelCooldownsAtomic(filePath, { version: 1, runner: safeRunnerName(runner), sessions: current });
+  return current[key];
+}
+
+export function clearWarmSession(runner = 'default', key = '', { now = Date.now(), sessionPath = '' } = {}) {
+  const filePath = sessionPath || getWarmSessionPath(runner);
+  const current = readWarmSessions(runner, { now, sessionPath: filePath });
+  if (!key || !(key in current)) return false;
+  delete current[key];
+  writeModelCooldownsAtomic(filePath, { version: 1, runner: safeRunnerName(runner), sessions: current });
+  return true;
+}
+
+export function getWatchdogDiagnosticsPath(runner = 'default') {
+  const override = (process.env.REVIEW_GATE_WATCHDOG_FILE || '').trim();
+  if (override) return path.resolve(override);
+  return path.join(getReviewGateCacheDir(), `watchdog-${safeRunnerName(runner)}.json`);
+}
+
+export function writeWatchdogDiagnostic(runner = 'default', diagnosis = {}, { diagnosticPath = '' } = {}) {
+  const filePath = diagnosticPath || getWatchdogDiagnosticsPath(runner);
+  const event = {
+    ts: new Date().toISOString(),
+    runner: safeRunnerName(runner),
+    reason: String(diagnosis.reason || 'stalled').slice(0, 120),
+    pid: Number.isFinite(Number(diagnosis.pid)) ? Number(diagnosis.pid) : 0,
+    model: String(diagnosis.model || '').slice(0, 200),
+    backend: String(diagnosis.backend || '').slice(0, 40),
+    stalledAfterMs: Number.isFinite(Number(diagnosis.stalledAfterMs)) ? Number(diagnosis.stalledAfterMs) : 0,
+    timeoutMs: Number.isFinite(Number(diagnosis.timeoutMs)) ? Number(diagnosis.timeoutMs) : 0,
+    elapsedMs: Number.isFinite(Number(diagnosis.elapsedMs)) ? Number(diagnosis.elapsedMs) : 0,
+    lastActivity: String(diagnosis.lastActivity || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+    stderrTail: String(diagnosis.stderrTail || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+    action: String(diagnosis.action || 'killed').slice(0, 80)
+  };
+  try {
+    let prev = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed)) prev = parsed;
+      else if (Array.isArray(parsed?.events)) prev = parsed.events;
+    } catch { /* new diagnostics */ }
+    const events = [...prev, event].slice(-20);
+    writeModelCooldownsAtomic(filePath, { version: 1, runner: safeRunnerName(runner), updatedAt: new Date().toISOString(), events });
+  } catch { /* diagnostics are best-effort */ }
+  return event;
+}
+
+export function recordWatchdogTimeout(runner, diagnosis = {}, { quiet = false } = {}) {
+  const event = writeWatchdogDiagnostic(runner, diagnosis);
+  if (!quiet) {
+    const target = event.pid > 0 ? ` pid=${event.pid}` : '';
+    const backend = event.backend ? ` backend=${event.backend}` : '';
+    process.stderr.write(`[Review Gate] Watchdog: ${event.runner} review stalled for ${event.stalledAfterMs || '?'}ms${backend}${target} (model=${event.model || 'inherit'}); killed and diagnosed (${event.reason})\n`);
+  }
+  return event;
+}
+
+export function createReviewWatchdog({
+  runner = 'default',
+  pid = 0,
+  model = '',
+  backend = '',
+  stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
+  timeoutMs = 0,
+  kill = null,
+  onTimeout = null,
+  diagnosticPath = '',
+  quiet = false,
+  now = Date.now
+} = {}) {
+  const startedAt = now();
+  let lastActivityAt = startedAt;
+  let lastActivity = '';
+  let timer = null;
+  let stopped = false;
+  let fired = false;
+  const ms = Number(stallTimeoutMs) > 0 ? Number(stallTimeoutMs) : 0;
+  const arm = () => {
+    if (stopped || ms <= 0) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (stopped || fired) return;
+      fired = true;
+      stopped = true;
+      timer = null;
+      const diagnosis = {
+        reason: 'stalled_no_progress',
+        pid,
+        model,
+        backend,
+        stalledAfterMs: ms,
+        timeoutMs,
+        elapsedMs: now() - startedAt,
+        lastActivity,
+        action: 'killed'
+      };
+      try { if (typeof kill === 'function') kill(); } catch { /* ignore */ }
+      recordWatchdogTimeout(runner, diagnosis, { quiet });
+      try { if (typeof onTimeout === 'function') onTimeout(diagnosis); } catch { /* ignore */ }
+    }, ms);
+    timer.unref?.();
+  };
+  arm();
+  return {
+    touch(meta = '') {
+      if (stopped) return;
+      lastActivityAt = now();
+      if (meta && typeof meta === 'string') lastActivity = meta.slice(0, 300);
+      arm();
+    },
+    setActivity(meta = '') { this.touch(meta); },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      timer = null;
+    },
+    get fired() { return fired; },
+    get lastActivityAt() { return lastActivityAt; }
+  };
+}
+
 export function classifyModelFailure(result) {
   if (!result || typeof result !== 'object') {
     return { shouldCooldown: false, shouldFallback: true, reason: 'error', detail: 'missing result' };

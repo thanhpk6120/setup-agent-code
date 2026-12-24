@@ -143,6 +143,62 @@ const READONLY_AGENT_TYPES = new Set([
 const READONLY_DENY_REASON = '[Review Gate Read-Only] Advisor/Independent Reviewer (CHỈ ĐỌC) chỉ được phép đọc file (`read`/`find`/`grep`/`glob`/`ast_grep`) hoặc gọi MCP tool chỉ đọc (khi được bật); TUYỆT ĐỐI KHÔNG sửa/tạo/xóa file, chạy `bash`/`eval`/`ast_edit`, gọi MCP ghi/trình duyệt hay tạo subagent.';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
+const KNOWN_AGENT_NAMES: Record<string, true> = {
+  antigravity: true, claude: true, codex: true, omp: true, dsh: true, opencode: true
+};
+const AGENT_ALIASES: Record<string, string> = {
+  agy: 'antigravity',
+  'antigravity-cli': 'antigravity',
+  'claude-code': 'claude',
+  'codex-cli': 'codex'
+};
+const MODEL_EFFORT_SUFFIXES: Record<string, true> = {
+  low: true, medium: true, high: true, xhigh: true, max: true
+};
+function normalizeAgentName(raw: string): string {
+  const s = String(raw || '').trim().toLowerCase();
+  return AGENT_ALIASES[s] || s;
+}
+function splitModelEffort(rawModel: string, opts: { allowDash?: boolean; allowHash?: boolean } = {}): { model: string; effort: string } {
+  const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!raw) return { model: '', effort: '' };
+  const seps = [':'];
+  if (opts.allowHash !== false) seps.push('#');
+  if (opts.allowDash !== false) seps.push('-');
+  for (const sep of seps) {
+    const m = raw.match(new RegExp(`^(.*?)${sep}(low|medium|high|xhigh|max)$`, 'i'));
+    if (!m || !m[1]) continue;
+    const effort = m[2].toLowerCase();
+    if (MODEL_EFFORT_SUFFIXES[effort]) return { model: m[1], effort };
+  }
+  return { model: raw, effort: '' };
+}
+// Keep sync with review-gate-backends.mjs normalizeModelKey (same-agent default: omp).
+function normalizeModelKey(rawModel: string, defaultAgent = 'claude', forcedEffort = ''): string {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const normDefault = normalizeAgentName(defaultAgent);
+  let agent = normDefault;
+  let rest = raw;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const maybePrefix = normalizeAgentName(raw.slice(0, colonIdx));
+    const afterColon = raw.slice(colonIdx + 1).trim();
+    if (KNOWN_AGENT_NAMES[maybePrefix] && afterColon) {
+      agent = maybePrefix;
+      rest = afterColon;
+    }
+  }
+  if (rest.toLowerCase() === 'inherit') {
+    const inheritedEffort = forcedEffort ? String(forcedEffort).trim().toLowerCase() : '';
+    return agent === 'codex' ? `${agent}:inherit` : `${agent}:inherit:${inheritedEffort}`;
+  }
+  const allowDash = agent === 'claude' || agent === 'antigravity';
+  const { model, effort } = splitModelEffort(rest, { allowDash, allowHash: true });
+  const base = String(model || rest).trim().toLowerCase();
+  const eff = forcedEffort ? String(forcedEffort).trim().toLowerCase() : String(effort || '').trim().toLowerCase();
+  return agent === 'codex' ? `${agent}:${base}` : `${agent}:${base}:${eff}`;
+}
 
 function getConfigPath(): string {
   if (process.env.OMP_REVIEW_GATE_CONFIG) return process.env.OMP_REVIEW_GATE_CONFIG;
@@ -527,7 +583,7 @@ function loadConfig(): ReviewGateConfig {
         if (typeof item !== 'string') continue;
         const val = item.trim();
         if (!val || /\s/.test(val)) continue;
-        const lower = val.toLowerCase();
+        const lower = stripSameAgentPrefixOmp(val).toLowerCase();
         if (RESERVED_WORDS.has(lower)) continue;
         const norm = lower === 'inherit' ? 'inherit' : val;
         const key = norm.toLowerCase();
@@ -555,6 +611,10 @@ function loadConfig(): ReviewGateConfig {
   }
 }
 
+function stripSameAgentPrefixOmp(rawModel: string): string {
+  return String(rawModel || '').trim().replace(/^omp:/i, '');
+}
+
 function getConfigModelsOmp(config: ReviewGateConfig): string[] {
   if (Array.isArray(config.models) && config.models.length > 0) return config.models;
   return config.model ? [config.model] : [DEFAULT_CONFIG.model];
@@ -565,7 +625,7 @@ function configRequiresCliReview(config: ReviewGateConfig): boolean {
     const v = String(b || '').trim().toLowerCase();
     return v === 'acp' || v === 'orca';
   })) return true;
-  return getConfigModelsOmp(config).some((m) => CROSS_AGENT_PREFIX_RE.test(String(m || '').trim()));
+  return getConfigModelsOmp(config).some((m) => CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefixOmp(m)));
 }
 
 function getCliRunnerPath(): string {
@@ -605,7 +665,18 @@ function getPacketTempRootOmp(): string {
   }
 }
 
-function writeReviewRequestPacket({ cwd = '', files = [] }: { cwd?: string; files?: string[] } = {}): string | null {
+function currentOmpSessionId(event?: unknown, ctx?: PiContext): string {
+  const ev = event && typeof event === 'object' ? event as Record<string, unknown> : {};
+  return String(
+    process.env.PI_SESSION_ID
+    || (ctx as unknown as Record<string, unknown> | undefined)?.sessionId
+    || ((ctx as unknown as Record<string, unknown> | undefined)?.session as Record<string, unknown> | undefined)?.id
+    || ev.sessionId
+    || ''
+  ).trim();
+}
+
+function writeReviewRequestPacket({ cwd = '', files = [], sessionId = '' }: { cwd?: string; files?: string[]; sessionId?: string } = {}): string | null {
   try {
     const root = getPacketTempRootOmp();
     const dir = fs.mkdtempSync(path.join(root, PACKET_DIR_PREFIX));
@@ -615,7 +686,7 @@ function writeReviewRequestPacket({ cwd = '', files = [] }: { cwd?: string; file
       version: 1,
       createdAt: new Date().toISOString(),
       cwd: cwd || '',
-      sessionId: '',
+      sessionId: sessionId || '',
       transcriptPath: '',
       files: Array.isArray(files) ? files : [],
       userRequest: '',
@@ -741,9 +812,9 @@ function parseCliReviewCall(tool: string, input: unknown, config: ReviewGateConf
   const cmd = getShellCommandText(input).trim();
   if (!cmd) return { matched: false, model: '' };
   const configured = getConfigModelsOmp(config);
-  const allowedLower = configured.some((m) => m.toLowerCase() === 'inherit')
+  const allowedKeys = configured.some((m) => stripSameAgentPrefixOmp(m).toLowerCase() === 'inherit')
     ? null
-    : new Set(configured.map((m) => m.trim().toLowerCase()));
+    : new Set(configured.map((m) => normalizeModelKey(m, 'omp')).filter(Boolean));
   let foundModel = '';
   const matchesInStatements = (stmts: ShellToken[][]): boolean => {
     if (stmts.length === 0) return false;
@@ -804,9 +875,9 @@ function parseCliReviewCall(tool: string, input: unknown, config: ReviewGateConf
           while (k + 1 < rawArgs.length && !isKnownRunFlag(rawArgs[k + 1]) && !/^(?:\\|`)*-/.test(rawArgs[k + 1])) k += 1;
         } else if (/^(?:\\|`)*-/.test(a)) hasUnknownFlag = true;
       }
-      const modelOk = !hasModelFlag || (SAFE_MODEL_RE.test(cliModel) && (!allowedLower || allowedLower.has(cliModel.toLowerCase())));
+      const modelOk = !hasModelFlag || (SAFE_MODEL_RE.test(cliModel) && (!allowedKeys || allowedKeys.has(normalizeModelKey(cliModel, 'omp'))));
       if (hasRun && !hasDryRun && !hasUnknownFlag && !hasInvalidFlagValue && modelOk) {
-        foundModel = cliModel;
+        foundModel = cliModel ? canonicalOmpModelForConfig(cliModel, config) : '';
         return true;
       }
     }
@@ -814,6 +885,16 @@ function parseCliReviewCall(tool: string, input: unknown, config: ReviewGateConf
   };
   const matched = ['posix', 'powershell'].every((mode) => matchesInStatements(splitShellStatements(cmd, mode, true)));
   return { matched, model: matched ? foundModel : '' };
+}
+
+function canonicalOmpModelForConfig(rawModel: string, config: ReviewGateConfig): string {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  if (stripSameAgentPrefixOmp(raw).toLowerCase() === 'inherit') return 'inherit';
+  const list = getConfigModelsOmp(config);
+  const targetKey = normalizeModelKey(raw, 'omp');
+  const match = list.find((m) => normalizeModelKey(m, 'omp') === targetKey);
+  return match || raw;
 }
 
 function resolveOmpTaskModel(input: unknown, config: ReviewGateConfig): string {
@@ -830,11 +911,8 @@ function resolveOmpTaskModel(input: unknown, config: ReviewGateConfig): string {
     raw = obj.model.trim();
   }
   if (!raw) return 'inherit';
-  const lower = raw.toLowerCase();
-  if (lower === 'inherit') return 'inherit';
-  const list = Array.isArray(config.models) && config.models.length > 0 ? config.models : [config.model];
-  const canonical = list.find((m) => m.toLowerCase() === lower);
-  return canonical || raw;
+  if (stripSameAgentPrefixOmp(raw).toLowerCase() === 'inherit') return 'inherit';
+  return canonicalOmpModelForConfig(raw, config);
 }
 
 const SKIP_BODY_STATUSES = new Set(['timeout', 'timed_out', 'stalled', 'partial']);
@@ -891,10 +969,10 @@ function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
   if (!input || typeof input !== 'object') return false;
   const obj = input as Record<string, unknown>;
   const list = Array.isArray(config.models) && config.models.length > 0 ? config.models : [config.model];
-  const hasInherit = list.some((m) => m.toLowerCase() === 'inherit');
-  const allowedLower = hasInherit ? null : new Set(list.map((m) => m.trim().toLowerCase()));
+  const hasInherit = list.some((m) => stripSameAgentPrefixOmp(m).toLowerCase() === 'inherit');
+  const allowedKeys = hasInherit ? null : new Set(list.map((m) => normalizeModelKey(m, 'omp')).filter(Boolean));
   const directKind = String(obj.agent || obj.subagent_type || obj.agent_type || obj.type || '').trim().toLowerCase();
-  const parentModel = String(obj.model || '').trim().toLowerCase();
+  const parentModel = String(obj.model || '').trim();
   if (Array.isArray(obj.tasks)) {
     if (obj.tasks.length === 0) return false;
     return obj.tasks.every((item) => {
@@ -902,15 +980,15 @@ function isReadOnlyTaskCall(input: unknown, config: ReviewGateConfig): boolean {
       const t = item as Record<string, unknown>;
       const kind = String(t.agent || t.subagent_type || t.agent_type || t.type || directKind || '').trim().toLowerCase();
       if (!READONLY_AGENT_TYPES.has(kind)) return false;
-      if (!allowedLower) return true;
-      const itemModel = String(t.model || parentModel || '').trim().toLowerCase();
-      return allowedLower.has(itemModel);
+      if (!allowedKeys) return true;
+      const itemModel = String(t.model || parentModel || '').trim();
+      return allowedKeys.has(normalizeModelKey(itemModel, 'omp'));
     });
   }
   if (directKind) {
     if (!READONLY_AGENT_TYPES.has(directKind)) return false;
-    if (!allowedLower) return true;
-    return allowedLower.has(parentModel);
+    if (!allowedKeys) return true;
+    return allowedKeys.has(normalizeModelKey(parentModel, 'omp'));
   }
   return false;
 }
@@ -1091,7 +1169,7 @@ export default function (pi: PiInstance) {
         if (!failedReviewSeqs.has(recorded.seq)) {
           const hasPendingEdits = editedFiles.size > 0 || unknownEdit;
           const hadBatchFindings = batchFindingsSeqs.has(recorded.seq);
-          if (recorded.model) clearOmpModelCooldown(recorded.model);
+          if (recorded.model) clearOmpModelCooldown(canonicalOmpModelForConfig(recorded.model, loadConfig()));
           resetDirty();
           if (hasPendingEdits) {
             pendingFindings = hadBatchFindings;
@@ -1114,9 +1192,10 @@ export default function (pi: PiInstance) {
       if (!userCancelled) {
         const cfg = loadConfig();
         if (!recorded.isCli && recorded.model) {
-          if (isCurrentBatch) failedModelsInBatch.add(recorded.model.toLowerCase());
+          const recordedModelKey = canonicalOmpModelForConfig(recorded.model, cfg);
+          if (isCurrentBatch) failedModelsInBatch.add(recordedModelKey.toLowerCase());
           const errDetail = extractErrorDetail(obj, statusStr);
-          if (cfg.cooldownMinutes > 0) markOmpModelCooldown(recorded.model, cfg.cooldownMinutes, errDetail);
+          if (cfg.cooldownMinutes > 0) markOmpModelCooldown(recordedModelKey, cfg.cooldownMinutes, errDetail);
         }
         const maxRetries = Math.max(1, getConfigModelsOmp(cfg).length - 1);
         if (isCurrentBatch && blockedOnce && !retriedBatchSeqs.has(recorded.seq) && fallbackRetries < maxRetries) {
@@ -1149,6 +1228,7 @@ export default function (pi: PiInstance) {
   });
 
   pi.on('agent_end', (event: unknown, ctx?: PiContext) => {
+    const hostSessionId = currentOmpSessionId(event, ctx);
     if (process.env.REVIEW_GATE_SKIP === '1' || process.env.REVIEW_GATE_SKIP === 'true') return;
     const envReadOnly = process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true';
     const activeAgent = String(ctx?.agent?.name || (event && typeof event === 'object' ? (event as Record<string, unknown>).agent : '') || '').trim().toLowerCase();
@@ -1222,12 +1302,13 @@ export default function (pi: PiInstance) {
     if (configRequiresCliReview(config)) {
       const runnerPath = getCliRunnerPath();
       const fileArgs = files.map((f) => formatShellFileArg(f)).join(' ');
-      const packetPath = writeReviewRequestPacket({ cwd: process.cwd(), files });
+      const packetPath = writeReviewRequestPacket({ cwd: process.cwd(), files, sessionId: hostSessionId });
+      const sessionHint = (!packetPath && hostSessionId) ? ` --session ${formatShellFileArg(hostSessionId)}` : '';
       const cliHint = packetPath
         ? `node "${runnerPath}" --run --packet ${formatShellFileArg(packetPath.replace(/\\/g, '/'))}`
         : (fileArgs
-          ? `node "${runnerPath}" --run --files ${fileArgs}`
-          : `node "${runnerPath}" --run`);
+          ? `node "${runnerPath}" --run --files ${fileArgs}${sessionHint}`
+          : `node "${runnerPath}" --run${sessionHint}`);
       if (typeof pi.sendUserMessage === 'function') {
         return pi.sendUserMessage(
           [

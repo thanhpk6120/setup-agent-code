@@ -33,19 +33,67 @@ const DEFAULT_SESSION_REUSE = Object.freeze({
   maxRounds: 20
 });
 
-function splitModelEffort(rawModel) {
+function splitModelEffort(rawModel, { allowDash = true, allowHash = true } = {}) {
   const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
   if (!raw) return { model: '', effort: '' };
-  const m = raw.match(/^(.*?)-(low|medium|high|xhigh|max)$/i);
-  if (!m || !m[1]) return { model: raw, effort: '' };
-  const effort = m[2].toLowerCase();
-  return { model: m[1], effort: EFFORT_SUFFIXES.has(effort) ? effort : '' };
+  const seps = [':'];
+  if (allowHash) seps.push('#');
+  if (allowDash) seps.push('-');
+  for (const sep of seps) {
+    const esc = sep === ':' ? ':' : sep === '#' ? '#' : '-';
+    const m = raw.match(new RegExp(`^(.*?)${esc}(low|medium|high|xhigh|max)$`, 'i'));
+    if (!m || !m[1]) continue;
+    const effort = m[2].toLowerCase();
+    if (EFFORT_SUFFIXES.has(effort)) return { model: m[1], effort };
+  }
+  return { model: raw, effort: '' };
 }
 
-/**
- * Parses `<agent>:<model>` specs (e.g. `antigravity:gemini-helium-high`, `omp:custom/claude-opus-5:high`).
- * Specs without a known agent prefix default to `defaultAgent` and are treated as same-agent.
- */
+// Canonical config syntax: `<agent>:<model>[:<effort>]` (agent prefix optional for same-agent).
+// Each target agent receives its native model/effort form.
+function toNativeModel(targetAgent, baseModel, effort) {
+  if (!baseModel) return '';
+  if (!effort) return baseModel;
+  if (targetAgent === 'antigravity') {
+    return /-(low|medium|high|xhigh|max)$/i.test(baseModel) ? baseModel : `${baseModel}-${effort}`;
+  }
+  if (targetAgent === 'omp') {
+    return /:(low|medium|high|xhigh|max)$/i.test(baseModel) ? baseModel : `${baseModel}:${effort}`;
+  }
+  if (targetAgent === 'opencode') {
+    return /#(low|medium|high|xhigh|max)$/i.test(baseModel) ? baseModel : `${baseModel}#${effort}`;
+  }
+  return baseModel;
+}
+
+export function normalizeModelKey(rawModel, defaultAgent = 'claude', forcedEffort = '') {
+  const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!raw) return '';
+  const normDefault = normalizeAgentName(defaultAgent);
+  let agent = normDefault;
+  let rest = raw;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const maybePrefix = normalizeAgentName(raw.slice(0, colonIdx));
+    const afterColon = raw.slice(colonIdx + 1).trim();
+    if (KNOWN_AGENTS.includes(maybePrefix) && afterColon) {
+      agent = maybePrefix;
+      rest = afterColon;
+    }
+  }
+  if (rest.toLowerCase() === 'inherit') {
+    const inheritedEffort = forcedEffort ? String(forcedEffort).trim().toLowerCase() : '';
+    return agent === 'codex' ? `${agent}:inherit` : `${agent}:inherit:${inheritedEffort}`;
+  }
+  // Codex carries reasoning effort separately (`-c model_reasoning_effort`), so its
+  // `--model` form is the base model id; other agents embed effort in native model specs.
+  const allowDash = agent === 'claude' || agent === 'antigravity';
+  const { model, effort } = splitModelEffort(rest, { allowDash, allowHash: true });
+  const base = String(model || rest).trim().toLowerCase();
+  const eff = forcedEffort ? String(forcedEffort).trim().toLowerCase() : String(effort || '').trim().toLowerCase();
+  return agent === 'codex' ? `${agent}:${base}` : `${agent}:${base}:${eff}`;
+}
+
 export function parseAgentModelSpec(rawSpec, defaultAgent = 'claude') {
   const raw = typeof rawSpec === 'string' ? rawSpec.trim() : '';
   const normDefault = normalizeAgentName(defaultAgent);
@@ -72,36 +120,37 @@ export function parseAgentModelSpec(rawSpec, defaultAgent = 'claude') {
       isCrossAgent
     };
   }
-  // Only Claude uses synthetic -low/-medium/-high/-xhigh/-max suffixes; Antigravity/OMP/Codex keep exact IDs.
-  if (targetAgent === 'claude') {
-    const { model, effort } = splitModelEffort(rest);
-    if (model.toLowerCase() === 'inherit') {
-      return {
-        raw,
-        targetAgent,
-        model: '',
-        baseModel: '',
-        effort,
-        isCrossAgent
-      };
-    }
+  // Canonical: optional trailing :<effort> (or legacy #<effort>).
+  // Legacy -<effort> suffix is kept for Claude and Antigravity model ids.
+  const allowDash = targetAgent === 'claude' || targetAgent === 'antigravity';
+  const { model: baseModel, effort } = splitModelEffort(rest, { allowDash, allowHash: true });
+  if (baseModel.toLowerCase() === 'inherit') {
     return {
       raw,
       targetAgent,
-      model: model || rest,
-      baseModel: model || rest,
-      effort,
+      model: '',
+      baseModel: '',
+      effort: '',
       isCrossAgent
     };
   }
   return {
     raw,
     targetAgent,
-    model: rest,
-    baseModel: rest,
-    effort: '',
+    model: toNativeModel(targetAgent, baseModel || rest, effort),
+    baseModel: baseModel || rest,
+    effort,
     isCrossAgent
   };
+}
+
+export function resolveWarmParentId(parentSessionId, cwd = process.cwd()) {
+  const raw = String(parentSessionId || '').trim();
+  if (raw && raw !== 'default' && /^[A-Za-z0-9._:-]{1,200}$/.test(raw)) return raw;
+  const root = path.resolve(String(cwd || process.cwd()));
+  const norm = process.platform === 'win32' ? root.toLowerCase() : root;
+  const seed = raw && raw !== 'default' ? `${raw}::${norm}` : norm;
+  return `warm-${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 20)}`;
 }
 
 export function resolveBackendsConfig(cfg) {
@@ -349,9 +398,8 @@ export async function runViaAcp(opts) {
   }
 
   const reuseCfg = opts.sessionReuse || DEFAULT_SESSION_REUSE;
-  const rawParent = String(opts.parentSessionId || '').trim();
-  const hasExplicitParent = Boolean(rawParent && rawParent !== 'default');
-  const effectiveReuse = Boolean(reuseCfg.enabled !== false && hasExplicitParent);
+  const effectiveReuse = Boolean(reuseCfg.enabled !== false);
+  const effectiveParent = resolveWarmParentId(opts.parentSessionId, opts.cwd);
   const broker = opts.brokerState || await ensureBroker({ idleTimeoutMinutes: reuseCfg.idleTimeoutMinutes });
   if (!broker) {
     return { ok: false, backend: 'acp', fallbackReason: 'Failed to start local ACP broker' };
@@ -369,6 +417,8 @@ export async function runViaAcp(opts) {
     const attemptTimeoutMs = attempt === 0 ? timeoutMs : Math.max(5_000, remainingMs);
     try {
       const hasProgressCb = typeof opts.onProgress === 'function';
+      const nudgeRaw = Number(opts.nudgeTimeoutMs || process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS);
+      const nudgeTimeoutMs = Number.isFinite(nudgeRaw) && (nudgeRaw < 0 || nudgeRaw >= 15_000) ? nudgeRaw : 0;
       const res = await httpRequestJson({
         port: activeBroker.port,
         token: activeBroker.token,
@@ -383,7 +433,7 @@ export async function runViaAcp(opts) {
         body: {
           targetAgent,
           cwd: path.resolve(opts.cwd || process.cwd()),
-          parentSessionId: hasExplicitParent ? rawParent : `ephemeral-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+          parentSessionId: effectiveParent,
           prompt: opts.prompt || '',
           model: opts.model || '',
           effort: opts.effort || '',
@@ -391,9 +441,7 @@ export async function runViaAcp(opts) {
           maxRounds: reuseCfg.maxRounds,
           timeoutMs: attemptTimeoutMs,
           stallTimeoutMs: Number(opts.stallTimeoutMs) > 0 ? Number(opts.stallTimeoutMs) : 0,
-          nudgeTimeoutMs: Number(opts.nudgeTimeoutMs || process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS) >= 15_000
-            ? Number(opts.nudgeTimeoutMs || process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS)
-            : 0,
+          nudgeTimeoutMs,
           initTimeoutMs: Number(opts.initTimeoutMs || process.env.REVIEW_GATE_ACP_INIT_TIMEOUT_MS) >= 5_000
             ? Number(opts.initTimeoutMs || process.env.REVIEW_GATE_ACP_INIT_TIMEOUT_MS)
             : 0,
@@ -863,15 +911,14 @@ export async function runViaOrca(opts) {
     return { ok: false, backend: 'orca', fallbackReason: `Invalid effort value rejected for Orca: "${effort.slice(0, 32)}"` };
   }
   const reuseCfg = opts.sessionReuse || DEFAULT_SESSION_REUSE;
-  const rawParent = String(opts.parentSessionId || '').trim();
-  const hasExplicitParent = Boolean(rawParent && rawParent !== 'default');
-  const effectiveReuse = Boolean(reuseCfg.enabled !== false && hasExplicitParent);
+  const effectiveReuse = Boolean(reuseCfg.enabled !== false);
+  const effectiveParent = resolveWarmParentId(opts.parentSessionId, cwd);
   const idleMs = Math.max(1, Number(reuseCfg.idleTimeoutMinutes) || DEFAULT_SESSION_REUSE.idleTimeoutMinutes) * 60_000;
   const minCleanupReserveMs = Math.min(5_000, Math.max(500, Math.floor(orcaBudgetMs / 4)));
   pruneStaleOrcaSpecs(Math.max(idleMs, 60 * 60_000));
   const normCwd = process.platform === 'win32' ? cwd.toLowerCase() : cwd;
   const mcpHash = crypto.createHash('sha1').update(JSON.stringify(opts.mcpPolicy || {})).digest('hex').slice(0, 8);
-  const sessionKey = `${targetAgent}::${normCwd}::${hasExplicitParent ? rawParent : `ephemeral-${process.pid}-${crypto.randomBytes(4).toString('hex')}`}::${model}::${effort}::${mcpHash}`;
+  const sessionKey = `${targetAgent}::${normCwd}::${effectiveParent}::${model}::${effort}::${mcpHash}`;
   const sessionsTarget = getOrcaSessionsPath();
   const sessions = readOrcaSessions({ deadlineMs: orcaDeadline - minCleanupReserveMs });
   const now = Date.now();
@@ -1249,6 +1296,32 @@ function isRateLimitQuotaError(reason) {
 }
 
 const ACP_TIMEOUT_OR_STALL_RE = /ACP stalled|ACP request timeout[^:]*:\s*session\/prompt|Broker HTTP timeout|ACP timeout budget exhausted/i;
+
+const BACKEND_LEVEL_FAILURE_RE = /(?:No ACP binary found|Failed to start local ACP broker|ACP broker unavailable|Failed to start .*broker|ACP process exited|method not found|Method not found|not allowed in read-only review broker|unsupported (?:Orca )?target agent|Orca runtime is not ready|Failed to write spec file|Orca worker-start (?:failed|did not return dispatchId)|Invalid effort value rejected|ACP request timeout[^:]*:\s*(?:initialize|session\/new)|ENOENT|EACCES|not installed|cannot launch|could not launch|spawn .*failed)/i;
+
+export function classifyBackendFailure(outcomeOrReason) {
+  const outcome = outcomeOrReason && typeof outcomeOrReason === 'object' ? outcomeOrReason : { fallbackReason: outcomeOrReason };
+  const reason = String(
+    outcome.fallbackReason
+    || outcome.reason
+    || outcome.timeoutReason
+    || outcome.rateLimitReason
+    || (Array.isArray(outcome.attempts) ? outcome.attempts.map((a) => a?.reason || '').filter(Boolean).join('; ') : '')
+    || ''
+  ).trim();
+  if (outcome.rateLimited) return { level: 'model', reason };
+  if (outcome.stalled || outcome.timedOut) {
+    if (/ACP request timeout[^:]*:\s*(?:initialize|session\/new)/i.test(reason)) return { level: 'backend', reason };
+    return { level: 'model', reason };
+  }
+  if (outcome.backendLevel === true) return { level: 'backend', reason };
+  if (BACKEND_LEVEL_FAILURE_RE.test(reason)) return { level: 'backend', reason };
+  return { level: 'model', reason };
+}
+
+export function isBackendLevelFailure(outcomeOrReason) {
+  return classifyBackendFailure(outcomeOrReason).level === 'backend';
+}
 
 export async function runBackendChain(opts) {
   const { backends, sessionReuse } = resolveBackendsConfig(opts.config);

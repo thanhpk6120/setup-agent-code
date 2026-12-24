@@ -6,7 +6,7 @@
 - **Project-local config:** `<cwd>/.omp/config.yml` (override theo từng repo)
 - **Instructions:** `~/.omp/agent/AGENTS.md` và `~/.omp/agent/RULES.md` (repo cấm `SYSTEM.md` cũ).
 - **MCP config:** `~/.omp/agent/mcp.json`
-- **Extensions / Hooks:** `~/.omp/extensions/*.ts` (TypeScript native extensions).
+- **Extensions / Hooks:** `~/.omp/agent/extensions/*.ts` (auto-discovered, vd `hud-activity.ts`) và `~/.omp/extensions/*.ts` (khai báo qua `extensions:` trong `config.yml`). OMP 19.8.12 merge danh sách `extensions:` với auto-discovery, không thay thế; template vẫn liệt kê `hud-activity.ts` tường minh để an toàn trên bản có semantics thay thế. `disabledExtensions`/`enabledExtensions` dùng để lọc.
 - **CLI hỗ trợ:** `omp config --help`, `omp config set <key> <val>`.
 
 ## 2. Tinh chỉnh tốt nhất theo cộng đồng (2026)
@@ -25,8 +25,8 @@
 
 **Điểm mạnh đã có:**
 - `templates/omp/config.yml` đã phân tầng `modelRoles` và `task.agentModelOverrides` rất bài bản (`maxConcurrency: 8`, `maxRecursionDepth: 1`, `agentAdvisor`, `agentPrewalk`).
-- Đã loại bỏ `token_rate` + `time_spent` khỏi `statusLine.rightSegments` để tránh repaint liên tục.
-- Extensions đầy đủ: `no-hard-delete.ts`, `check-in-guard.ts`, `review-gate.ts`, `workspace-snapshot.ts`, `memorix-gate.ts`.
+- `statusLine` dùng `segmentOptions` cho model/path/git; template hiện bật `token_rate` + `time_spent` trong `rightSegments` (nếu TUI bị lag/repaint do segment live-tick, bỏ 2 segment này khỏi template/live).
+- Extensions đầy đủ: `no-hard-delete.ts`, `check-in-guard.ts`, `review-gate.ts`, `workspace-snapshot.ts`; `memorix-gate.ts` chỉ được thêm khi chọn MCP Memorix.
 - Trên máy hiện tại có thêm: `snapcompact.systemPrompt: "agents-md,rules-md"`, `tui.maxFps: 30`, `display.subagentLivePreview: true`, `autoResume: true`, `memory.backend: sharpshooter`, `autolearn.enabled: true`.
 
 **Lưu ý cần kiểm chứng:**
@@ -34,9 +34,9 @@
 
 ## 4. Cấu hình áp dụng & Kết quả kiểm thử
 
-- **Trạng thái cài đặt:** Đã cài (`omp/19.8.6`).
-- **Áp dụng:** Giữ nguyên `templates/omp/config.yml` đang ổn định. Kiểm tra cảnh báo schema/runtime trên config live hiện tại.
+- **Trạng thái cài đặt:** Đã cài (`omp/19.8.12`; bản kiểm thử lịch sử bên dưới ghi `19.8.6`).
+- **Áp dụng:** Thêm `providers` cache warming/TTL vào `templates/omp/config.yml` + config live; giữ nguyên phần còn lại của config. Kiểm tra cảnh báo schema/runtime trên config live hiện tại.
 - **Kết quả kiểm thử:**
-  - `omp --version` → `omp/19.8.6`.
+  - `omp --version` → `omp/19.8.12` (đã xác nhận key `extensions` và semantics merge trên 19.8.12).
   - `omp config list --scope=global` → Exit code `0`, đọc được đầy đủ cấu hình global.
   - **Phát hiện thực tế:** Giá trị hiện tại trên máy `snapcompact.systemPrompt = agents-md,rules-md` **không khớp enum** mà `omp/19.8.6` chấp nhận (`none|agents-md|all`). Khuyến nghị đổi sang `"agents-md"` hoặc bỏ key này (giống ghi chú trong `templates/omp/config.yml`).

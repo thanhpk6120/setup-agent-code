@@ -12,6 +12,7 @@
     "dry-run": "node core/engine.mjs --target all --dry-run --json",
     "doctor": "node core/engine.mjs --target all --doctor",
     "setup:memorix": "node scripts/setup-memorix.mjs",
+    "install:orchestrator": "node scripts/orchestrator-install-claude.mjs",
     "update:byom": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/update-agy-byom.ps1"
   },
   "license": "MIT"

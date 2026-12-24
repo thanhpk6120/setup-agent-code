@@ -51,7 +51,7 @@ const HOOK_RAW_NARRATIVE_RE = /^File:\s+.+\s+Tool:\s+\w+/i;
 const GATE_FOLLOWUP_PREFIX_RE = /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i;
 const SYNTHETIC_PROMPT_PREFIX_RE = /^(?:<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<system-reminder>|<command-message>|<command-name>|<local-command-[^>]*>|<task-notification>|The following system message was injected by a [^\n]*hook:|[A-Za-z0-9_.:-]+\s+hook\s+additional\s+context:|Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\]|\[Memorix(?:\s+Recall)?\b|# Resuming from a compaction\b)/i;
 const COMPACT_CMD_RE = /^\/compact(?:\s|$)/i;
-const CONTINUATION_PROMPT_RE = /^(?:continue|resume|proceed|next|go\s+on|keep\s+going|tiếp(?:\s+tục)?|tiep(?:\s+tuc)?|làm\s+tiếp|lam\s+tiep)(?:\s+(?:please|now|task|working|đi|di|nhé|nhe|nha))?[.!?]*$/i;
+const CONTINUATION_PROMPT_RE = /^(?:(?:continue|resume|proceed|next|go\s+on|keep\s+going)|(?:tiếp(?:\s+tục)?|tiep(?:\s+tuc)?)|(?:(?:rà|ra|soát|soat|kiểm|kiem|xem|sửa|sua|làm|lam|chạy|chay|thử|thu|test|đọc|doc|tìm|tim|review|fix)\s+(?:tiếp|tiep|nữa|nua|đi|di))|(?:(?:(?:vẫn|van)\s+)?(?:chưa|chua)(?:\s+(?:được|duoc|ổn|on|xong))?)|(?:(?:xong|được|duoc|ổn|on)\s+(?:chưa|chua))|(?:còn\s+gì\s+nữa|con\s+gi\s+nua|lỗi\s+rồi|loi\s+roi|sao\s+nữa|sao\s+nua)|(?:\S{1,20}\s+rồi))(?:\s+(?:please|now|task|working|the\s+task|this\s+task|our\s+task|after\s+compact|after\s+compaction|from\s+where(?:\s+you\s+left\s+off)?|where\s+you\s+left\s+off|what\s+you\s+were\s+doing|đi|di|nhé|nhe|nha|công\s+việc|cong\s+viec|việc|viec|phần|phan))?[.!?]*$/i;
 const ANCHOR_NOISE_WORDS = new Set([
   'continue', 'continuing', 'resume', 'resuming', 'proceed', 'proceeding', 'next',
   'tiếp', 'tục', 'tiep', 'tuc', 'xong', 'làm', 'lam', 'nhé', 'nhe', 'nha', 'rồi', 'roi', 'nào', 'nao'
@@ -828,6 +828,8 @@ export async function saveCompactionCheckpoint({
   reason = 'pre-compact',
   sourceEvent = 'pre-compact',
   task = '',
+  goal = '',
+  userPrompts = [],
   editedFiles = [],
   tools = [],
   assistantNotes = [],
@@ -975,6 +977,53 @@ export async function saveCompactionCheckpoint({
     const newFiles = (editedFiles || []).map((f) => normalizeCheckpointFilePath(f, root)).filter(Boolean);
     const taskChanged = Boolean(newBaseTask && (priorBaseTask || existingGuidance) && !taskUnchanged);
     const mergeActivity = Boolean(existingRec && !taskChanged);
+
+    const cleanPromptList = (rawList, maxCount = 6) => {
+      const out = [];
+      const seen = new Set();
+      for (const raw of Array.isArray(rawList) ? rawList : []) {
+        const cleanedRaw = redactSecrets(cleanUserPromptText(String(raw || '')));
+        if (!cleanedRaw || isWeakTaskText(raw) || isWeakTaskText(cleanedRaw)) continue;
+        const cleaned = stripGuidancePrefix(cleanedRaw, rawNewGuidance, newGuidance);
+        if (!cleaned || isWeakTaskText(cleaned)) continue;
+        const clipped = truncateText(cleaned, 240);
+        const key = clipped.toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(clipped);
+      }
+      return out.slice(-maxCount);
+    };
+    const newPromptList = cleanPromptList(userPrompts, 12);
+    const prevPromptList = mergeActivity && Array.isArray(existingRec?.userPrompts)
+      ? cleanPromptList(existingRec.userPrompts, 6)
+      : [];
+    let cleanUserPrompts;
+    if (taskChanged) {
+      // Gates pass epoch-scoped goal/prompts: when the epoch task changes, keep the new epoch data intact.
+      cleanUserPrompts = newPromptList.length > 0 ? cleanPromptList(newPromptList, 6) : [newBaseTask];
+    } else {
+      cleanUserPrompts = newPromptList.length > 0
+        ? cleanPromptList([...prevPromptList, ...newPromptList], 6)
+        : prevPromptList;
+    }
+
+    const cleanedRawGoal = redactSecrets(cleanUserPromptText(String(goal || '')));
+    const rawStrippedGoal = cleanedRawGoal && !isWeakTaskText(goal) && !isWeakTaskText(cleanedRawGoal)
+      ? stripGuidancePrefix(cleanedRawGoal, rawNewGuidance, newGuidance)
+      : '';
+    const newGoal = rawStrippedGoal && !isWeakTaskText(rawStrippedGoal)
+      ? truncateText(rawStrippedGoal, 300)
+      : '';
+    const cleanedExistingGoal = existingTaskRec?.goal
+      ? redactSecrets(cleanUserPromptText(String(existingTaskRec.goal)))
+      : '';
+    const priorGoal = cleanedExistingGoal && !isWeakTaskText(existingTaskRec.goal) && !isWeakTaskText(cleanedExistingGoal)
+      ? truncateText(cleanedExistingGoal, 300)
+      : '';
+    const cleanGoal = taskChanged
+      ? (newGoal || cleanBaseTask || priorGoal)
+      : (newGoal || priorGoal || cleanBaseTask);
     const prevFiles = mergeActivity && Array.isArray(existingRec?.editedFiles)
       ? existingRec.editedFiles.map((f) => normalizeCheckpointFilePath(f, root)).filter(Boolean)
       : [];
@@ -993,11 +1042,11 @@ export async function saveCompactionCheckpoint({
       : [];
     const cleanTools = [...new Set([...prevTools, ...newTools])].slice(-12);
 
-    const newNotes = (assistantNotes || []).map((n) => truncateText(redactSecrets(n), 180)).filter(Boolean);
+    const newNotes = (assistantNotes || []).map((n) => truncateText(redactSecrets(n), 320)).filter(Boolean);
     const prevNotes = mergeActivity && Array.isArray(existingRec?.assistantNotes)
-      ? existingRec.assistantNotes.map((n) => truncateText(redactSecrets(n), 180)).filter(Boolean)
+      ? existingRec.assistantNotes.map((n) => truncateText(redactSecrets(n), 320)).filter(Boolean)
       : [];
-    const cleanNotes = [...new Set([...prevNotes, ...newNotes])].slice(-3);
+    const cleanNotes = [...new Set([...prevNotes, ...newNotes])].slice(-6);
 
     const newCmds = (commandHighlights || []).map((c) => truncateText(redactSecrets(c), 100)).filter(Boolean);
     const prevCmds = mergeActivity && Array.isArray(existingRec?.commandHighlights)
@@ -1010,7 +1059,7 @@ export async function saveCompactionCheckpoint({
     const cleanSavedObsIds = [...new Set([...prevSavedIds, ...(savedObsIds || [])].map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))].slice(-20);
     const cleanMemorixSessionId = String(memorixSessionId || carryMetaSource?.memorixSessionId || '').trim();
 
-    if (!cleanTask && !cleanCompactGuidance && cleanFiles.length === 0 && cleanNotes.length === 0 && cleanCmds.length === 0 && cleanSavedObsIds.length === 0 && !cleanMemorixSessionId) {
+    if (!cleanTask && !cleanCompactGuidance && !cleanGoal && cleanUserPrompts.length === 0 && cleanFiles.length === 0 && cleanNotes.length === 0 && cleanCmds.length === 0 && cleanSavedObsIds.length === 0 && !cleanMemorixSessionId) {
       return { ok: false, reason: 'empty' };
     }
 
@@ -1018,18 +1067,23 @@ export async function saveCompactionCheckpoint({
     const effectiveStartedAt = pickEarliestIso(sessionStartedAt, carryMetaSource?.sessionStartedAt, carryMetaSource?.capturedAt, nowIso) || nowIso;
     const lines = [];
     if (cleanTask) lines.push(`- Task: ${cleanTask}`);
+    if (cleanGoal && !sameTaskText(cleanGoal, cleanTask)) lines.push(`- Goal: ${cleanGoal}`);
     if (cleanCompactGuidance && cleanBaseTask) lines.push(`- Focus: ${cleanCompactGuidance}`);
     if (cleanFiles.length > 0) {
-      lines.push(`- Edited files (${cleanFiles.length}): ${joinBoundedItems(cleanFiles, ', ', 380, true)}`);
+      lines.push(`- Edited files (${cleanFiles.length}): ${joinBoundedItems(cleanFiles, ', ', 520, true)}`);
+    }
+    const olderRequests = cleanUserPrompts.filter((p) => !sameTaskText(p, cleanTask) && !sameTaskText(p, cleanGoal)).slice(-4);
+    if (olderRequests.length > 0) {
+      lines.push(`- Recent requests: ${joinBoundedItems(olderRequests.slice().reverse().map((p) => truncateText(p, 200)), ' | ', 900, true)}`);
     }
     if (cleanCmds.length > 0) {
-      lines.push(`- Recent commands: ${joinBoundedItems(cleanCmds, ' | ', 260, false)}`);
+      lines.push(`- Recent commands: ${joinBoundedItems(cleanCmds, ' | ', 360, false)}`);
     }
     if (cleanTools.length > 0 && cleanFiles.length === 0 && cleanCmds.length === 0) {
       lines.push(`- Tools: ${joinBoundedItems(cleanTools, ', ', 200, false)}`);
     }
     if (cleanNotes.length > 0) {
-      lines.push(`- Latest notes: ${joinBoundedItems(cleanNotes, ' || ', 380, false)}`);
+      lines.push(`- Latest notes: ${joinBoundedItems(cleanNotes.slice().reverse().map((n) => truncateText(n, 200)), ' || ', 1600, true)}`);
     }
     if (lines.length === 0 && cleanSavedObsIds.length > 0) {
       lines.push(`- Saved observations: ${cleanSavedObsIds.map((id) => `obs:${id}`).join(', ')}`);
@@ -1037,7 +1091,7 @@ export async function saveCompactionCheckpoint({
       lines.push(`- Memorix session: ${cleanMemorixSessionId}`);
     }
     lines.push(`- Captured: ${nowIso} (${reason} via ${sourceEvent})`);
-    const summary = lines.join('\n').slice(0, 1400);
+    const summary = lines.join('\n').slice(0, 4000);
 
     const record = {
       version: 1,
@@ -1052,6 +1106,8 @@ export async function saveCompactionCheckpoint({
       sourceEvent: String(sourceEvent || 'pre-compact'),
       task: cleanTask,
       baseTask: cleanBaseTask,
+      goal: cleanGoal,
+      userPrompts: cleanUserPrompts,
       compactGuidance: cleanCompactGuidance,
       editedFiles: cleanFiles,
       tools: cleanTools,
@@ -1087,6 +1143,8 @@ export async function saveCompactionCheckpoint({
           const detailsJson = JSON.stringify({
             task: cleanTask,
             baseTask: cleanBaseTask,
+            goal: cleanGoal,
+            userPrompts: cleanUserPrompts,
             compactGuidance: cleanCompactGuidance,
             editedFiles: cleanFiles,
             tools: cleanTools,
@@ -1225,6 +1283,8 @@ function loadLatestCheckpoint({ resolvedDataDir, primaryId, projectIds, sessionI
               sourceEvent: r.source_event,
               task: details.task || '',
               baseTask: typeof details.baseTask === 'string' ? details.baseTask : '',
+              goal: typeof details.goal === 'string' ? details.goal : '',
+              userPrompts: Array.isArray(details.userPrompts) ? details.userPrompts : [],
               compactGuidance: typeof details.compactGuidance === 'string' ? details.compactGuidance : '',
               editedFiles: Array.isArray(details.editedFiles) ? details.editedFiles : [],
               summary: r.summary,
@@ -1274,10 +1334,11 @@ export async function recallProjectMemories({
 } = {}) {
   const started = Date.now();
   const isPostCompact = reason === 'post-compact';
-  const effMaxMatched = maxMatched ?? (isPostCompact ? 3 : 4);
+  const isContextGap = reason === 'context-gap';
+  const effMaxMatched = maxMatched ?? (isPostCompact ? 5 : 4);
   const effMaxRecent = maxRecent ?? (isPostCompact ? 0 : 4);
   const effMaxProfile = maxProfile ?? (isPostCompact ? 0 : 2);
-  const effMaxChars = maxChars ?? (isPostCompact ? 3800 : 2600);
+  const effMaxChars = maxChars ?? (isPostCompact ? 12500 : 2600);
   const effSessionId = String(sessionId || '').trim();
   const resolvedDataDir = getMemorixDataDir(dataDir);
   const dbPath = path.join(resolvedDataDir, 'memorix.db');
@@ -1388,6 +1449,7 @@ export async function recallProjectMemories({
     let matched = [];
     let recent = [];
     let profile = [];
+    let savedObsRows = [];
 
     if (db) {
       let hasSourceDetail = false;
@@ -1432,9 +1494,10 @@ export async function recallProjectMemories({
         ? [...new Set(checkpoint.savedObsIds.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))]
         : [];
       const cpSavedIdSet = new Set(cpSavedObsIds);
+      const savedDisplayIds = new Set([...cpSavedObsIds].reverse().slice(0, 8));
 
       let directSessionRows = [];
-      if (isPostCompact) {
+      if (isPostCompact || reason === 'context-gap') {
         if (cpSavedObsIds.length > 0) {
           try {
             const idPh = cpSavedObsIds.map(() => '?').join(', ');
@@ -1548,21 +1611,31 @@ export async function recallProjectMemories({
         const { startMs: sessionStartMs, hasKnownStart } = resolveSessionStartMs(db, effSessionId, checkpoint);
 
         const scopedMap = new Map();
+        const lowPrioritySavedRows = [];
         for (const r of directSessionRows) {
+          if (savedDisplayIds.has(r.id)) continue;
+          if (cpSavedIdSet.has(r.id)) {
+            lowPrioritySavedRows.push(r);
+            continue;
+          }
           scopedMap.set(r.id, r);
         }
 
         const candidatePool = [...ftsPool];
         if (hasSessionFiles) {
           for (const r of cleanRecentAll) {
-            if (!scopedMap.has(r.id) && rowMatchesSessionFiles(r, fileMatchers, root)) {
+            if (!scopedMap.has(r.id) && !savedDisplayIds.has(r.id) && rowMatchesSessionFiles(r, fileMatchers, root)) {
               candidatePool.push(r);
             }
           }
         }
 
         for (const r of candidatePool) {
-          if (scopedMap.has(r.id)) continue;
+          if (scopedMap.has(r.id) || savedDisplayIds.has(r.id)) continue;
+          if (cpSavedIdSet.has(r.id)) {
+            if (!lowPrioritySavedRows.some((x) => x.id === r.id)) lowPrioritySavedRows.push(r);
+            continue;
+          }
           const rowSess = typeof r.sessionId === 'string' ? r.sessionId.trim() : '';
           const directHit = cpSavedIdSet.has(r.id) || (rowSess && validSessionIds.has(rowSess));
           if (rowSess && !directHit) {
@@ -1599,12 +1672,34 @@ export async function recallProjectMemories({
           }
           if (keep) scopedMap.set(r.id, r);
         }
+        if (scopedMap.size < effMaxMatched) {
+          for (const r of lowPrioritySavedRows) {
+            if (scopedMap.size >= effMaxMatched) break;
+            if (!scopedMap.has(r.id)) scopedMap.set(r.id, r);
+          }
+        }
         matched = [...scopedMap.values()].slice(0, effMaxMatched);
       } else {
         matched = ftsPool.slice(0, effMaxMatched);
       }
 
       const seenIds = new Set(matched.map((r) => r.id));
+
+      if (cpSavedObsIds.length > 0) {
+        const byId = new Map(directSessionRows.map((r) => [r.id, r]));
+        for (const id of [...cpSavedObsIds].reverse()) {
+          if (!savedDisplayIds.has(id)) continue;
+          const row = byId.get(id);
+          if (row) savedObsRows.push(row);
+        }
+        if (savedObsRows.length > 0) {
+          for (const r of savedObsRows) seenIds.add(r.id);
+          if (isPostCompact) {
+            const savedIdSet = new Set(savedObsRows.map((r) => r.id));
+            matched = matched.filter((r) => !savedIdSet.has(r.id));
+          }
+        }
+      }
 
       if (effMaxRecent > 0) {
         try {
@@ -1637,7 +1732,7 @@ export async function recallProjectMemories({
     }
 
     // If this project has 0 project memories AND no compaction checkpoint, do not suppress fallback with only global user-profile
-    if (matched.length + recent.length === 0 && !checkpoint) {
+    if (matched.length + recent.length + savedObsRows.length === 0 && !checkpoint) {
       return { ok: false, reason: 'empty', projectId: primaryId, elapsedMs: Date.now() - started };
     }
 
@@ -1647,6 +1742,7 @@ export async function recallProjectMemories({
     let renderedMatched = 0;
     let renderedRecent = 0;
     let renderedProfile = 0;
+    let renderedSaved = 0;
     let hasCheckpointSection = false;
 
     // Reserve header + footer length so total formatted text stays strictly bounded
@@ -1656,9 +1752,9 @@ export async function recallProjectMemories({
 
     if (checkpoint && checkpoint.summary) {
       const cpHeading = '### Trạng thái phiên trước lúc compact';
-      const cpMaxBudget = reason === 'context-gap'
-        ? Math.min(Math.floor(bodyBudget * 0.45), 900)
-        : Math.min(bodyBudget, 1500);
+      const cpMaxBudget = isContextGap
+        ? Math.min(Math.floor(bodyBudget * 0.25), 560)
+        : Math.min(bodyBudget, 4300);
       const cpLines = String(checkpoint.summary).split(/\r?\n/).filter(Boolean);
       const keptLines = [];
       let cpCost = cpHeading.length + 2;
@@ -1683,32 +1779,75 @@ export async function recallProjectMemories({
       }
     }
 
-    const appendSection = (heading, items, narrativeLen, counterCb) => {
-      if (!items || items.length === 0) return;
+    const renderSection = (heading, items, narrativeLen, counterCb, maxCost = null) => {
+      if (!items || items.length === 0) return null;
       const sectionLines = [];
+      const ids = new Set();
       let sectionCost = heading.length + 2;
+      const limit = maxCost == null ? bodyBudget : Math.min(bodyBudget, usedChars + maxCost);
       for (const item of items) {
-        const line = formatEntryLine(item, narrativeLen);
-        if (usedChars + sectionCost + line.length + 1 > bodyBudget) break;
+        let line = formatEntryLine(item, narrativeLen);
+        const remaining = limit - (usedChars + sectionCost) - 1;
+        if (remaining < 60) break;
+        if (line.length > remaining) {
+          if (sectionLines.length === 0 && remaining >= 80) {
+            line = truncateText(line, remaining);
+          } else {
+            break;
+          }
+        }
         sectionLines.push(line);
+        if (item && item.id != null) ids.add(item.id);
         sectionCost += line.length + 1;
         counterCb();
       }
-      if (sectionLines.length > 0) {
-        bodySections.push('', heading, ...sectionLines);
-        usedChars += sectionCost;
-      }
+      if (sectionLines.length === 0) return null;
+      return { heading, lines: sectionLines, cost: sectionCost, ids };
+    };
+    const emitSection = (sec) => {
+      if (!sec) return;
+      bodySections.push('', sec.heading, ...sec.lines);
     };
 
     const matchedNarrLen = isPostCompact ? 210 : 165;
     const recentNarrLen = isPostCompact ? 185 : 140;
-    appendSection('### Liên quan đến yêu cầu hiện tại', matched, matchedNarrLen, () => { renderedMatched += 1; });
-    appendSection('### Ngữ cảnh gần nhất của dự án', recent, recentNarrLen, () => { renderedRecent += 1; });
+    const savedHeading = '### Ký ức đã lưu trong phiên hiện tại';
+    const matchedHeading = '### Liên quan đến yêu cầu hiện tại';
+    let savedSec = null;
+    let matchedSec = null;
+    if (isPostCompact) {
+      // Reserve saved-observation budget first so long checkpoints + matched rows cannot starve full session memories.
+      savedSec = renderSection(savedHeading, savedObsRows, 360, () => { renderedSaved += 1; }, 5000);
+      if (savedSec) usedChars += savedSec.cost;
+      matchedSec = renderSection(matchedHeading, matched, matchedNarrLen, () => { renderedMatched += 1; }, savedSec ? 2200 : null);
+      if (matchedSec) usedChars += matchedSec.cost;
+    } else {
+      const savedBudget = isContextGap
+        ? Math.min(Math.floor(bodyBudget * 0.20), 430)
+        : 900;
+      savedSec = renderSection(savedHeading, savedObsRows, 360, () => { renderedSaved += 1; }, savedBudget);
+      if (savedSec) usedChars += savedSec.cost;
+      const filteredMatched = savedSec && savedSec.ids.size > 0
+        ? matched.filter((r) => !savedSec.ids.has(r.id))
+        : matched;
+      const matchedBudget = isContextGap
+        ? Math.max(300, bodyBudget - usedChars - 450)
+        : null;
+      matchedSec = renderSection(matchedHeading, filteredMatched, matchedNarrLen, () => { renderedMatched += 1; }, matchedBudget);
+      if (matchedSec) usedChars += matchedSec.cost;
+    }
+    emitSection(matchedSec);
+    emitSection(savedSec);
+    const recentSec = renderSection('### Ngữ cảnh gần nhất của dự án', recent, recentNarrLen, () => { renderedRecent += 1; });
+    if (recentSec) usedChars += recentSec.cost;
+    emitSection(recentSec);
     if (profile.length > 0) {
-      appendSection('### Hồ sơ người dùng', profile, 120, () => { renderedProfile += 1; });
+      const profileSec = renderSection('### Hồ sơ người dùng', profile, 120, () => { renderedProfile += 1; });
+      if (profileSec) usedChars += profileSec.cost;
+      emitSection(profileSec);
     }
 
-    const totalCount = renderedMatched + renderedRecent + renderedProfile;
+    const totalCount = renderedSaved + renderedMatched + renderedRecent + renderedProfile;
     if (totalCount === 0 && !hasCheckpointSection) {
       return { ok: false, reason: 'empty', projectId: primaryId, elapsedMs };
     }
@@ -1734,6 +1873,7 @@ export async function recallProjectMemories({
       matchedCount: renderedMatched,
       recentCount: renderedRecent,
       profileCount: renderedProfile,
+      savedCount: renderedSaved,
       totalCount,
       elapsedMs,
       text: lines.join('\n')

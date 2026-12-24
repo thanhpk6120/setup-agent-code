@@ -19,8 +19,8 @@
 | `providers.<name>.model` / `GOOSE_MODEL` | Tên model | Chỉ định phiên bản model cụ thể gửi tới provider. |
 | `GOOSE_TEMPERATURE` | `0.0` – `1.0` | `0.0`: trả lời nhất quán, bám sát thực tế (tốt cho code); tiến về `1.0`: sáng tạo/ngẫu nhiên hơn. |
 | `GOOSE_MAX_TOKENS` | Số nguyên dương | Giới hạn độ dài đầu ra tối đa mỗi lượt (vd `4096`, `8192`). |
-| `GOOSE_CACHE_TTL` *(mặc định: `"5m"`, chỉ Anthropic)* | `"5m"` | Giữ prompt cache trên server Anthropic trong 5 phút (rẻ hơn khi tạo cache). |
-| | `"1h"` | Giữ prompt cache trong 1 giờ (phù hợp phiên làm việc ngắt quãng dài). |
+| `GOOSE_CACHE_TTL` *(mặc định: `"5m"`, chỉ Anthropic)* | `"5m"` | Giữ prompt cache trên server Anthropic trong 5 phút (phí ghi cache 1,25× input). |
+| | `"1h"` | Giữ prompt cache trong 1 giờ (phù hợp phiên làm việc ngắt quãng dài; phí ghi cache 2× input). Template/live config đặt `"1h"`. |
 
 ## 2. Chế độ tự chủ, Nén ngữ cảnh & Giới hạn vòng lặp
 

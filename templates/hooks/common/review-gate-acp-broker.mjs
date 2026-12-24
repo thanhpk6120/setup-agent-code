@@ -107,6 +107,41 @@ export function getBrokerStatePath() {
   return process.env.REVIEW_GATE_ACP_BROKER_STATE || path.join(getPrivateCacheDir(), 'acp-broker.json');
 }
 
+function recordAcpWatchdogDiagnostic(diagnosis = {}, { quiet = false } = {}) {
+  const event = {
+    ts: new Date().toISOString(),
+    runner: 'acp',
+    reason: String(diagnosis.reason || 'stalled_no_progress').slice(0, 120),
+    pid: Number.isFinite(Number(diagnosis.pid)) ? Number(diagnosis.pid) : 0,
+    model: String(diagnosis.model || '').slice(0, 200),
+    backend: 'acp',
+    stalledAfterMs: Number.isFinite(Number(diagnosis.stalledAfterMs)) ? Number(diagnosis.stalledAfterMs) : 0,
+    timeoutMs: Number.isFinite(Number(diagnosis.timeoutMs)) ? Number(diagnosis.timeoutMs) : 0,
+    elapsedMs: Number.isFinite(Number(diagnosis.elapsedMs)) ? Number(diagnosis.elapsedMs) : 0,
+    lastActivity: String(diagnosis.lastActivity || '').slice(0, 500),
+    stderrTail: String(diagnosis.stderrTail || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+    action: 'killed'
+  };
+  try {
+    const override = (process.env.REVIEW_GATE_WATCHDOG_FILE || '').trim();
+    const baseDir = process.platform === 'win32'
+      ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+      : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate');
+    const filePath = override ? path.resolve(override) : path.join(baseDir, 'watchdog-acp.json');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    let prev = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed?.events)) prev = parsed.events;
+    } catch { /* new diagnostics */ }
+    fs.writeFileSync(filePath, `${JSON.stringify({ version: 1, runner: 'acp', updatedAt: event.ts, events: [...prev, event].slice(-20) }, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch { /* diagnostics are best-effort */ }
+  if (!quiet) {
+    process.stderr.write(`[Review Gate] Watchdog: acp review stalled for ${event.stalledAfterMs || '?'}ms backend=acp${event.pid > 0 ? ` pid=${event.pid}` : ''} (model=${event.model || 'inherit'}); killed and diagnosed (${event.reason})\n`);
+  }
+  return event;
+}
+
 function assertSafeTargetFile(filePath) {
   let st;
   try {
@@ -526,7 +561,10 @@ export class AcpStdioClient {
     env = {},
     initTimeoutMs = DEFAULT_INIT_TIMEOUT_MS,
     readOnly = true,
-    mcpPolicy = null
+    mcpPolicy = null,
+    permissionPolicy = null,
+    stripEnvKeys = [],
+    envAllowlist = null
   }) {
     this.command = command;
     this.args = args;
@@ -535,7 +573,17 @@ export class AcpStdioClient {
     this.initTimeoutMs = initTimeoutMs;
     this.readOnly = readOnly;
     this.mcpPolicy = mcpPolicy;
+    this.permissionPolicy = typeof permissionPolicy === 'function' ? permissionPolicy : null;
+    this.stripEnvKeys = Array.isArray(stripEnvKeys) ? stripEnvKeys.map((k) => String(k).toLowerCase()).filter(Boolean) : [];
+    this.envAllowlist = Array.isArray(envAllowlist)
+      ? {
+          exact: new Set(envAllowlist.filter((k) => !String(k).endsWith('*')).map((k) => String(k).toLowerCase())),
+          prefixes: envAllowlist.filter((k) => String(k).endsWith('*')).map((k) => String(k).slice(0, -1).toLowerCase())
+        }
+      : null;
+    this.lastActivityAt = Date.now();
     this.modelAppliedViaCli = args.includes('--model');
+    this.lastModel = '';
     this.proc = null;
     this.rl = null;
     this.nextId = 1;
@@ -555,6 +603,7 @@ export class AcpStdioClient {
 
   _touchActivity() {
     this.lastUsedAt = Date.now();
+    this.lastActivityAt = Date.now();
     const st = this._stallState;
     if (!st || st.done) return;
     if (st.timer) clearTimeout(st.timer);
@@ -590,16 +639,29 @@ export class AcpStdioClient {
       'antigravity_conversation_id'
     ]);
     const childEnv = {};
+    const stripKeys = new Set(this.stripEnvKeys);
     for (const [k, v] of Object.entries(process.env)) {
-      if (!STRIP_ENV_KEYS.has(k.toLowerCase())) childEnv[k] = v;
+      const lower = k.toLowerCase();
+      if (this.envAllowlist) {
+        const allowed = this.envAllowlist.exact.has(lower) || this.envAllowlist.prefixes.some((p) => lower.startsWith(p));
+        if (!allowed) continue;
+      }
+      if (STRIP_ENV_KEYS.has(lower) || stripKeys.has(lower)) continue;
+      childEnv[k] = v;
     }
     Object.assign(childEnv, this.env, {
       REVIEW_GATE_WORKER: '1',
       REVIEW_GATE_SKIP: '1',
-      REVIEW_GATE_READONLY: this.readOnly ? '1' : '0',
       REVIEW_GATE_MCP: String(this.mcpPolicy?.mode || 'readonly').trim().toLowerCase(),
       REVIEW_GATE_KEEP_MCP: this.mcpPolicy?.keepAllServers ? '1' : '0'
     });
+    if (this.readOnly) {
+      childEnv.REVIEW_GATE_READONLY = '1';
+    } else {
+      for (const key of Object.keys(childEnv)) {
+        if (key.toLowerCase() === 'review_gate_readonly') delete childEnv[key];
+      }
+    }
     this.proc = spawn(spec.cmd, spec.args, {
       cwd: this.cwd,
       env: childEnv,
@@ -740,6 +802,24 @@ export class AcpStdioClient {
     if (msg.method && hasId) {
       if (msg.method === 'session/request_permission') {
         this._touchActivity();
+        if (this.permissionPolicy) {
+          Promise.resolve()
+            .then(() => this.permissionPolicy(msg))
+            .then((decision) => {
+              const allow = typeof decision === 'boolean' ? decision : Boolean(decision?.allow);
+              if (!allow) {
+                this.deniedTools.push(extractToolName(msg) || extractToolKind(msg) || 'unknown');
+              }
+              this._send({ jsonrpc: '2.0', id: msg.id, result: pickPermissionOption(msg.params, allow) });
+            })
+            .catch(() => {
+              this.deniedTools.push(extractToolName(msg) || extractToolKind(msg) || 'unknown');
+              try {
+                this._send({ jsonrpc: '2.0', id: msg.id, result: pickPermissionOption(msg.params, false) });
+              } catch { /* ignore write error on closing pipe */ }
+            });
+          return;
+        }
         const deny = this.readOnly ? isWritePermissionRequest(msg, this.mcpPolicy) : false;
         if (deny) {
           this.deniedTools.push(extractToolName(msg) || extractToolKind(msg) || 'unknown');
@@ -786,6 +866,7 @@ export class AcpStdioClient {
   }
 
   async ensureSession({ cwd, mcpServers = [], model = '', effort = '', deadline = null } = {}) {
+    this.lastModel = String(model || this.lastModel || '');
     if (this.sessionId) return { sessionId: this.sessionId, reused: true };
     const stepCap = (cap) => {
       if (!deadline) return cap;
@@ -861,6 +942,7 @@ export class AcpStdioClient {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) throw new Error(`ACP request timeout after ${timeoutMs}ms: ensureSession`);
       const effectiveStallMs = Number(stallTimeoutMs) > 0 ? Math.max(200, Math.floor(Number(stallTimeoutMs))) : 0;
+      const promptStartedAt = Date.now();
       const sendPromptOnce = async (promptText, reqTimeoutMs) => {
         const useStall = effectiveStallMs > 0 && effectiveStallMs < reqTimeoutMs;
         const promptPromise = this.request('session/prompt', {
@@ -878,6 +960,18 @@ export class AcpStdioClient {
             timer: null,
             onStall: () => {
               const err = new Error(`ACP stalled (no activity for ${effectiveStallMs}ms)${this.stderrTail()}`);
+              try {
+                recordAcpWatchdogDiagnostic({
+                  reason: 'stalled_no_progress',
+                  pid: this.proc?.pid || 0,
+                  model: this.lastModel,
+                  stalledAfterMs: effectiveStallMs,
+                  timeoutMs: reqTimeoutMs,
+                  elapsedMs: Date.now() - promptStartedAt,
+                  lastActivity: this.lastActivityAt ? new Date(this.lastActivityAt).toISOString() : '',
+                  stderrTail: this.stderrTail().replace(/^:\s*/, '')
+                }, { quiet: process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true' });
+              } catch { /* diagnostics are best-effort */ }
               stallReject(err);
               this.close();
             }
@@ -911,7 +1005,7 @@ export class AcpStdioClient {
       let combined = extractResultText(result);
       let stopReason = result?.stopReason || null;
       let isOkStop = !stopReason || /^(?:end_turn|stop|complete|completed)$/i.test(String(stopReason));
-      if (!combined && isOkStop && !this.closed) {
+      if (!combined && isOkStop && !this.closed && Number(nudgeTimeoutMs) >= 0) {
         const remainingAfterTurn = deadline - Date.now();
         const optNudgeMs = Number(nudgeTimeoutMs);
         const envNudgeMs = Number(process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS);
@@ -1652,7 +1746,7 @@ export async function startBrokerServer({
             effort,
             timeoutMs,
             stallTimeoutMs,
-            nudgeTimeoutMs: Number(body.nudgeTimeoutMs) > 0 ? Number(body.nudgeTimeoutMs) : 0,
+            nudgeTimeoutMs: Number.isFinite(Number(body.nudgeTimeoutMs)) ? Number(body.nudgeTimeoutMs) : 0,
             onUpdate
           });
           lastActivityAt = Date.now();

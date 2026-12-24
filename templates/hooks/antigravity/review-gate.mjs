@@ -28,6 +28,43 @@ async function getBackends() {
   }
   return _backendsPromise;
 }
+const FALLBACK_AGENT_ALIASES = { agy: 'antigravity', 'antigravity-cli': 'antigravity', 'claude-code': 'claude', 'codex-cli': 'codex' };
+const FALLBACK_KNOWN_AGENTS = { antigravity: true, claude: true, codex: true, omp: true, dsh: true, opencode: true };
+function fallbackNormalizeModelKey(rawModel, defaultAgent = 'claude', forcedEffort = '') {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const normAgent = (v) => { const s = String(v || '').trim().toLowerCase(); return FALLBACK_AGENT_ALIASES[s] || s; };
+  let agent = normAgent(defaultAgent);
+  let rest = raw;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const maybePrefix = normAgent(raw.slice(0, colonIdx));
+    const after = raw.slice(colonIdx + 1).trim();
+    if (FALLBACK_KNOWN_AGENTS[maybePrefix] && after) { agent = maybePrefix; rest = after; }
+  }
+  const forced = forcedEffort ? String(forcedEffort).trim().toLowerCase() : '';
+  if (rest.toLowerCase() === 'inherit') return agent === 'codex' ? `${agent}:inherit` : `${agent}:inherit:${forced}`;
+  const allowDash = agent === 'claude' || agent === 'antigravity';
+  const m = rest.match(allowDash ? /^(.*?)(?:[:\-#])(low|medium|high|xhigh|max)$/i : /^(.*?)(?:[:\#])(low|medium|high|xhigh|max)$/i);
+  const base = m && m[1] ? m[1] : rest;
+  const effort = m ? m[2].toLowerCase() : '';
+  const lowerBase = String(base || rest).trim().toLowerCase();
+  const eff = forced || effort;
+  return agent === 'codex' ? `${agent}:${lowerBase}` : `${agent}:${lowerBase}:${eff}`;
+}
+let normalizeModelKey = fallbackNormalizeModelKey;
+let _backendsTried = false;
+async function ensureBackendsForModelKeys() {
+  if (_backendsTried) return normalizeModelKey;
+  _backendsTried = true;
+  try {
+    const fn = (await getBackends()).normalizeModelKey;
+    if (typeof fn === 'function') normalizeModelKey = fn;
+  } catch (err) {
+    process.stderr.write(`[Review Gate] Optional backends module unavailable; using fallback model-key normalization (${err?.message || err})\n`);
+  }
+  return normalizeModelKey;
+}
 
 const DEFAULT_PARALLEL_CONFIG = Object.freeze({
   enabled: true,
@@ -174,7 +211,7 @@ function getConfigPath() {
 function normalizeConfiguredModel(rawModel) {
   const trimmed = typeof rawModel === 'string' ? rawModel.trim() : '';
   if (!trimmed) return '';
-  const lower = trimmed.toLowerCase();
+  const lower = stripSameAgentPrefix(trimmed).toLowerCase();
   const normalizedTier = lower === 'flash-lite' ? 'flash_lite' : lower;
   if (SUBAGENT_TIERS.has(normalizedTier)) return normalizedTier;
   if (!RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(trimmed)) return trimmed;
@@ -565,8 +602,13 @@ function getConfigModels(config) {
   return model ? [model] : [DEFAULT_CONFIG.model];
 }
 
+function normalizeTierName(rawModel) {
+  const lower = stripSameAgentPrefix(rawModel).toLowerCase();
+  return lower === 'flash-lite' ? 'flash_lite' : lower;
+}
+
 function getExactModelsFromConfig(config) {
-  return getConfigModels(config).filter((m) => Boolean(m) && !SUBAGENT_TIERS.has(m));
+  return getConfigModels(config).filter((m) => Boolean(m) && !SUBAGENT_TIERS.has(normalizeTierName(m)));
 }
 
 function hasExplicitNonCliBackends(config) {
@@ -583,7 +625,7 @@ function stripSameAgentPrefix(rawModel) {
 
 function isExactModelConfig(config) {
   const models = getConfigModels(config);
-  return models.length > 0 && models.every((m) => Boolean(m) && !SUBAGENT_TIERS.has(m));
+  return models.length > 0 && models.every((m) => Boolean(m) && !SUBAGENT_TIERS.has(normalizeTierName(m)));
 }
 
 const ALLOWED_READONLY_TOOL_PERMISSIONS = new Set(['', 'request-review', 'strict']);
@@ -593,7 +635,7 @@ function isValidExactModelId(raw) {
   const val = String(raw || '').trim();
   if (!val) return false;
   const lower = val.toLowerCase();
-  const normalizedTier = lower === 'flash-lite' ? 'flash_lite' : lower;
+  const normalizedTier = normalizeTierName(val);
   return !SUBAGENT_TIERS.has(normalizedTier) && !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
 }
 
@@ -996,7 +1038,10 @@ function isCliReviewCall(call, expectedExactModel = null, { allowDirectAgyCli = 
         : (Array.isArray(expectedExactModel)
           ? new Set(expectedExactModel.filter(Boolean))
           : (expectedExactModel ? new Set([expectedExactModel]) : null));
-      if (hasPrint && allowDirectAgyCli && !AGENT_PREFIX_RE.test(modelVal) && (!expectedSet || expectedSet.has(modelVal)) && hasReadOnlyLock) {
+      const expectedKeys = expectedSet
+        ? new Set([...expectedSet].map((m) => normalizeModelKey(m, 'antigravity')).filter(Boolean))
+        : null;
+      if (hasPrint && allowDirectAgyCli && !AGENT_PREFIX_RE.test(modelVal) && (!expectedKeys || expectedKeys.has(normalizeModelKey(modelVal, 'antigravity'))) && hasReadOnlyLock) {
         return true;
       }
     } else if (NODE_BINS.has(bin) && idx + 1 < stmt.length) {
@@ -1020,8 +1065,11 @@ function isCliReviewCall(call, expectedExactModel = null, { allowDirectAgyCli = 
             : (Array.isArray(expectedExactModel)
               ? new Set(expectedExactModel.filter(Boolean))
               : (expectedExactModel ? new Set([expectedExactModel]) : null));
-          const modelMatches = expectedSet && expectedSet.size > 0
-            ? (!cliParsed.hasModelFlag || expectedSet.has(cliParsed.model))
+          const expectedKeys = expectedSet
+            ? new Set([...expectedSet].map((m) => normalizeModelKey(m, 'antigravity')).filter(Boolean))
+            : null;
+          const modelMatches = expectedKeys && expectedKeys.size > 0
+            ? (!cliParsed.hasModelFlag || expectedKeys.has(normalizeModelKey(cliParsed.model, 'antigravity')))
             : (cliParsed.hasModelFlag && isValidExactModelId(cliParsed.model));
           const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
           const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
@@ -1042,7 +1090,7 @@ function isReviewCall(call, config = DEFAULT_CONFIG) {
   const configModels = getConfigModels(config);
   const exactModels = getExactModelsFromConfig(config);
   const exactOnly = hasExplicitNonCliBackends(config)
-    ? (configModels.length > 0 && configModels.every((m) => Boolean(m) && !SUBAGENT_ONLY_TIERS.has(m)))
+    ? (configModels.length > 0 && configModels.every((m) => Boolean(m) && !SUBAGENT_ONLY_TIERS.has(normalizeTierName(m))))
     : isExactModelConfig(config);
   if (!exactOnly) {
     const name = call?.name || call?.toolName || '';
@@ -1054,7 +1102,7 @@ function isReviewCall(call, config = DEFAULT_CONFIG) {
   }
   const allowDirectAgyCli = !hasExplicitNonCliBackends(config);
   const expectedCliModels = hasExplicitNonCliBackends(config)
-    ? getConfigModels(config).filter((m) => !SUBAGENT_ONLY_TIERS.has(m))
+    ? getConfigModels(config).filter((m) => !SUBAGENT_ONLY_TIERS.has(normalizeTierName(m)))
     : exactModels;
   return isCliReviewCall(call, expectedCliModels.length > 0 ? new Set(expectedCliModels) : null, { allowDirectAgyCli });
 }
@@ -2877,6 +2925,16 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
         if (settled || sawTerminalEvent) return;
         stalled = true;
         timedOut = true;
+        accel?.recordWatchdogTimeout?.('antigravity', {
+          reason: 'stalled_no_progress',
+          pid: child.pid,
+          model,
+          backend: 'cli',
+          stalledAfterMs: stallTimeoutMs,
+          timeoutMs,
+          elapsedMs: Date.now() - startTime,
+          lastActivity
+        }, { quiet });
         killProcessTree(child.pid);
         finish(1);
       }, stallTimeoutMs);
@@ -3153,6 +3211,11 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 
     hardTimer = setTimeout(() => {
       timedOut = true;
+      accel?.recordWatchdogTimeout?.('antigravity', {
+        reason: 'hard_timeout', pid: child.pid, model, backend: 'cli',
+        timeoutMs, elapsedMs: Date.now() - startTime, lastActivity,
+        stderrTail: stderr.slice(-500)
+      }, { quiet });
       killProcessTree(child.pid);
       finish(1);
     }, timeoutMs);
@@ -3177,17 +3240,18 @@ async function runCliReview(opts) {
   let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
   if (opts.hasModelFlag) {
     const explicit = (opts.model || '').trim();
-    const allowInherit = explicit.toLowerCase() === 'inherit' && hasExplicitNonCliBackends(cfg);
+    const explicitTier = normalizeTierName(explicit);
+    const allowInherit = explicitTier === 'inherit' && hasExplicitNonCliBackends(cfg);
     if (!allowInherit && !isValidExactModelId(explicit)) {
       process.stderr.write(`[Review Gate] Invalid exact model for --run: "${explicit}"\n`);
       process.exitCode = 2;
       return;
     }
-    candidateModels = [explicit];
-    modelPlan = accel.planModelCandidates([explicit], 'antigravity', { explicitModel: explicit });
+    candidateModels = [allowInherit ? explicitTier : explicit];
+    modelPlan = accel.planModelCandidates(candidateModels, 'antigravity', { explicitModel: candidateModels[0] });
   } else {
     const exactModels = hasExplicitNonCliBackends(cfg)
-      ? getConfigModels(cfg).filter((m) => !SUBAGENT_ONLY_TIERS.has(m))
+      ? getConfigModels(cfg).filter((m) => !SUBAGENT_ONLY_TIERS.has(normalizeTierName(m)))
       : getExactModelsFromConfig(cfg);
     if (exactModels.length === 0) {
       process.stderr.write(`[Review Gate] Invalid exact model for --run: "${cfg.model || ''}"\n`);
@@ -3449,9 +3513,17 @@ async function runCliReview(opts) {
 
     const overallDeadline = runStartedAt + timeoutMs;
     const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-    const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+    const modelSpecMod = await getBackends();
+    const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
     const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+    const anyCrossAgent = candidateModels.some((m) => modelSpecMod.parseAgentModelSpec(m, 'antigravity').isCrossAgent);
+    const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+      ? backendCfg.backends
+      : ['cli'];
+    const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
+    const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
     const createdChildConvIds = new Set();
+    const warmConvIds = new Set();
     const protectedConvIds = new Set(
       [
         process.env.ANTIGRAVITY_CONVERSATION_ID,
@@ -3468,31 +3540,45 @@ async function runCliReview(opts) {
     let failed = true;
     let hasAgyStderrError = false;
     let emptyOutput = true;
+    let totalAttempts = 0;
 
     try {
-    for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+    let routeBackendIdx = 0;
+    let attemptCandIdx = 0;
+    let backendUnavailable = false;
+    while (routeBackendIdx < routeBackends.length) {
+      const routeBackend = routeBackends[routeBackendIdx];
+      if (attemptCandIdx >= candidateModels.length) {
+        if (!backendUnavailable) break;
+        routeBackendIdx += 1;
+        attemptCandIdx = 0;
+        backendUnavailable = false;
+        continue;
+      }
+      const candIdx = attemptCandIdx;
+      attemptCandIdx += 1;
       const remainingMs = overallDeadline - Date.now();
-      if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
+      if (totalAttempts > 0 && remainingMs <= minFallbackBudgetMs) {
         process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
         break;
       }
-      let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+      let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
       let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
       const rawCandidateModel = candidateModels[candIdx];
-      const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'antigravity') : { targetAgent: 'antigravity', model: rawCandidateModel, effort: '', isCrossAgent: false };
+      const spec = modelSpecMod.parseAgentModelSpec(rawCandidateModel, 'antigravity');
       activeModel = rawCandidateModel;
+      totalAttempts += 1;
 
-      // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration -> CLI fallback.
-      if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
+      // Non-CLI backends (ACP/Orca) run the backend chain; models are tried inner, backends outer.
+      if (routeBackend !== 'cli' && backendsMod) {
         if (liveTracker) {
           if (!liveTracker.isFinished()) {
             liveTracker.finish({ status: 'error', verdict: 'Fallback' });
           }
           liveTracker.cleanup?.();
         }
-        const runnableBackends = backendCfg.backends.filter((b) => {
+        const runnableBackends = [routeBackend].filter((b) => {
           if (b === 'orca' && cfg.allowUnenforcedOrca !== true) return false;
-          if (b === 'cli' && spec.isCrossAgent) return false;
           return true;
         });
         let activeBackend = runnableBackends[0] || '';
@@ -3524,13 +3610,10 @@ async function runCliReview(opts) {
           process.stderr.write(`[Review Gate] [${mm}:${ss}] Still reviewing via backend (${spec.targetAgent})...\n`);
         }, hbMs) : null;
         hbTimer?.unref?.();
-        const effectiveBackendConfig = parentSessionId === 'default'
-          ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
-          : cfg;
         let chainRes;
         try {
           chainRes = await backendsMod.runBackendChain({
-            config: effectiveBackendConfig,
+            config: { ...cfg, backends: [routeBackend] },
             targetAgent: spec.targetAgent,
             isCrossAgent: spec.isCrossAgent,
             model: spec.model,
@@ -3605,6 +3688,20 @@ async function runCliReview(opts) {
           return;
         }
         const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+        const backendFailure = backendsMod.classifyBackendFailure(chainRes);
+        if (backendFailure.level === 'backend') {
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend ${routeBackend} unavailable (${detail})`, error: null, timedOut: false, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+          failed = true;
+          hasAgyStderrError = false;
+          emptyOutput = true;
+          backendUnavailable = true;
+          attemptCandIdx = candidateModels.length;
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Backend ${routeBackend} unavailable (${detail}); falling back to next backend...\n`);
+          }
+          continue;
+        }
+        const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
         if (chainRes.rateLimited) {
           const reasonDetail = String(chainRes.rateLimitReason || detail).trim();
           res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: false, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
@@ -3616,8 +3713,7 @@ async function runCliReview(opts) {
           }
           if (!quiet) {
             const lockPart = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
-            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
-            const fallbackPart = nextModel ? `. Falling back to ${nextModel}...` : '';
+            const fallbackPart = nextModel ? `. Falling back to ${nextModel} on same backend...` : '';
             process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
           }
           if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
@@ -3631,57 +3727,34 @@ async function runCliReview(opts) {
           hasAgyStderrError = false;
           emptyOutput = true;
           if (!quiet) {
-            const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
-            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
-            const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
+            const backendLabel = String(chainRes.timedOutBackend || routeBackend || 'backend').toUpperCase();
+            const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel} on same backend...` : '';
             process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
           }
           if (!hasFallbackBudget) break;
           continue;
         }
-        if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
-          const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
-          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
-          failed = true;
-          hasAgyStderrError = false;
-          emptyOutput = true;
-          const cls = accel.classifyModelFailure(res);
-          if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
-            accel.markModelCooldown('antigravity', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
-          }
-          if (!quiet) {
-            process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
-          }
-          if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
-          continue;
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Review failed for ${activeModel} via ${routeBackend} (${detail})`, error: null, timedOut: overallDeadline - Date.now() <= 0, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+        failed = true;
+        hasAgyStderrError = false;
+        emptyOutput = true;
+        const cls = accel.classifyModelFailure(res);
+        if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+          accel.markModelCooldown('antigravity', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
         }
-        const cliFallbackModel = stripSameAgentPrefix(spec.model || activeModel);
-        if (cliFallbackModel && SUBAGENT_ONLY_TIERS.has(cliFallbackModel.toLowerCase())) {
-          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for tier model ${activeModel} (${detail})`, error: null, timedOut: Boolean(chainRes.timedOut), stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
-          failed = true;
-          hasAgyStderrError = false;
-          emptyOutput = true;
-          if (!quiet) {
-            process.stderr.write(`[Review Gate] Skipping agy CLI fallback for tier model ${activeModel} (${detail})\n`);
-          }
-          continue;
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Model ${activeModel} failed via ${routeBackend} (${detail})${nextModel ? `; falling back to ${nextModel} on same backend...` : ''}\n`);
         }
-        const cliRemainingMs = overallDeadline - Date.now();
-        if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
-          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
-          failed = true;
-          hasAgyStderrError = false;
-          emptyOutput = true;
-          if (!quiet) {
-            process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
-          }
-          break;
-        }
-        passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
-        passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-        if (!quiet && detail) {
-          process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
-        }
+        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+        continue;
+      }
+      if (spec.isCrossAgent) {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Cross-agent model ${activeModel} cannot run via CLI backend`, error: null, timedOut: false, stalled: false, reads: 0, thinkingTokens: 0, thinkingChars: 0, outputTokens: 0 };
+        failed = true;
+        hasAgyStderrError = false;
+        emptyOutput = true;
+        if (!quiet) process.stderr.write(`[Review Gate] Model ${activeModel} skipped on CLI backend (cross-agent)\n`);
+        continue;
       }
       if (liveTracker) {
         if (!liveTracker.isFinished()) {
@@ -3697,6 +3770,16 @@ async function runCliReview(opts) {
         sessionId: scopedConvId,
         backend: 'cli'
       });
+      const warmKey = accel.buildWarmSessionKey({ cwd: effectiveCwd, parentSessionId, model: activeModel, effort: spec.effort || '', agentName });
+      const warmEntry = warmReuseEnabled ? accel.getWarmSession('antigravity', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
+      const warmResumeId = String(warmEntry?.sessionId || '');
+      if (warmResumeId) {
+        warmConvIds.add(warmResumeId);
+        recordPendingAgyConversation(warmResumeId, {
+          warm: true,
+          expiresAt: Date.now() + warmIdleMinutes * 60_000
+        });
+      }
 
       const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {
         const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
@@ -3709,7 +3792,7 @@ async function runCliReview(opts) {
           for (const d of addDirs) agyArgs.push('--add-dir', d);
           if (agentName) agyArgs.push('--agent', agentName);
           if (convId) agyArgs.push('--conversation', convId);
-          const cliModel = stripSameAgentPrefix(activeModel);
+          const cliModel = stripSameAgentPrefix(spec.model || activeModel);
           if (cliModel && cliModel.toLowerCase() !== 'inherit' && !SUBAGENT_TIERS.has(cliModel.toLowerCase())) {
             agyArgs.push('--model', cliModel);
           }
@@ -3944,7 +4027,7 @@ async function runCliReview(opts) {
         conversationId: ''
       };
     } else {
-      res = await runSingleAgyPass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
+      res = await runSingleAgyPass(prompt, { resumeId: warmResumeId || (totalAttempts === 1 ? prevSessionId : '') });
     }
 
     hasAgyStderrError = /\bAGY_ERROR:/m.test(res.stderr || '');
@@ -3952,6 +4035,22 @@ async function runCliReview(opts) {
     failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || hasAgyStderrError || emptyOutput;
     if (!failed) {
       accel.clearModelCooldown('antigravity', activeModel);
+      if (warmReuseEnabled && !shardPlan.enabled && res.conversationId) {
+        const saved = accel.saveWarmSession('antigravity', warmKey, {
+          sessionId: res.conversationId,
+          model: activeModel,
+          effort: spec.effort || '',
+          idleTimeoutMinutes: warmIdleMinutes
+        });
+        if (saved) {
+          const warmSid = String(res.conversationId).trim();
+          warmConvIds.add(warmSid);
+          recordPendingAgyConversation(warmSid, {
+            warm: true,
+            expiresAt: Date.now() + warmIdleMinutes * 60_000
+          });
+        }
+      }
       break;
     }
     const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
@@ -3965,7 +4064,14 @@ async function runCliReview(opts) {
         detail: cls.detail
       });
     }
-    if (cls.shouldFallback === false) break;
+    if (cls.shouldFallback === false) {
+      backendUnavailable = true;
+      attemptCandIdx = candidateModels.length;
+      if (!quiet) {
+        process.stderr.write(`[Review Gate] Backend cli unavailable (${cls.detail || cls.reason}); falling back to next backend...\n`);
+      }
+      continue;
+    }
     if (candIdx + 1 < candidateModels.length) {
       const nextModel = candidateModels[candIdx + 1];
       const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
@@ -3975,7 +4081,8 @@ async function runCliReview(opts) {
 
     if (failed && !opts.hasModelFlag) {
       const fallbackTierSet = hasExplicitNonCliBackends(cfg) ? SUBAGENT_ONLY_TIERS : SUBAGENT_TIERS;
-      const tierFallback = getConfigModels(cfg).find((m) => fallbackTierSet.has(m));
+      const tierFallbackRaw = getConfigModels(cfg).find((m) => fallbackTierSet.has(normalizeTierName(m)));
+      const tierFallback = tierFallbackRaw ? normalizeTierName(tierFallbackRaw) : '';
       if (tierFallback) {
         process.stderr.write(`[Review Gate] All exact model(s) failed; fallback tier "${tierFallback}" is configured — call invoke_subagent with TypeName: "research", Model: "${tierFallback}", Role: "Independent Reviewer".\n`);
       }
@@ -4011,15 +4118,22 @@ async function runCliReview(opts) {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: (failed || (!wantContinue && effSessionPersistence !== 'keep')) ? '' : (res.conversationId || ''),
+        sessionId: (failed || (!wantContinue && effSessionPersistence !== 'keep' && !warmReuseEnabled)) ? '' : (res.conversationId || ''),
         files: currentSnapshots
       });
     }
-    if (!failed && wantContinue && useCache && !hasUnreadableSnapshot && !shardPlan.enabled && res.conversationId) {
+    if (!failed && !shardPlan.enabled && res.conversationId && (warmConvIds.has(String(res.conversationId).trim()) || (wantContinue && useCache && !hasUnreadableSnapshot))) {
       const keptId = String(res.conversationId).trim();
       protectedConvIds.add(keptId);
       createdChildConvIds.delete(keptId);
-      clearPendingAgyConversations([keptId]);
+      if (warmConvIds.has(keptId)) {
+        recordPendingAgyConversation(keptId, {
+          warm: true,
+          expiresAt: Date.now() + warmIdleMinutes * 60_000
+        });
+      } else {
+        clearPendingAgyConversations([keptId]);
+      }
     }
     const fallbackErrText = [res.parsedError, hasAgyStderrError ? res.stderr : '', res.error?.message].filter(Boolean).join('\n').trim();
     writePendingReviewReport({
@@ -4063,14 +4177,17 @@ async function runCliReview(opts) {
       ? (res.status ?? 1)
       : ((res.parsedError || hasAgyStderrError || emptyOutput) ? 1 : 0);
   } finally {
+    const warmProtectedConvIds = warmReuseEnabled ? warmConvIds : new Set();
+    const cleanupProtectedConvIds = new Set([...protectedConvIds, ...warmProtectedConvIds]);
     const orphanConvIds = effSessionPersistence !== 'keep'
-      ? collectDeadOrphanAgyConversations(protectedConvIds)
+      ? collectDeadOrphanAgyConversations(cleanupProtectedConvIds)
       : [];
-    const allCleanupIds = [...new Set([...createdChildConvIds, ...orphanConvIds])];
+    const allCleanupIds = [...new Set([...createdChildConvIds, ...orphanConvIds])]
+      .filter((id) => !warmProtectedConvIds.has(id));
     const cleanedIds = await cleanupEphemeralAgyConversations(allCleanupIds, {
       mode: effSessionPersistence,
       target,
-      protectedConvIds,
+      protectedConvIds: cleanupProtectedConvIds,
       quiet
     });
     if (cleanedIds.length > 0) clearPendingAgyConversations(cleanedIds);
@@ -4164,6 +4281,10 @@ function writeOrphanLedger(entries) {
       const createdAt = Number(meta.createdAt) || 0;
       if (createdAt > 0 && now - createdAt > ORPHAN_LEDGER_TTL_MS) continue;
       pruned[id] = { pid: Number(meta.pid) || 0, createdAt: createdAt || now };
+      if (meta.warm === true) {
+        pruned[id].warm = true;
+        pruned[id].expiresAt = Number(meta.expiresAt) || 0;
+      }
     }
     const res = writeLiveFileAtomic(ledgerPath, JSON.stringify(pruned));
     if (res?.failedTmpPath) trashFileSafe(res.failedTmpPath);
@@ -4172,19 +4293,35 @@ function writeOrphanLedger(entries) {
   }
 }
 
-function recordPendingAgyConversation(convId) {
+function recordPendingAgyConversation(convId, { warm = false, expiresAt = 0 } = {}) {
   const id = String(convId || '').trim();
   if (!SAFE_CONVERSATION_ID_RE.test(id)) return;
   const entries = readOrphanLedger();
-  entries[id] = { pid: process.pid, createdAt: Date.now() };
+  const previous = entries[id] && typeof entries[id] === 'object' ? entries[id] : {};
+  entries[id] = { pid: process.pid, createdAt: Number(previous.createdAt) || Date.now() };
+  if (warm) {
+    entries[id].warm = true;
+    entries[id].expiresAt = Number(expiresAt) || Date.now();
+  } else if (previous.warm === true) {
+    entries[id].warm = true;
+    entries[id].expiresAt = Number(previous.expiresAt) || 0;
+  }
   writeOrphanLedger(entries);
 }
 
 function collectDeadOrphanAgyConversations(protectedConvIds = new Set()) {
   const entries = readOrphanLedger();
   const dead = [];
+  const now = Date.now();
   for (const [id, meta] of Object.entries(entries)) {
     if (!SAFE_CONVERSATION_ID_RE.test(id) || protectedConvIds.has(id)) continue;
+    if (meta?.warm === true) {
+      const expiresAt = Number(meta.expiresAt) || 0;
+      if (expiresAt > now) continue;
+      dead.push(id);
+      if (dead.length >= MAX_ORPHAN_SWEEP_PER_RUN) break;
+      continue;
+    }
     const pid = Number(meta?.pid) || 0;
     if (pid === process.pid || !isPidAlive(pid)) {
       dead.push(id);
@@ -4440,6 +4577,7 @@ async function main() {
   try {
     const transcriptPath = payload.transcriptPath || payload.transcript_path;
     const steps = getCurrentTurnSteps(transcriptPath);
+    await ensureBackendsForModelKeys();
     const analysis = analyzeTurn(steps, config);
     if (analysis.needsReview) {
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
@@ -4453,7 +4591,8 @@ async function main() {
       const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'antigravity');
       const activePrimary = modelPlan.candidates[0] || config.model;
-      const isTierPrimary = SUBAGENT_ONLY_TIERS.has(activePrimary) || (activePrimary === 'inherit' && !hasExplicitNonCliBackends(config));
+      const activePrimaryTier = normalizeTierName(activePrimary);
+      const isTierPrimary = SUBAGENT_ONLY_TIERS.has(activePrimaryTier) || (activePrimaryTier === 'inherit' && !hasExplicitNonCliBackends(config));
       const packetPath = !isTierPrimary
         ? writeReviewRequestPacket({
             cwd: packetCwd,

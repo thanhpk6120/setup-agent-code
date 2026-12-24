@@ -84,9 +84,13 @@ export default function (pi: PiInstance) {
   let sessionStartedAt = new Date().toISOString();
   let seenStart = false;
   let pendingCompact = false;
+  let pendingEpochReset = false;
   let dirty = false;
   let blockedOnce = false;
   let lastTask = '';
+  let goal = '';
+  let userPrompts: string[] = [];
+  let assistantNotes: string[] = [];
   let lastCwd = '';
   let editedFiles: string[] = [];
   let usedTools: string[] = [];
@@ -101,6 +105,9 @@ export default function (pi: PiInstance) {
     const snapSessionId = sessionId;
     const snapCwd = ctx?.cwd || lastCwd || process.cwd();
     const snapTask = lastTask;
+    const snapGoal = goal;
+    const snapUserPrompts = [...userPrompts];
+    const snapAssistantNotes = [...assistantNotes];
     const snapFiles = [...editedFiles];
     const snapTools = [...usedTools];
     const snapObsIds = [...savedObsIds];
@@ -115,6 +122,9 @@ export default function (pi: PiInstance) {
       reason,
       sourceEvent,
       task: snapTask,
+      goal: snapGoal,
+      userPrompts: snapUserPrompts,
+      assistantNotes: snapAssistantNotes,
       editedFiles: snapFiles,
       tools: snapTools,
       savedObsIds: snapObsIds,
@@ -131,9 +141,13 @@ export default function (pi: PiInstance) {
     sessionStartedAt = new Date().toISOString();
     seenStart = false;
     pendingCompact = false;
+    pendingEpochReset = false;
     dirty = false;
     blockedOnce = false;
     lastTask = '';
+    goal = '';
+    userPrompts = [];
+    assistantNotes = [];
     lastCwd = ctx?.cwd || '';
     editedFiles = [];
     usedTools = [];
@@ -155,6 +169,7 @@ export default function (pi: PiInstance) {
   pi.on('session_compact', (event: unknown, ctx?: PiContext) => {
     if (isDisabledGate(ctx, event)) return;
     pendingCompact = true;
+    pendingEpochReset = true;
     editedFiles = [];
     usedTools = [];
   });
@@ -180,7 +195,16 @@ export default function (pi: PiInstance) {
     const priorTask = lastTask;
     const trimmedPrompt = String(prompt || '').trim();
     if (trimmedPrompt && !isSynth && !isTrivial && !isContinuation && !recallMod?.isCompactCommandPrompt?.(trimmedPrompt)) {
+      if (pendingEpochReset) {
+        goal = '';
+        userPrompts = [];
+        assistantNotes = [];
+        pendingEpochReset = false;
+      }
       lastTask = trimmedPrompt;
+      if (!goal) goal = trimmedPrompt;
+      if (!userPrompts.includes(trimmedPrompt)) userPrompts.push(trimmedPrompt);
+      if (userPrompts.length > 6) userPrompts = userPrompts.slice(-6);
     }
 
     let reason = '';
@@ -333,7 +357,31 @@ export default function (pi: PiInstance) {
   });
 
   pi.on('agent_end', (event: unknown, ctx?: PiContext) => {
-    if (isDisabledGate(ctx, event) || !dirty) return;
+    if (isDisabledGate(ctx, event)) return;
+    const endObj = (event && typeof event === 'object' ? event : {}) as Record<string, unknown>;
+    let noteText = '';
+    if (Array.isArray(endObj.messages)) {
+      for (let i = endObj.messages.length - 1; i >= 0; i--) {
+        const m = endObj.messages[i] as Record<string, unknown> | null;
+        if (m && m.role === 'assistant') {
+          const text = extractText(m.content ?? m.text ?? m.parts);
+          if (text && text.length >= 20) {
+            noteText = text;
+            break;
+          }
+        }
+      }
+    }
+    if (!noteText) noteText = extractText(endObj.message ?? endObj.content ?? endObj.text ?? endObj.output ?? endObj.result);
+    const noteAdded = Boolean(noteText && noteText.length >= 20 && !assistantNotes.includes(noteText));
+    if (noteAdded) {
+      assistantNotes.push(noteText);
+      if (assistantNotes.length > 6) assistantNotes = assistantNotes.slice(-6);
+    }
+    if (noteAdded && endObj.willContinue !== true && (Date.now() - lastCheckpointAt) >= 45_000) {
+      void flushCheckpoint('agent-end-note', 'omp.agent_end', ctx).catch(() => {});
+    }
+    if (!dirty) return;
     if (blockedOnce) {
       dirty = false;
       blockedOnce = false;

@@ -12,6 +12,9 @@ const _SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
 const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
 const accel = await import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
+const _BROKER_LOCAL = path.join(_SELF_DIR, 'review-gate-acp-broker.mjs');
+const _BROKER_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-acp-broker.mjs');
+const { trashFileSafe } = await import(pathToFileURL(fs.existsSync(_BROKER_LOCAL) ? _BROKER_LOCAL : _BROKER_COMMON).href);
 const _BACKENDS_LOCAL = path.join(_SELF_DIR, 'review-gate-backends.mjs');
 const _BACKENDS_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-backends.mjs');
 let _backendsPromise = null;
@@ -68,10 +71,32 @@ function isValidConfiguredModel(rawModel) {
   return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
 }
 
+function stripSameAgentPrefixOmpRunner(rawModel) {
+  return String(rawModel || '').trim().replace(/^omp:/i, '');
+}
+
 function normalizeConfiguredModel(rawModel) {
   const val = typeof rawModel === 'string' ? rawModel.trim() : '';
   if (!val || !isValidConfiguredModel(val)) return '';
-  return val.toLowerCase() === 'inherit' ? 'inherit' : val;
+  return stripSameAgentPrefixOmpRunner(val).toLowerCase() === 'inherit' ? 'inherit' : val;
+}
+
+async function canonicalizeConfiguredModelForRunner(rawModel, runner, configModels) {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const list = Array.isArray(configModels) ? configModels.filter((m) => typeof m === 'string' && m.trim()) : [];
+  if (list.length === 0) return raw;
+  try {
+    const backends = await getBackends();
+    if (typeof backends?.normalizeModelKey === 'function') {
+      const targetKey = backends.normalizeModelKey(raw, runner);
+      const match = list.find((m) => backends.normalizeModelKey(m, runner) === targetKey);
+      if (match) return match;
+    }
+  } catch {}
+  const lower = raw.toLowerCase();
+  const match = list.find((m) => m.toLowerCase() === lower);
+  return match || raw;
 }
 
 function getConfigPath() {
@@ -329,6 +354,118 @@ function getPacketTempRoot({ create = true } = {}) {
     return fallback;
   }
 }
+
+const LIVE_STATE_PREFIX = 'live-';
+const LIVE_STATE_STALE_MS = 24 * 60 * 60 * 1000;
+let liveStateFile = null;
+let liveState = null;
+
+function getLiveStateDir() {
+  const override = (process.env.REVIEW_GATE_PACKET_DIR || '').trim();
+  const base = override
+    ? path.dirname(path.resolve(override))
+    : (process.platform === 'win32' && process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'omp-review-gate')
+      : (process.platform !== 'win32'
+        ? path.join(os.homedir(), '.cache', 'omp-review-gate')
+        : path.join(os.tmpdir(), 'omp-review-gate')));
+  return path.join(base, 'live');
+}
+
+function retireLiveFile(filePath) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return;
+    fs.writeFileSync(filePath, '', { encoding: 'utf8', mode: 0o600 });
+    trashFileSafe(filePath);
+  } catch {}
+}
+
+function livePidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function pruneStaleLiveFiles(dir) {
+  try {
+    const now = Date.now();
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.startsWith(LIVE_STATE_PREFIX) || !entry.name.endsWith('.json')) continue;
+      const full = path.join(dir, entry.name);
+      if (liveStateFile && full === liveStateFile) continue;
+      try {
+        const st = fs.statSync(full);
+        const age = now - st.mtimeMs;
+        if (age > LIVE_STATE_STALE_MS) {
+          retireLiveFile(full);
+          continue;
+        }
+        if (age <= 5 * 60 * 1000) continue;
+        let rec = null;
+        try { rec = JSON.parse(fs.readFileSync(full, 'utf8')); } catch {}
+        const dead = !livePidAlive(Number(rec?.pid) || 0);
+        if (dead || !rec || rec.status !== 'running') {
+          // Scrub review text in place (cheap, no PowerShell spawn); old files are trashed above.
+          try { fs.writeFileSync(full, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function writeLiveState(patch = {}) {
+  try {
+    const dir = getLiveStateDir();
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!liveStateFile) {
+      liveStateFile = path.join(dir, `${LIVE_STATE_PREFIX}${process.pid}.json`);
+      pruneStaleLiveFiles(dir);
+    }
+    const now = Date.now();
+    liveState = {
+      version: 1,
+      pid: process.pid,
+      startedAt: liveState?.startedAt || now,
+      cwd: liveState?.cwd || process.cwd(),
+      sessionId: liveState?.sessionId || String(process.env.PI_SESSION_ID || '').trim(),
+      model: '',
+      backend: '',
+      status: 'running',
+      reads: 0,
+      thinkingChars: 0,
+      thinkingTokens: 0,
+      outputTokens: 0,
+      lastActivity: 'starting',
+      lastThinking: '',
+      lastMessage: '',
+      thinkingStep: '',
+      message: '',
+      ...(liveState || {}),
+      ...patch,
+      updatedAt: now
+    };
+    fs.writeFileSync(liveStateFile, JSON.stringify(liveState), { encoding: 'utf8', mode: 0o600 });
+  } catch {}
+}
+
+// Called on process exit/finally: scrub review text, then retire the live record
+// (idempotent; second call is a no-op once liveStateFile is cleared).
+function clearLiveState() {
+  try {
+    if (!liveStateFile) return;
+    const target = liveStateFile;
+    liveStateFile = null;
+    if (!fs.existsSync(target)) return;
+    fs.writeFileSync(target, '', { encoding: 'utf8', mode: 0o600 });
+    trashFileSafe(target);
+  } catch {}
+}
+
+process.on('exit', clearLiveState);
 
 function trashDirSafe(dirPath) {
   if (!dirPath || !fs.existsSync(dirPath)) return;
@@ -870,19 +1007,31 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
     let stderr = '';
     let lineBuf = '';
     let hardTimer = null;
-    let stallTimer = null;
     let heartbeatTimer = null;
     const startTime = Date.now();
     let toolCount = 0;
     let totalThinkingChars = 0;
     let lastActivity = 'initializing';
     let lastThinkEmitAt = 0;
+    let lastLiveWriteAt = 0;
+    let liveThinking = '';
     let thinkBuf = '';
     const seenToolCalls = new Set();
     let sessionId = '';
     let emittedStepStart = false;
 
+    const liveSummaryText = () => {
+      const text = currentTextParts.join('').replace(/\s+/g, ' ').trim();
+      return text.length > 200 ? text.slice(-200) : text;
+    };
+    const writeLivePatch = (patch, { force = false } = {}) => {
+      const now = Date.now();
+      if (!force && now - lastLiveWriteAt < 350) return;
+      lastLiveWriteAt = now;
+      writeLiveState({ backend: 'cli', model: model || 'inherit', status: 'running', ...patch });
+    };
     const emitProgress = (msg) => {
+      writeLiveState({ backend: 'cli', model: model || 'inherit', message: msg });
       if (quiet) return;
       try { process.stderr.write(`[Review Gate] ${msg}\n`); } catch {}
     };
@@ -891,14 +1040,23 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
       if (clean.length < minLen) return;
       thinkBuf = '';
       lastThinkEmitAt = Date.now();
+      if (clean.length > 4 || !liveThinking) {
+        liveThinking = clean.length > 200 ? clean.slice(-200) : clean;
+        writeLivePatch({ lastActivity: 'thinking', lastThinking: liveThinking, thinkingChars: totalThinkingChars }, { force: true });
+      }
       emitProgress(`[${formatElapsed(lastThinkEmitAt - startTime)}] Thinking: ${clean.length > 200 ? `${clean.slice(0, 197)}...` : clean}`);
     };
     const pushThinking = (chunk) => {
       if (typeof chunk !== 'string' || !chunk) return;
       lastActivity = 'thinking';
+      totalThinkingChars += chunk.length;
       thinkBuf += chunk;
       if (thinkBuf.length > 1024) thinkBuf = thinkBuf.slice(-1024);
       const clean = thinkBuf.replace(/\s+/g, ' ').trim();
+      if (clean) {
+        liveThinking = clean.length > 200 ? clean.slice(-200) : clean;
+        writeLivePatch({ lastActivity: 'thinking', lastThinking: liveThinking, thinkingChars: totalThinkingChars });
+      }
       const now = Date.now();
       const shouldFlush = (lastThinkEmitAt === 0 && (clean.length >= 40 || (thinkBuf.includes('\n') && clean.length >= 12)))
         || (lastThinkEmitAt > 0 && now - lastThinkEmitAt >= 3000 && clean.length >= 12);
@@ -929,17 +1087,25 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
       windowsHide: true
     });
 
-    const bumpProgress = () => {
-      if (settled || !(stallTimeoutMs > 0)) return;
-      clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
+    const watchdog = accel.createReviewWatchdog({
+      runner: 'omp',
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      stallTimeoutMs,
+      timeoutMs,
+      quiet,
+      kill: () => {
         if (settled) return;
         stalled = true;
         timedOut = true;
         killProcessTree(child.pid);
-        finish(1);
-      }, stallTimeoutMs);
-      stallTimer.unref?.();
+      },
+      onTimeout: () => { finish(1); }
+    });
+    const bumpProgress = () => {
+      if (settled) return;
+      watchdog.touch(lastActivity);
     };
     bumpProgress();
 
@@ -955,7 +1121,7 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
-      clearTimeout(stallTimer);
+      watchdog.stop();
       clearInterval(heartbeatTimer);
       try { child.stdout?.destroy(); } catch {}
       try { child.stderr?.destroy(); } catch {}
@@ -1024,11 +1190,13 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
           flushThinking(4);
           if (typeof ev.delta === 'string') currentTextParts.push(ev.delta);
           lastActivity = 'writing review';
+          writeLivePatch({ lastActivity, lastMessage: liveSummaryText() });
         } else if (evType === 'text_end') {
           if (currentTextParts.length === 0 && typeof ev.content === 'string' && ev.content.trim()) {
             currentTextParts.push(ev.content);
           }
           lastActivity = 'writing review';
+          writeLivePatch({ lastActivity, lastMessage: liveSummaryText() }, { force: true });
         } else if (evType === 'toolcall_end') {
           const tc = ev.toolCall || {};
           const name = String(tc.name || 'tool');
@@ -1040,6 +1208,7 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
           const args = tc.arguments && typeof tc.arguments === 'object' ? tc.arguments : {};
           const target = args.path || args.file_path || args.filePath || args.pattern || '';
           lastActivity = target ? `${name} ${String(target).slice(0, 64)}` : name;
+          writeLivePatch({ reads: toolCount, lastActivity, lastMessage: liveSummaryText() }, { force: true });
           emitProgress(`[${formatElapsed(Date.now() - startTime)}] ${lastActivity}`);
         }
         return;
@@ -1054,6 +1223,7 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
         const args = obj.args && typeof obj.args === 'object' ? obj.args : {};
         const target = args.path || args.file_path || args.filePath || args.pattern || '';
         lastActivity = target ? `${name} ${String(target).slice(0, 64)}` : name;
+        writeLivePatch({ reads: toolCount, lastActivity, lastMessage: liveSummaryText() }, { force: true });
         emitProgress(`[${formatElapsed(Date.now() - startTime)}] ${lastActivity}`);
         return;
       }
@@ -1110,6 +1280,10 @@ function spawnOmpReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, mod
 
     hardTimer = setTimeout(() => {
       timedOut = true;
+      accel.recordWatchdogTimeout('omp', {
+        reason: 'hard_timeout', pid: child.pid, model, backend: 'cli',
+        stalledAfterMs: 0, timeoutMs, elapsedMs: Date.now() - startTime, lastActivity
+      }, { quiet });
       killProcessTree(child.pid);
       finish(1);
     }, timeoutMs);
@@ -1127,12 +1301,14 @@ async function runCliReview(opts) {
   let candidateModels = [];
   let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
   if (opts.hasModelFlag) {
-    const explicit = (opts.model || '').trim();
-    if (!isValidConfiguredModel(explicit)) {
-      process.stderr.write(`[Review Gate] Invalid model for --run: "${explicit}"\n`);
+    const requestedModel = (opts.model || '').trim();
+    if (!isValidConfiguredModel(requestedModel)) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${requestedModel}"\n`);
       process.exitCode = 2;
       return;
     }
+    const configuredModels = getConfigModels(cfg).filter((m) => isValidConfiguredModel(m));
+    const explicit = await canonicalizeConfiguredModelForRunner(requestedModel, 'omp', configuredModels);
     candidateModels = [explicit];
     modelPlan = accel.planModelCandidates([explicit], 'omp', { explicitModel: explicit });
   } else {
@@ -1146,6 +1322,10 @@ async function runCliReview(opts) {
     candidateModels = modelPlan.candidates;
   }
   const rawModel = candidateModels[0];
+  const defaultBackend = Array.isArray(cfg.backends) && cfg.backends.length > 0 ? String(cfg.backends[0]) : 'acp';
+  let configuredBackend = defaultBackend;
+  const liveSessionId = String(opts.sessionId || '').trim() || String(process.env.PI_SESSION_ID || '').trim();
+  writeLiveState({ model: rawModel, backend: configuredBackend, sessionId: liveSessionId, message: 'preparing review...' });
   let packetData = null;
   let resolvedPacketPath = null;
   let packetToCleanup = null;
@@ -1209,6 +1389,7 @@ async function runCliReview(opts) {
       : null;
     const scopeKey = accel.normalizeScopeKey(effectiveFiles, effectiveCwd);
     const parentSessionId = String(opts.sessionId || packetData?.sessionId || 'default').trim() || 'default';
+    if (parentSessionId !== 'default') writeLiveState({ sessionId: parentSessionId });
     const ckptRunner = parentSessionId !== 'default' ? `omp:${parentSessionId}` : 'omp';
     const ckptPath = accel.getCheckpointPath({ cwd: effectiveCwd, gitRoot: changes.gitRoot, scopeKey, runner: ckptRunner });
     const useCache = !opts.noCache && process.env.REVIEW_GATE_NO_CACHE !== '1' && process.env.REVIEW_GATE_NO_CACHE !== 'true';
@@ -1307,31 +1488,44 @@ async function runCliReview(opts) {
     const isOmpResultFailed = (r) => Boolean(!r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim());
     const overallDeadline = Date.now() + timeoutMs;
     const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-    const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+    const modelSpecMod = await getBackends();
+    const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
     const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+    const anyCrossAgent = candidateModels.some((m) => modelSpecMod.parseAgentModelSpec(m, 'omp').isCrossAgent);
+    const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+      ? backendCfg.backends
+      : ['cli'];
+    const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
+    const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
+    let totalAttempts = 0;
     let activeModel = candidateModels[0];
     let res = null;
     let emptyOutput = true;
     let failed = true;
 
-    for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+    for (const routeBackend of routeBackends) {
+      let backendUnavailable = false;
+      let finalSuccess = false;
+      for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
       const remainingMs = overallDeadline - Date.now();
-      if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
+      if (totalAttempts > 0 && remainingMs <= minFallbackBudgetMs) {
         process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+        backendUnavailable = false;
         break;
       }
-      let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+      let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
       let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
       const rawCandidateModel = candidateModels[candIdx];
-      const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'omp') : { targetAgent: 'omp', model: rawCandidateModel, effort: '', isCrossAgent: false };
+      const spec = modelSpecMod.parseAgentModelSpec(rawCandidateModel, 'omp');
       activeModel = rawCandidateModel;
+      totalAttempts += 1;
+      writeLiveState({ model: activeModel });
 
-      if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
-        const effectiveBackendConfig = parentSessionId === 'default'
-          ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
-          : cfg;
+      if (routeBackend !== 'cli' && backendsMod) {
+        configuredBackend = routeBackend;
+        writeLiveState({ model: activeModel, backend: configuredBackend, message: `starting ${configuredBackend} review...` });
         const chainRes = await backendsMod.runBackendChain({
-          config: effectiveBackendConfig,
+          config: { ...cfg, backends: [routeBackend] },
           targetAgent: spec.targetAgent,
           isCrossAgent: spec.isCrossAgent,
           model: spec.model,
@@ -1343,7 +1537,27 @@ async function runCliReview(opts) {
           stallTimeoutMs: passStallTimeoutMs,
           agentName: spec.isCrossAgent ? undefined : agentName,
           mcpPolicy: effMcp,
-          quiet
+          quiet,
+          onBackendStart: (backend) => {
+            configuredBackend = backend;
+            writeLiveState({ model: activeModel, backend, message: `starting ${backend} review...` });
+          },
+          onProgress: (evt) => {
+            const patch = { model: activeModel, backend: configuredBackend, status: 'running' };
+            if (Number.isFinite(evt?.reads)) patch.reads = evt.reads;
+            if (typeof evt?.lastActivity === 'string' && evt.lastActivity.trim()) patch.lastActivity = evt.lastActivity.trim();
+            if (typeof evt?.lastThinking === 'string') patch.lastThinking = evt.lastThinking;
+            if (typeof evt?.lastMessage === 'string') patch.lastMessage = evt.lastMessage;
+            if (typeof evt?.thinkingStep === 'string') patch.thinkingStep = evt.thinkingStep;
+            if (Number.isFinite(evt?.thinkingTokens)) patch.thinkingTokens = evt.thinkingTokens;
+            if (Number.isFinite(evt?.outputTokens)) patch.outputTokens = evt.outputTokens;
+            const bits = [];
+            if (patch.reads > 0) bits.push(`${patch.reads} reads`);
+            const act = String(patch.thinkingStep || patch.lastActivity || patch.lastMessage || '').replace(/\s+/g, ' ').trim();
+            if (act) bits.push(act.slice(0, 140));
+            patch.message = bits.join(' · ') || 'reviewing...';
+            writeLiveState(patch);
+          }
         });
         if (chainRes.handled && String(chainRes.text || '').trim()) {
           const outText = String(chainRes.text).trim();
@@ -1385,39 +1599,50 @@ async function runCliReview(opts) {
           if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
           continue;
         }
-        if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
-          const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
-          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
+        const backendFailure = backendsMod.classifyBackendFailure(chainRes);
+        if (backendFailure.level === 'backend') {
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend ${routeBackend} unavailable (${detail})`, error: null, timedOut: false, stalled: false };
           failed = true;
           emptyOutput = true;
-          const cls = accel.classifyModelFailure(res);
-          if (cls.shouldCooldown && cfg.cooldownMinutes > 0) accel.markModelCooldown('omp', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
-          if (!quiet) process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
-          if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
-          continue;
-        }
-        const cliRemainingMs = overallDeadline - Date.now();
-        if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
-          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false };
-          failed = true;
-          emptyOutput = true;
+          backendUnavailable = true;
+          if (!quiet) process.stderr.write(`[Review Gate] Backend ${routeBackend} unavailable (${detail}); falling back to next backend...\n`);
           break;
         }
-        passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
-        passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-        if (!quiet && detail) process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
+        const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Review failed for ${activeModel} via ${routeBackend} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        const cls = accel.classifyModelFailure(res);
+        if (cls.shouldCooldown && cfg.cooldownMinutes > 0) accel.markModelCooldown('omp', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
+        if (!quiet) {
+          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+          process.stderr.write(`[Review Gate] Model ${activeModel} failed via ${routeBackend} (${detail})${nextModel ? `; trying ${nextModel} on same backend...` : ''}\n`);
+        }
+        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+        continue;
       }
 
-      const cliModel = spec.isCrossAgent ? '' : String(spec.model || (activeModel.toLowerCase() === 'inherit' ? '' : activeModel)).trim();
+      if (spec.isCrossAgent) {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Cross-agent model ${activeModel} cannot run via CLI backend`, error: null, timedOut: false, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        if (!quiet) process.stderr.write(`[Review Gate] Model ${activeModel} skipped on CLI backend (cross-agent)\n`);
+        continue;
+      }
+      const sameAgentModel = stripSameAgentPrefixOmpRunner(activeModel);
+      const cliModel = spec.isCrossAgent ? '' : String(spec.model || (sameAgentModel.toLowerCase() === 'inherit' ? '' : sameAgentModel)).trim();
       const ompArgs = [
         '-p', '--mode', 'json',
         '--no-tools', '--tools', 'read,grep,glob',
         '--agent-name', agentName || 'advisor-readonly',
         '--no-skills', '--no-context-files', '--no-rules', '--no-lsp'
       ];
-      if (effSessionPersistence === 'none') ompArgs.push('--no-session');
+      if (effSessionPersistence === 'none' && !warmReuseEnabled) ompArgs.push('--no-session');
       ompArgs.push('--cwd', effectiveCwd);
       if (cliModel && cliModel.toLowerCase() !== 'inherit') ompArgs.push('--model', cliModel);
+      const warmKey = accel.buildWarmSessionKey({ cwd: effectiveCwd, parentSessionId, model: activeModel, effort: spec.effort || '', agentName: agentName || 'advisor-readonly' });
+      const warmEntry = warmReuseEnabled ? accel.getWarmSession('omp', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
+      const warmResumeId = String(warmEntry?.sessionId || '');
       const runSingleOmpPass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
         const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
         const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
@@ -1441,6 +1666,7 @@ async function runCliReview(opts) {
         const shardQueue = [...shardPlan.shards];
         const shardOutputs = new Array(shardPlan.shards.length);
         const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
+        writeLiveState({ model: activeModel, backend: 'cli', message: `parallel review (${shardPlan.shards.length} workers)...` });
         if (!quiet) {
           process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
         }
@@ -1542,12 +1768,16 @@ async function runCliReview(opts) {
           sessionId: ''
         };
       } else {
-        res = await runSingleOmpPass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
+        res = await runSingleOmpPass(prompt, { resumeId: warmResumeId || (totalAttempts === 1 ? prevSessionId : '') });
       }
       emptyOutput = !res.parsedText || !res.parsedText.trim();
       failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
       if (!failed) {
         accel.clearModelCooldown('omp', activeModel);
+        if (warmReuseEnabled && res.sessionId) {
+          accel.saveWarmSession('omp', warmKey, { sessionId: res.sessionId, model: activeModel, effort: spec.effort || '', idleTimeoutMinutes: warmIdleMinutes });
+        }
+        finalSuccess = true;
         break;
       }
       const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
@@ -1555,12 +1785,18 @@ async function runCliReview(opts) {
         : accel.classifyModelFailure(res);
       const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
       if (locked) accel.markModelCooldown('omp', activeModel, { cooldownMinutes: cfg.cooldownMinutes, reason: cls.reason, detail: cls.detail });
-      if (cls.shouldFallback === false) break;
+      if (cls.shouldFallback === false) {
+        backendUnavailable = true;
+        if (!quiet) process.stderr.write(`[Review Gate] Backend cli unavailable (${cls.detail || cls.reason}); falling back to next backend...\n`);
+        break;
+      }
       if (candIdx + 1 < candidateModels.length) {
         const nextModel = candidateModels[candIdx + 1];
         const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
-        process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
+        process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel} on same backend...\n`);
       }
+      }
+      if (finalSuccess || !backendUnavailable) break;
     }
 
     const verdict = res.stalled
@@ -1571,7 +1807,7 @@ async function runCliReview(opts) {
       accel.saveCheckpoint(ckptPath, {
         status: failed ? 'error' : 'done', headCommit: changes.headCommit, model: activeModel, round: incrementalPlan.round,
         verdict, findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep')) ? (res.sessionId || '') : '',
+        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep' || warmReuseEnabled)) ? (res.sessionId || '') : '',
         files: currentSnapshots
       });
     }
@@ -1605,12 +1841,18 @@ async function runCliReview(opts) {
       }
       pruneStalePackets(getPacketTempRoot({ create: false }));
     }
+    clearLiveState();
   }
 }
 
 const cliOpts = parseCliArgs(process.argv.slice(2));
 if (cliOpts.clearCooldown && !cliOpts.run) {
-  const target = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+  const requestedTarget = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+  let target = requestedTarget;
+  if (requestedTarget !== '*') {
+    const configuredModels = getConfigModels(loadConfig()).filter((m) => isValidConfiguredModel(m));
+    target = await canonicalizeConfiguredModelForRunner(requestedTarget, 'omp', configuredModels);
+  }
   accel.clearModelCooldown('omp', target);
   process.stdout.write(`[Review Gate] Cleared cooldown for ${target === '*' ? 'all models' : target}\n`);
 } else if (cliOpts.run && !cliOpts.clearCooldown) {

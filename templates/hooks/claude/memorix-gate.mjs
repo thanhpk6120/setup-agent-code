@@ -218,6 +218,8 @@ function extractSessionStartedAt(steps, transcriptPath) {
 
 function extractSessionSnapshot(steps, afterIdx = -1) {
   let task = '';
+  let goal = '';
+  const userPrompts = [];
   const editedFiles = [];
   const tools = [];
   const commandHighlights = [];
@@ -233,7 +235,13 @@ function extractSessionSnapshot(steps, afterIdx = -1) {
       const isCmd = recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(txt) : /^\/compact\b/i.test(txt);
       const isTriv = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(txt) : false;
       const isCont = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(txt) : false;
-      if (txt && !isCmd && !isTriv && !isCont) task = txt;
+      if (txt && !isCmd && !isTriv && !isCont) {
+        task = txt;
+        if (i > afterIdx) {
+          if (!goal) goal = txt;
+          if (!userPrompts.includes(txt)) userPrompts.push(txt);
+        }
+      }
     }
     const calls = extractToolCalls(st);
     for (const call of calls) {
@@ -270,10 +278,12 @@ function extractSessionSnapshot(steps, afterIdx = -1) {
   }
   return {
     task,
+    goal,
+    userPrompts,
     editedFiles: [...new Set(editedFiles)],
     tools: [...new Set(tools)],
     commandHighlights: [...new Set(commandHighlights)],
-    assistantNotes: assistantNotes.slice(-3),
+    assistantNotes: assistantNotes.slice(-6),
     savedObsIds,
     memorixSessionId
   };
@@ -430,6 +440,8 @@ async function handlePreCompact(payload, sourceEvent = 'PreCompact') {
     reason: String(payload.trigger || payload.reason || 'pre-compact'),
     sourceEvent,
     task: snap.task,
+    goal: snap.goal,
+    userPrompts: snap.userPrompts,
     compactGuidance: focusHint,
     editedFiles: snap.editedFiles,
     tools: snap.tools,
@@ -494,6 +506,8 @@ async function handlePostCompact(payload) {
     reason: 'post-compact-summary',
     sourceEvent: 'PostCompact',
     task: snap.task,
+    goal: snap.goal,
+    userPrompts: snap.userPrompts,
     editedFiles: snap.editedFiles,
     tools: snap.tools,
     assistantNotes: [...snap.assistantNotes, hostSummary],
@@ -522,6 +536,8 @@ async function saveRecoveryCheckpointFromSteps(payload, steps, transcriptPath, r
       reason,
       sourceEvent,
       task: snap.task,
+      goal: snap.goal,
+      userPrompts: snap.userPrompts,
       editedFiles: snap.editedFiles,
       tools: snap.tools,
       assistantNotes: snap.assistantNotes,
@@ -862,6 +878,8 @@ async function handlePost(payload) {
           reason: 'memorix-ref',
           sourceEvent: 'PostToolUse',
           task: snap.task,
+          goal: snap.goal,
+          userPrompts: snap.userPrompts,
           editedFiles: snap.editedFiles,
           tools: snap.tools,
           assistantNotes: snap.assistantNotes,

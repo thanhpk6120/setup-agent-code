@@ -485,47 +485,66 @@ async function runReview({ cfg, cwd, sessionId, prompt, accel, backends, overrid
   const candidates = plan.candidates.length > 0 ? plan.candidates : cfg.models.slice(0, 1);
   if (candidates.length === 0) candidates.push('dsh:inherit');
   const runChain = overrideRunChain || backends.runBackendChain;
+  const routeBackends = Array.isArray(cfg.backends) && cfg.backends.length > 0 ? cfg.backends : ['acp'];
   let lastReason = '';
-  for (const rawModel of candidates) {
-    const spec = backends.parseAgentModelSpec(rawModel, 'dsh');
-    if (!spec || !spec.targetAgent) continue;
-    let result;
-    try {
-      result = await runChain({
-        config: { ...cfg, backends: cfg.backends },
-        targetAgent: spec.targetAgent,
-        isCrossAgent: spec.isCrossAgent,
-        model: spec.model,
-        effort: spec.effort,
-        cwd,
-        parentSessionId: sessionId || 'default',
-        prompt,
-        timeoutMs: cfg.timeoutMs,
-        stallTimeoutMs: typeof accel.resolveStallTimeoutMs === 'function' ? accel.resolveStallTimeoutMs(cfg.timeoutMs) : 0,
-        quiet: true,
-        allowUnenforcedOrca: cfg.allowUnenforcedOrca === true,
-        mcpPolicy: cfg.mcp
-      });
-    } catch (err) {
-      lastReason = String(err?.message || err);
+  for (const routeBackend of routeBackends) {
+    if (routeBackend === 'cli' && !overrideRunChain) {
+      lastReason = 'cli runner unavailable for dsh';
       continue;
     }
-    const text = String(result?.text || '').trim();
-    if (result?.handled && text) {
-      accel.clearModelCooldown('dsh', rawModel);
-      return { ok: true, text, backend: result.backend || 'acp', model: rawModel };
+    let backendUnavailable = false;
+    for (const rawModel of candidates) {
+      const spec = backends.parseAgentModelSpec(rawModel, 'dsh');
+      if (!spec || !spec.targetAgent) continue;
+      let result;
+      try {
+        result = await runChain({
+          config: { ...cfg, backends: [routeBackend] },
+          targetAgent: spec.targetAgent,
+          isCrossAgent: spec.isCrossAgent,
+          model: spec.model,
+          effort: spec.effort,
+          cwd,
+          parentSessionId: sessionId || 'default',
+          prompt,
+          timeoutMs: cfg.timeoutMs,
+          stallTimeoutMs: typeof accel.resolveStallTimeoutMs === 'function' ? accel.resolveStallTimeoutMs(cfg.timeoutMs) : 0,
+          quiet: true,
+          allowUnenforcedOrca: cfg.allowUnenforcedOrca === true,
+          mcpPolicy: cfg.mcp
+        });
+      } catch (err) {
+        lastReason = String(err?.message || err);
+        continue;
+      }
+      const text = String(result?.text || '').trim();
+      if (result?.handled && text) {
+        accel.clearModelCooldown('dsh', rawModel);
+        return { ok: true, text, backend: result.backend || routeBackend, model: rawModel };
+      }
+      const detail = result?.rateLimitReason
+        || result?.timeoutReason
+        || (Array.isArray(result?.attempts) ? result.attempts.map((attempt) => `${attempt.backend}:${attempt.reason || 'failed'}`).join(', ') : '')
+        || 'reviewer returned no output';
+      lastReason = detail;
+      if (result?.rateLimited) {
+        accel.markModelCooldown('dsh', rawModel, {
+          cooldownMinutes: cfg.cooldownMinutes,
+          reason: 'quota',
+          detail
+        });
+        continue;
+      }
+      const failure = typeof backends.classifyBackendFailure === 'function'
+        ? backends.classifyBackendFailure(result)
+        : null;
+      if (failure?.level === 'backend') {
+        backendUnavailable = true;
+        break;
+      }
     }
-    const detail = result?.rateLimitReason
-      || result?.timeoutReason
-      || (Array.isArray(result?.attempts) ? result.attempts.map((attempt) => `${attempt.backend}:${attempt.reason || 'failed'}`).join(', ') : '')
-      || 'reviewer returned no output';
-    lastReason = detail;
-    if (result?.rateLimited) {
-      accel.markModelCooldown('dsh', rawModel, {
-        cooldownMinutes: cfg.cooldownMinutes,
-        reason: 'quota',
-        detail
-      });
+    if (!backendUnavailable) {
+      return { ok: false, error: lastReason || 'reviewer unavailable' };
     }
   }
   return { ok: false, error: lastReason || 'reviewer unavailable' };

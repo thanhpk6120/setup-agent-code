@@ -28,6 +28,43 @@ async function getBackends() {
   }
   return _backendsPromise;
 }
+const FALLBACK_AGENT_ALIASES = { agy: 'antigravity', 'antigravity-cli': 'antigravity', 'claude-code': 'claude', 'codex-cli': 'codex' };
+const FALLBACK_KNOWN_AGENTS = { antigravity: true, claude: true, codex: true, omp: true, dsh: true, opencode: true };
+function fallbackNormalizeModelKey(rawModel, defaultAgent = 'claude', forcedEffort = '') {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const normAgent = (v) => { const s = String(v || '').trim().toLowerCase(); return FALLBACK_AGENT_ALIASES[s] || s; };
+  let agent = normAgent(defaultAgent);
+  let rest = raw;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const maybePrefix = normAgent(raw.slice(0, colonIdx));
+    const after = raw.slice(colonIdx + 1).trim();
+    if (FALLBACK_KNOWN_AGENTS[maybePrefix] && after) { agent = maybePrefix; rest = after; }
+  }
+  const forced = forcedEffort ? String(forcedEffort).trim().toLowerCase() : '';
+  if (rest.toLowerCase() === 'inherit') return agent === 'codex' ? `${agent}:inherit` : `${agent}:inherit:${forced}`;
+  const allowDash = agent === 'claude' || agent === 'antigravity';
+  const m = rest.match(allowDash ? /^(.*?)(?:[:\-#])(low|medium|high|xhigh|max)$/i : /^(.*?)(?:[:\#])(low|medium|high|xhigh|max)$/i);
+  const base = m && m[1] ? m[1] : rest;
+  const effort = m ? m[2].toLowerCase() : '';
+  const lowerBase = String(base || rest).trim().toLowerCase();
+  const eff = forced || effort;
+  return agent === 'codex' ? `${agent}:${lowerBase}` : `${agent}:${lowerBase}:${eff}`;
+}
+let normalizeModelKey = fallbackNormalizeModelKey;
+let _backendsTried = false;
+async function ensureBackendsForModelKeys() {
+  if (_backendsTried) return normalizeModelKey;
+  _backendsTried = true;
+  try {
+    const fn = (await getBackends()).normalizeModelKey;
+    if (typeof fn === 'function') normalizeModelKey = fn;
+  } catch (err) {
+    process.stderr.write(`[Review Gate] Optional backends module unavailable; using fallback model-key normalization (${err?.message || err})\n`);
+  }
+  return normalizeModelKey;
+}
 
 const DEFAULT_PARALLEL_CONFIG = Object.freeze({
   enabled: true,
@@ -187,7 +224,7 @@ function isValidConfiguredModel(rawModel) {
 function normalizeConfiguredModel(rawModel) {
   const val = typeof rawModel === 'string' ? rawModel.trim() : '';
   if (!val || !isValidConfiguredModel(val)) return '';
-  return val.toLowerCase() === 'inherit' ? 'inherit' : val;
+  return stripSameAgentPrefix(val).toLowerCase() === 'inherit' ? 'inherit' : val;
 }
 
 function getConfigModels(config) {
@@ -824,13 +861,13 @@ function isCliReviewCall(call, expectedModel = null) {
       const scriptBase = stmt[scriptIdx].text.split(/[/\\]/).pop().toLowerCase();
       if (scriptBase !== 'review-gate.mjs') continue;
       const cliParsed = parseReviewGateCliArgs(stmt.slice(scriptIdx + 1).map((t) => t.text));
-      const allowedLower = expectedModel instanceof Set
-        ? expectedModel
+      const allowedKeys = expectedModel instanceof Set
+        ? new Set([...expectedModel].map((m) => normalizeModelKey(m, 'codex')).filter(Boolean))
         : (Array.isArray(expectedModel)
-          ? new Set(expectedModel.filter(Boolean).map((m) => String(m).toLowerCase()))
-          : (expectedModel ? new Set([String(expectedModel).toLowerCase()]) : null));
+          ? new Set(expectedModel.filter(Boolean).map((m) => normalizeModelKey(m, 'codex')).filter(Boolean))
+          : (expectedModel ? new Set([normalizeModelKey(expectedModel, 'codex')].filter(Boolean)) : null));
       const modelOk = cliParsed.hasModelFlag
-        ? (isValidConfiguredModel(cliParsed.model) && (!allowedLower || allowedLower.has(cliParsed.model.toLowerCase())))
+        ? (isValidConfiguredModel(cliParsed.model) && (!allowedKeys || allowedKeys.has(normalizeModelKey(cliParsed.model, 'codex'))))
         : true;
       const packetOk = !cliParsed.hasPacketFlag || (!cliParsed.hasInvalidPacketFlag && Boolean(cliParsed.packet));
       const taskFileOk = !cliParsed.hasTaskFileFlag || (!cliParsed.hasInvalidTaskFileFlag && Boolean(cliParsed.taskFile));
@@ -851,6 +888,9 @@ function isCliReviewCall(call, expectedModel = null) {
 }
 
 const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|omp|dsh|opencode):/i;
+function stripSameAgentPrefix(rawModel) {
+  return String(rawModel || '').trim().replace(/^(?:codex(?:-cli)?):/i, '');
+}
 function hasExplicitNonCliBackends(config) {
   if (!Array.isArray(config?.backends)) return false;
   return config.backends.some((b) => {
@@ -861,7 +901,7 @@ function hasExplicitNonCliBackends(config) {
 function configRequiresCliReview(models, config = null) {
   if (hasExplicitNonCliBackends(config)) return true;
   const list = Array.isArray(models) ? models : [];
-  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(String(m || '').trim()));
+  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefix(m)));
 }
 
 function analyzeTurn(steps, config = DEFAULT_CONFIG) {
@@ -872,10 +912,10 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let hasUnreviewedUnknownEdit = false;
   const configModels = getConfigModels(config);
   const requireCliOnly = configRequiresCliReview(configModels, config);
-  const hasInherit = configModels.some((m) => m.toLowerCase() === 'inherit');
-  const expectedModelsLower = hasInherit
+  const hasInherit = configModels.some((m) => stripSameAgentPrefix(m).toLowerCase() === 'inherit');
+  const expectedModelsKeys = hasInherit
     ? null
-    : new Set(configModels.map((m) => m.toLowerCase()));
+    : new Set(configModels.map((m) => normalizeModelKey(m, 'codex')).filter(Boolean));
 
   for (const step of steps) {
     for (const call of extractToolCalls(step)) {
@@ -894,9 +934,9 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
           call.input?.agent_type || call.input?.subagent_type || call.input?.TypeName || ''
         ).trim().toLowerCase();
         const subModel = String(call.input?.model || '').trim();
-        const modelMatches = !expectedModelsLower || expectedModelsLower.has(subModel.toLowerCase());
+        const modelMatches = !expectedModelsKeys || expectedModelsKeys.has(normalizeModelKey(subModel, 'codex'));
         if (READONLY_AGENT_TYPES.has(agentType) && modelMatches) lastReviewSeq = seq;
-      } else if (isCliReviewCall(call, expectedModelsLower)) {
+      } else if (isCliReviewCall(call, expectedModelsKeys)) {
         lastReviewSeq = seq;
       }
     }
@@ -1826,6 +1866,10 @@ function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
         if (settled || sawTerminal) return;
         stalled = true;
         timedOut = true;
+        accel.recordWatchdogTimeout('codex', {
+          reason: 'stalled_no_progress', pid: child.pid, model, backend: 'cli',
+          stalledAfterMs: stallTimeoutMs, timeoutMs, elapsedMs: Date.now() - startTime, lastActivity
+        }, { quiet });
         killProcessTree(child.pid);
         finish(1);
       }, stallTimeoutMs);
@@ -1979,6 +2023,11 @@ function spawnCodexReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 
     hardTimer = setTimeout(() => {
       timedOut = true;
+      accel.recordWatchdogTimeout('codex', {
+        reason: 'hard_timeout', pid: child.pid, model, backend: 'cli',
+        timeoutMs, elapsedMs: Date.now() - startTime, lastActivity,
+        stderrTail: stderr.slice(-500)
+      }, { quiet });
       killProcessTree(child.pid);
       finish(1);
     }, timeoutMs);
@@ -2243,117 +2292,134 @@ async function runCliReview(opts) {
 
   const overallDeadline = runStartedAt + timeoutMs;
   const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+  const modelSpecMod = await getBackends();
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
   const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+  const anyCrossAgent = candidateModels.some((m) => modelSpecMod.parseAgentModelSpec(m, 'codex').isCrossAgent);
+  const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+    ? backendCfg.backends
+    : ['cli'];
+  const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
+  const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
+  let totalAttempts = 0;
   let activeModel = candidateModels[0];
   let res = null;
   let emptyOutput = true;
   let failed = true;
 
-  for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
-    const remainingMs = overallDeadline - Date.now();
-    if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
-      process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
-      break;
-    }
-    let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
-    let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-    const rawCandidateModel = candidateModels[candIdx];
-    const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'codex') : { targetAgent: 'codex', model: rawCandidateModel, effort: '', isCrossAgent: false };
-    activeModel = rawCandidateModel;
+  for (const routeBackend of routeBackends) {
+    let backendUnavailable = false;
+    let finalSuccess = false;
+    for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+      const remainingMs = overallDeadline - Date.now();
+      if (totalAttempts > 0 && remainingMs <= minFallbackBudgetMs) {
+        process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+        backendUnavailable = false;
+        break;
+      }
+      let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+      let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      const rawCandidateModel = candidateModels[candIdx];
+      const spec = modelSpecMod.parseAgentModelSpec(rawCandidateModel, 'codex');
+      activeModel = rawCandidateModel;
+      totalAttempts += 1;
 
-    // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration (opt-in) -> CLI fallback.
-    if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
-      const effectiveBackendConfig = parentSessionId === 'default'
-        ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
-        : cfg;
-      const chainRes = await backendsMod.runBackendChain({
-        config: effectiveBackendConfig,
-        targetAgent: spec.targetAgent,
-        isCrossAgent: spec.isCrossAgent,
-        model: spec.model,
-        effort: spec.effort || '',
-        cwd: effectiveCwd,
-        parentSessionId,
-        prompt,
-        timeoutMs: passTimeoutMs,
-        stallTimeoutMs: passStallTimeoutMs,
-        mcpPolicy: effMcp,
-        quiet
-      });
-      if (chainRes.handled && String(chainRes.text || '').trim()) {
-        const outText = String(chainRes.text).trim();
-        const verdict = summarizeReviewVerdict(outText);
-        accel.clearModelCooldown('codex', activeModel);
-        const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
-        if (useCache && !hasUnreadableSnapshot) {
-          accel.saveCheckpoint(ckptPath, {
-            status: 'done',
-            headCommit: changes.headCommit,
-            model: activeModel,
-            round: incrementalPlan.round,
-            verdict,
-            findings: outText.slice(0, 12_000),
-            sessionId: '',
-            backend: chainRes.backend,
-            backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
-            files: currentSnapshots
-          });
-        }
-        writePendingReviewReport({
+      if (routeBackend !== 'cli' && backendsMod) {
+        const chainRes = await backendsMod.runBackendChain({
+          config: { ...cfg, backends: [routeBackend] },
+          targetAgent: spec.targetAgent,
+          isCrossAgent: spec.isCrossAgent,
+          model: spec.model,
+          effort: spec.effort || '',
           cwd: effectiveCwd,
-          gitRoot: changes.gitRoot,
-          sessionId: parentSessionId === 'default' ? '' : parentSessionId,
-          model: activeModel,
-          durationSec: Math.round((Date.now() - runStartedAt) / 1000),
-          status: 'done',
-          verdict,
-          text: outText
+          parentSessionId,
+          prompt,
+          timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
+          mcpPolicy: effMcp,
+          quiet
         });
-        process.stdout.write(`${outText}\n`);
-        if (!quiet) {
-          process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
-          process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+        if (chainRes.handled && String(chainRes.text || '').trim()) {
+          const outText = String(chainRes.text).trim();
+          const verdict = summarizeReviewVerdict(outText);
+          accel.clearModelCooldown('codex', activeModel);
+          const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
+          if (useCache && !hasUnreadableSnapshot) {
+            accel.saveCheckpoint(ckptPath, {
+              status: 'done',
+              headCommit: changes.headCommit,
+              model: activeModel,
+              round: incrementalPlan.round,
+              verdict,
+              findings: outText.slice(0, 12_000),
+              sessionId: '',
+              backend: chainRes.backend,
+              backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
+              files: currentSnapshots
+            });
+          }
+          writePendingReviewReport({
+            cwd: effectiveCwd,
+            gitRoot: changes.gitRoot,
+            sessionId: parentSessionId === 'default' ? '' : parentSessionId,
+            model: activeModel,
+            durationSec: Math.round((Date.now() - runStartedAt) / 1000),
+            status: 'done',
+            verdict,
+            text: outText
+          });
+          process.stdout.write(`${outText}\n`);
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
+            process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+          }
+          process.exitCode = 0;
+          return;
         }
-        process.exitCode = 0;
-        return;
-      }
-      const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
-      if (chainRes.rateLimited) {
-        const reasonDetail = String(chainRes.rateLimitReason || detail).trim();
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: false, stalled: false };
-        failed = true;
-        emptyOutput = true;
-        if (cfg.cooldownMinutes > 0) {
-          accel.markModelCooldown('codex', activeModel, { reason: 'quota', detail: reasonDetail, cooldownMinutes: cfg.cooldownMinutes });
+        const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+        if (chainRes.rateLimited) {
+          const reasonDetail = String(chainRes.rateLimitReason || detail).trim();
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: false, stalled: false };
+          failed = true;
+          emptyOutput = true;
+          if (cfg.cooldownMinutes > 0) {
+            accel.markModelCooldown('codex', activeModel, { reason: 'quota', detail: reasonDetail, cooldownMinutes: cfg.cooldownMinutes });
+          }
+          if (!quiet) {
+            const lockPart = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+            const fallbackPart = nextModel ? `. Falling back to ${nextModel}...` : '';
+            process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
+          }
+          if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+          continue;
         }
-        if (!quiet) {
-          const lockPart = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
-          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
-          const fallbackPart = nextModel ? `. Falling back to ${nextModel}...` : '';
-          process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
+        if (chainRes.timedOut || chainRes.stalled) {
+          const reasonDetail = String(chainRes.timeoutReason || detail).trim();
+          const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled) };
+          failed = true;
+          emptyOutput = true;
+          if (!quiet) {
+            const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
+            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+            const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
+            process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
+          }
+          if (!hasFallbackBudget) break;
+          continue;
         }
-        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
-        continue;
-      }
-      if (chainRes.timedOut || chainRes.stalled) {
-        const reasonDetail = String(chainRes.timeoutReason || detail).trim();
-        const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled) };
-        failed = true;
-        emptyOutput = true;
-        if (!quiet) {
-          const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
-          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
-          const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
-          process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
+        const backendFailure = backendsMod.classifyBackendFailure(chainRes);
+        if (backendFailure.level === 'backend') {
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend ${routeBackend} unavailable (${detail})`, error: null, timedOut: false, stalled: false };
+          failed = true;
+          emptyOutput = true;
+          backendUnavailable = true;
+          if (!quiet) process.stderr.write(`[Review Gate] Backend ${routeBackend} unavailable (${detail}); falling back to next backend...\n`);
+          break;
         }
-        if (!hasFallbackBudget) break;
-        continue;
-      }
-      if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
         const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Review failed for ${activeModel} via ${routeBackend} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
         failed = true;
         emptyOutput = true;
         const cls = accel.classifyModelFailure(res);
@@ -2361,241 +2427,255 @@ async function runCliReview(opts) {
           accel.markModelCooldown('codex', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
         }
         if (!quiet) {
-          process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
+          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+          process.stderr.write(`[Review Gate] Model ${activeModel} failed via ${routeBackend} (${detail})${nextModel ? `; trying ${nextModel} on same backend...` : ''}\n`);
         }
         if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
         continue;
       }
-      const cliRemainingMs = overallDeadline - Date.now();
-      if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false };
+      if (spec.isCrossAgent) {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Cross-agent model ${activeModel} cannot run via CLI backend`, error: null, timedOut: false, stalled: false };
         failed = true;
         emptyOutput = true;
-        if (!quiet) {
-          process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
+        if (!quiet) process.stderr.write(`[Review Gate] Model ${activeModel} skipped on CLI backend (cross-agent)\n`);
+        continue;
+      }
+      const warmKey = accel.buildWarmSessionKey({
+        cwd: effectiveCwd,
+        parentSessionId,
+        model: activeModel,
+        effort: spec.effort || '',
+        agentName: 'codex'
+      });
+      const warmEntry = warmReuseEnabled ? accel.getWarmSession('codex', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
+      const warmResumeId = String(warmEntry?.sessionId || '');
+
+      const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, timeoutOverrideMs = 0 } = {}) => {
+        const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+        const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
+        const execPass = async (tid) => {
+          let codexArgs;
+          if (tid) {
+            codexArgs = [
+              'exec', 'resume', tid,
+              '--json',
+              '--skip-git-repo-check',
+              '-c', 'sandbox_mode="read-only"',
+              '-c', 'approval_policy="never"',
+              ...mcpDisableArgs
+            ];
+            if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
+              codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
+            }
+            const cliModel = String(spec.model || '').trim();
+            if (cliModel && cliModel.toLowerCase() !== 'inherit') codexArgs.push('--model', cliModel);
+            if (spec.effort) codexArgs.push('-c', `model_reasoning_effort="${spec.effort}"`);
+            codexArgs.push('-');
+          } else {
+            codexArgs = [
+              'exec',
+              '--sandbox', 'read-only',
+              ...((!warmReuseEnabled && effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) ? ['--ephemeral'] : []),
+              '--json',
+              '--skip-git-repo-check',
+              '-c', 'approval_policy="never"',
+              '-C', path.resolve(effectiveCwd),
+              ...mcpDisableArgs
+            ];
+            if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
+              codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
+            }
+            const cliModel = String(spec.model || '').trim();
+            if (cliModel && cliModel.toLowerCase() !== 'inherit') codexArgs.push('--model', cliModel);
+            if (spec.effort) codexArgs.push('-c', `model_reasoning_effort="${spec.effort}"`);
+            codexArgs.push('-');
+          }
+          return spawnCodexReview(buildCliLaunch(target, codexArgs), {
+            cwd: effectiveCwd,
+            input: passPrompt,
+            timeoutMs: effectiveTimeoutMs,
+            stallTimeoutMs: effectiveStallTimeoutMs,
+            model: activeModel,
+            heartbeatMs: resolveHeartbeatMs(),
+            quiet,
+            accel
+          });
+        };
+        let passRes = await execPass(resumeId);
+        if (resumeId && isCodexResultFailed(passRes)) {
+          if (!quiet) process.stderr.write('[Review Gate] Codex session --continue failed; falling back to fresh review...\n');
+          passRes = await execPass('');
         }
+        return passRes;
+      };
+
+      if (shardPlan.enabled) {
+        const shardQueue = [...shardPlan.shards];
+        const shardOutputs = new Array(shardPlan.shards.length);
+        const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+        }
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (shardQueue.length > 0) {
+            const shard = shardQueue.shift();
+            if (!shard) break;
+            const shardIdx = shardPlan.shards.indexOf(shard);
+            const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
+            let shardChanges = changes;
+            let shardPrepacked = prepackedContext;
+            let shardPrechecks = prechecks;
+            if (!isPerspective) {
+              const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
+              shardChanges = collectChanges({
+                cwd: effectiveCwd,
+                files: shardRealFiles,
+                maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS,
+                accel
+              });
+              if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+              shardPrepacked = accel.collectPrepackedContext({
+                cwd: effectiveCwd,
+                gitRoot: shardChanges.gitRoot,
+                changedFiles: shardChanges.changedFiles,
+                fileMap: shardChanges.changedFileMap,
+                repoFilesList: shardChanges.allRepoFiles,
+                skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+              });
+              shardPrechecks = runPrechecks
+                ? accel.runLocalStaticPrechecks({
+                    cwd: effectiveCwd,
+                    gitRoot: shardChanges.gitRoot,
+                    files: shardChanges.changedFiles,
+                    fileMap: shardChanges.changedFileMap,
+                    diffText: shardChanges.rawDiffText
+                  })
+                : null;
+            }
+            const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
+            const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
+              userRequest,
+              taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
+              promptTemplate,
+              prechecks: shardPrechecks,
+              incrementalPlan,
+              prepackedContext: shardPrepacked,
+              mcpMode: effMcp.mode
+            });
+            const r = await runSingleCodexPass(shardPrompt, {
+              passPatchPath: shardChanges.patchPath,
+              passExtraReadDirs: shardChanges.extraReadDirs
+            });
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: isCodexResultFailed(r),
+              text: r.parsedText,
+              error: r.parsedError || (r.stalled ? 'Stalled (no progress)' : (r.timedOut ? 'Timed out' : (r.error?.message || ''))),
+              raw: r
+            };
+          }
+        });
+        await Promise.all(workers);
+
+        const okShards = shardOutputs.filter((s) => s && !s.failed);
+        let synthRes = null;
+        if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
+          const synthRemainingMs = overallDeadline - Date.now();
+          if (synthRemainingMs >= 5_000) {
+            const synthPrompt = accel.buildSynthesisPrompt({
+              allChangedFiles: changes.changedFiles,
+              shardReports: okShards,
+              userRequest,
+              taskNotes,
+              prechecks,
+              promptTemplate,
+              strategy: shardPlan.strategy || 'shard',
+              mcpMode: effMcp.mode
+            });
+            synthRes = await runSingleCodexPass(synthPrompt, {
+              passPatchPath: null,
+              timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+            });
+          } else {
+            if (!quiet) {
+              process.stderr.write('[Review Gate] Overall timeout budget exhausted before synthesis pass; failing closed.\n');
+            }
+            synthRes = {
+              timedOut: true,
+              status: 1,
+              parsedText: '',
+              parsedError: 'Overall timeout budget exhausted before synthesis pass',
+              stderr: '',
+              error: null
+            };
+          }
+        }
+        const synthFailed = synthRes ? isCodexResultFailed(synthRes) : false;
+        const synthErr = synthRes
+          ? (synthRes.parsedError || (synthRes.stalled ? 'Stalled (no progress)' : (synthRes.timedOut ? 'Timed out' : (synthRes.error?.message || (synthRes.status !== 0 ? `exit ${synthRes.status}` : '')))))
+          : '';
+        const merged = accel.mergeShardResults(
+          shardOutputs,
+          synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
+        );
+        const failedRawPasses = [
+          ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
+          ...(synthFailed ? [synthRes] : [])
+        ].filter(Boolean);
+        const firstFail = failedRawPasses[0] || null;
+        const failedParsedErrors = failedRawPasses
+          .map((r) => r?.parsedError)
+          .filter((s) => typeof s === 'string' && s.trim());
+        const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
+        res = {
+          status: merged.failed ? (firstFail?.status || 1) : 0,
+          parsedText: merged.text,
+          parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
+          stderr: failedStderr,
+          error: merged.failed ? (firstFail?.error || null) : null,
+          timedOut: failedRawPasses.some((r) => r?.timedOut),
+          stalled: failedRawPasses.some((r) => r?.stalled),
+          failedPasses: failedRawPasses,
+          threadId: ''
+        };
+      } else {
+        res = await runSingleCodexPass(prompt, { resumeId: warmResumeId || (totalAttempts === 1 ? prevSessionId : '') });
+      }
+      emptyOutput = !res.parsedText || !res.parsedText.trim();
+      failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+      if (!failed) {
+        accel.clearModelCooldown('codex', activeModel);
+        if (!shardPlan.enabled && warmReuseEnabled && res.threadId) {
+          accel.saveWarmSession('codex', warmKey, { sessionId: res.threadId, model: activeModel, effort: spec.effort || '', idleTimeoutMinutes: warmIdleMinutes });
+        }
+        finalSuccess = true;
         break;
       }
-      passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
-      passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-      if (!quiet && detail) {
-        process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
-      }
-    }
-    const runSingleCodexPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, timeoutOverrideMs = 0 } = {}) => {
-      const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
-      const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
-      const execPass = async (tid) => {
-        let codexArgs;
-        if (tid) {
-          codexArgs = [
-            'exec', 'resume', tid,
-            '--json',
-            '--skip-git-repo-check',
-            '-c', 'sandbox_mode="read-only"',
-            '-c', 'approval_policy="never"',
-            ...mcpDisableArgs
-          ];
-          if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
-            codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
-          }
-          const cliModel = String(activeModel || '').replace(/^(?:codex(?:-cli)?):/i, '').trim();
-          if (cliModel && cliModel.toLowerCase() !== 'inherit') codexArgs.push('--model', cliModel);
-          codexArgs.push('-');
-        } else {
-          codexArgs = [
-            'exec',
-            '--sandbox', 'read-only',
-            ...((effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) ? ['--ephemeral'] : []),
-            '--json',
-            '--skip-git-repo-check',
-            '-c', 'approval_policy="never"',
-            '-C', path.resolve(effectiveCwd),
-            ...mcpDisableArgs
-          ];
-          if (passPatchPath || (passExtraReadDirs && passExtraReadDirs.length > 0)) {
-            codexArgs.push('-c', 'sandbox_permissions=["disk-full-read-access"]');
-          }
-          const cliModel = String(activeModel || '').replace(/^(?:codex(?:-cli)?):/i, '').trim();
-          if (cliModel && cliModel.toLowerCase() !== 'inherit') codexArgs.push('--model', cliModel);
-          codexArgs.push('-');
-        }
-        return spawnCodexReview(buildCliLaunch(target, codexArgs), {
-          cwd: effectiveCwd,
-          input: passPrompt,
-          timeoutMs: effectiveTimeoutMs,
-          stallTimeoutMs: effectiveStallTimeoutMs,
-          model: activeModel,
-          heartbeatMs: resolveHeartbeatMs(),
-          quiet,
-          accel
+      const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
+        ? accel.classifyModelFailures(res.failedPasses)
+        : accel.classifyModelFailure(res);
+      const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
+      if (locked) {
+        accel.markModelCooldown('codex', activeModel, {
+          cooldownMinutes: cfg.cooldownMinutes,
+          reason: cls.reason,
+          detail: cls.detail
         });
-      };
-      let passRes = await execPass(resumeId);
-      if (resumeId && isCodexResultFailed(passRes)) {
-        if (!quiet) process.stderr.write('[Review Gate] Codex session --continue failed; falling back to fresh review...\n');
-        passRes = await execPass('');
       }
-      return passRes;
-    };
-
-    if (shardPlan.enabled) {
-      const shardQueue = [...shardPlan.shards];
-      const shardOutputs = new Array(shardPlan.shards.length);
-      const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
-      if (!quiet) {
-        process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+      if (cls.shouldFallback === false) {
+        backendUnavailable = true;
+        if (!quiet) process.stderr.write(`[Review Gate] Backend cli unavailable (${cls.detail || cls.reason}); falling back to next backend...\n`);
+        break;
       }
-      const workers = Array.from({ length: concurrency }, async () => {
-        while (shardQueue.length > 0) {
-          const shard = shardQueue.shift();
-          if (!shard) break;
-          const shardIdx = shardPlan.shards.indexOf(shard);
-          const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
-          let shardChanges = changes;
-          let shardPrepacked = prepackedContext;
-          let shardPrechecks = prechecks;
-          if (!isPerspective) {
-            const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
-            shardChanges = collectChanges({
-              cwd: effectiveCwd,
-              files: shardRealFiles,
-              maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS,
-              accel
-            });
-            if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
-            shardPrepacked = accel.collectPrepackedContext({
-              cwd: effectiveCwd,
-              gitRoot: shardChanges.gitRoot,
-              changedFiles: shardChanges.changedFiles,
-              fileMap: shardChanges.changedFileMap,
-              repoFilesList: shardChanges.allRepoFiles,
-              skipRelSet: new Set(shardChanges.inlineFullFiles || [])
-            });
-            shardPrechecks = runPrechecks
-              ? accel.runLocalStaticPrechecks({
-                  cwd: effectiveCwd,
-                  gitRoot: shardChanges.gitRoot,
-                  files: shardChanges.changedFiles,
-                  fileMap: shardChanges.changedFileMap,
-                  diffText: shardChanges.rawDiffText
-                })
-              : null;
-          }
-          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
-          const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
-            userRequest,
-            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
-            promptTemplate,
-            prechecks: shardPrechecks,
-            incrementalPlan,
-            prepackedContext: shardPrepacked,
-            mcpMode: effMcp.mode
-          });
-          const r = await runSingleCodexPass(shardPrompt, {
-            passPatchPath: shardChanges.patchPath,
-            passExtraReadDirs: shardChanges.extraReadDirs
-          });
-          shardOutputs[shardIdx] = {
-            id: shard.id,
-            label: shard.label,
-            files: shard.files,
-            failed: isCodexResultFailed(r),
-            text: r.parsedText,
-            error: r.parsedError || (r.stalled ? 'Stalled (no progress)' : (r.timedOut ? 'Timed out' : (r.error?.message || ''))),
-            raw: r
-          };
-        }
-      });
-      await Promise.all(workers);
-
-      const okShards = shardOutputs.filter((s) => s && !s.failed);
-      let synthRes = null;
-      if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthRemainingMs = overallDeadline - Date.now();
-        if (synthRemainingMs >= 5_000) {
-          const synthPrompt = accel.buildSynthesisPrompt({
-            allChangedFiles: changes.changedFiles,
-            shardReports: okShards,
-            userRequest,
-            taskNotes,
-            prechecks,
-            promptTemplate,
-            strategy: shardPlan.strategy || 'shard',
-            mcpMode: effMcp.mode
-          });
-          synthRes = await runSingleCodexPass(synthPrompt, {
-            passPatchPath: null,
-            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
-          });
-        } else {
-          if (!quiet) {
-            process.stderr.write('[Review Gate] Overall timeout budget exhausted before synthesis pass; failing closed.\n');
-          }
-          synthRes = {
-            timedOut: true,
-            status: 1,
-            parsedText: '',
-            parsedError: 'Overall timeout budget exhausted before synthesis pass',
-            stderr: '',
-            error: null
-          };
-        }
+      if (candIdx + 1 < candidateModels.length) {
+        const nextModel = candidateModels[candIdx + 1];
+        const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
+        process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel} on same backend...\n`);
       }
-      const synthFailed = synthRes ? isCodexResultFailed(synthRes) : false;
-      const synthErr = synthRes
-        ? (synthRes.parsedError || (synthRes.stalled ? 'Stalled (no progress)' : (synthRes.timedOut ? 'Timed out' : (synthRes.error?.message || (synthRes.status !== 0 ? `exit ${synthRes.status}` : '')))))
-        : '';
-      const merged = accel.mergeShardResults(
-        shardOutputs,
-        synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
-      );
-      const failedRawPasses = [
-        ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
-        ...(synthFailed ? [synthRes] : [])
-      ].filter(Boolean);
-      const firstFail = failedRawPasses[0] || null;
-      const failedParsedErrors = failedRawPasses
-        .map((r) => r?.parsedError)
-        .filter((s) => typeof s === 'string' && s.trim());
-      const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
-      res = {
-        status: merged.failed ? (firstFail?.status || 1) : 0,
-        parsedText: merged.text,
-        parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
-        stderr: failedStderr,
-        error: merged.failed ? (firstFail?.error || null) : null,
-        timedOut: failedRawPasses.some((r) => r?.timedOut),
-        stalled: failedRawPasses.some((r) => r?.stalled),
-        failedPasses: failedRawPasses,
-        threadId: ''
-      };
-    } else {
-      res = await runSingleCodexPass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
     }
-    emptyOutput = !res.parsedText || !res.parsedText.trim();
-    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
-    if (!failed) {
-      accel.clearModelCooldown('codex', activeModel);
-      break;
-    }
-    const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
-      ? accel.classifyModelFailures(res.failedPasses)
-      : accel.classifyModelFailure(res);
-    const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
-    if (locked) {
-      accel.markModelCooldown('codex', activeModel, {
-        cooldownMinutes: cfg.cooldownMinutes,
-        reason: cls.reason,
-        detail: cls.detail
-      });
-    }
-    if (cls.shouldFallback === false) break;
-    if (candIdx + 1 < candidateModels.length) {
-      const nextModel = candidateModels[candIdx + 1];
-      const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
-      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
-    }
+    if (finalSuccess || !backendUnavailable) break;
   }
   {
     const verdict = res.stalled
@@ -2618,7 +2698,7 @@ async function runCliReview(opts) {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep')) ? (res.threadId || '') : '',
+        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep' || warmReuseEnabled)) ? (res.threadId || '') : '',
         files: currentSnapshots
       });
     }
@@ -3601,6 +3681,7 @@ async function main() {
   try {
     const transcriptPath = payload.transcript_path || payload.transcriptPath;
     const steps = getCurrentTurnSteps(transcriptPath);
+    await ensureBackendsForModelKeys();
     const analysis = analyzeTurn(steps, config);
     if (analysis.needsReview) {
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';

@@ -65,11 +65,15 @@ function stripOmpGateTs(tsSrc) {
     .replace(/let editedFiles: string\[\] = \[\];/g, 'let editedFiles = [];')
     .replace(/let usedTools: string\[\] = \[\];/g, 'let usedTools = [];')
     .replace(/let savedObsIds: number\[\] = \[\];/g, 'let savedObsIds = [];')
+    .replace(/let userPrompts: string\[\] = \[\];/g, 'let userPrompts = [];')
+    .replace(/let assistantNotes: string\[\] = \[\];/g, 'let assistantNotes = [];')
     .replace(/let recalled: any = null;/g, 'let recalled = null;')
     .replace(/inp\[listKey\] as unknown\[\]/g, 'inp[listKey]')
     .replace(/const rec = item as Record<string, unknown>;/g, 'const rec = item;')
     .replace(/const flushCheckpoint = async \(reason: string, sourceEvent: string, ctx\?: PiContext\) =>/g, 'const flushCheckpoint = async (reason, sourceEvent, ctx) =>')
     .replace(/const obj = \(event && typeof event === 'object' \? event : \{\}\) as Record<string, unknown>;/g, 'const obj = (event && typeof event === "object" ? event : {});')
+    .replace(/const endObj = \(event && typeof event === 'object' \? event : \{\}\) as Record<string, unknown>;/g, 'const endObj = (event && typeof event === "object" ? event : {});')
+    .replace(/const m = endObj\.messages\[i\] as Record<string, unknown> \| null;/g, 'const m = endObj.messages[i];')
     .replace(/\(obj\.cwd as string\)/g, 'obj.cwd')
     .replace(/const inp = \(obj\.input && typeof obj\.input === 'object' \? obj\.input : \{\}\) as Record<string, unknown>;/g, 'const inp = (obj.input && typeof obj.input === "object" ? obj.input : {});')
     .replace(/\(pi: PiInstance\)/g, '(pi)')
@@ -167,7 +171,7 @@ test('memorix-recall: resolves Git worktree commondir, deduplicates user-profile
   // obs:106 (user-profile) must appear AT MOST once (only under profile section, never duplicated in recent)
   const profileMatches = r.text.match(/obs:106/g) || [];
   assert.equal(profileMatches.length, 1);
-  assert.equal(r.totalCount, r.matchedCount + r.recentCount + r.profileCount);
+  assert.equal(r.totalCount, r.matchedCount + r.recentCount + r.profileCount + (r.savedCount || 0));
 
   // 3. Brand-new repo with 0 project memories + global user-profile must return ok=false so fallback still runs
   const emptyProjDir = fs.mkdtempSync(path.join(TMP_ROOT, 'fresh-proj-'));
@@ -537,6 +541,59 @@ test('opencode memorix-gate plugin uses official compaction hook, ctx.location.d
     delete process.env.REVIEW_GATE_READONLY;
     await hooks['tool.execute.after']({ sessionID: 's-agent-ro', agent: 'advisor-readonly', status: 'completed', tool: 'mcp_memorix_memorix_store', output: 'Ignored agent' });
     assert.equal(toasts.length, 1, 'execute.after must not emit toast when disabled or read-only');
+
+    // Epoch-scoped goal/prompts/notes and post-compaction reset for OpenCode
+    const ocEpochSid = 's-epoch';
+    const ocEpochCpFile = path.join(dataDir, '.compaction-checkpoints', `sess-${crypto.createHash('sha1').update(`opencode:${ocEpochSid}`).digest('hex').slice(0, 16)}.json`);
+    await hooks['session.context']({
+      sessionID: ocEpochSid,
+      messages: [
+        { id: 'ea1', role: 'assistant', content: 'Task A assistant note kept for epoch one.' },
+        { id: 'eu1', role: 'user', content: 'Task A goal request' }
+      ],
+      system: []
+    });
+    await hooks['session.compaction']({
+      sessionID: ocEpochSid,
+      messages: [
+        { role: 'assistant', content: 'Task A assistant note kept for epoch one.' },
+        { role: 'user', content: 'Task A goal request' }
+      ],
+      system: []
+    });
+    const ocEpochA = JSON.parse(fs.readFileSync(ocEpochCpFile, 'utf8'));
+    assert.equal(ocEpochA.goal, 'Task A goal request');
+    assert.deepEqual(ocEpochA.userPrompts, ['Task A goal request']);
+    assert.ok(ocEpochA.assistantNotes.some((n) => /Task A assistant note kept/.test(n)));
+
+    await hooks['session.context']({
+      sessionID: ocEpochSid,
+      messages: [
+        { id: 'ep1', role: 'assistant', content: 'Post-compaction assistant note kept after cursor reset.' },
+        { id: 'eu-synth', role: 'user', content: '<SYSTEM_MESSAGE>continue after compaction</SYSTEM_MESSAGE>' }
+      ],
+      system: []
+    });
+    await hooks['tool.execute.after']({ sessionID: ocEpochSid, status: 'completed', tool: 'edit', input: { filePath: 'src/post-compact.mjs' } });
+    const ocEpochPostCompact = JSON.parse(fs.readFileSync(ocEpochCpFile, 'utf8'));
+    assert.ok(
+      ocEpochPostCompact.assistantNotes.some((n) => /Post-compaction assistant note kept/.test(n)),
+      'assistant notes must keep capturing after compaction resets the positional cursors'
+    );
+
+    await hooks['session.context']({
+      sessionID: ocEpochSid,
+      messages: [
+        { id: 'ea1', role: 'assistant', content: 'Task A assistant note kept for epoch one.' },
+        { id: 'eu2', role: 'user', content: 'Task B concrete request' }
+      ],
+      system: []
+    });
+    await hooks['tool.execute.after']({ sessionID: ocEpochSid, status: 'completed', tool: 'edit', input: { filePath: 'src/task-b.mjs' } });
+    const ocEpochB = JSON.parse(fs.readFileSync(ocEpochCpFile, 'utf8'));
+    assert.equal(ocEpochB.goal, 'Task B concrete request');
+    assert.deepEqual(ocEpochB.userPrompts, ['Task B concrete request']);
+    assert.ok(!ocEpochB.assistantNotes.some((n) => /Task A assistant note kept/.test(n)), 'post-compaction epoch reset must drop Task A notes');
   } finally {
     if (prevEnabled === undefined) delete process.env.MEMORIX_GATE_ENABLED;
     else process.env.MEMORIX_GATE_ENABLED = prevEnabled;
@@ -591,6 +648,18 @@ test('omp memorix-gate extension loads ../agent/hooks/memorix-recall.mjs, suppor
     );
     const afterCompact = await handlers.before_agent_start({ prompt: 'redis cache' }, { cwd: wsDir });
     assert.match(afterCompact?.message?.content || '', /post-compact/);
+    await handlers.session_before_compact({}, { cwd: wsDir });
+    const ompEpochCps = fs.readdirSync(path.join(dataDir, '.compaction-checkpoints'))
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => JSON.parse(fs.readFileSync(path.join(dataDir, '.compaction-checkpoints', f), 'utf8')))
+      .filter((rec) => rec.agent === 'omp' && rec.sessionId);
+    assert.ok(
+      ompEpochCps.some((rec) => rec.goal === 'redis cache'
+        && Array.isArray(rec.userPrompts)
+        && rec.userPrompts.includes('redis cache')
+        && !rec.userPrompts.includes('fix JWT auth')),
+      'OMP post-compaction epoch reset must replace goal/userPrompts with new epoch prompt'
+    );
 
     // Repeated same context-gap phrase in later turns must keep recalling
     const gap1 = await handlers.before_agent_start({ prompt: 'compact xong' }, { cwd: wsDir });
@@ -616,7 +685,18 @@ test('omp memorix-gate extension loads ../agent/hooks/memorix-recall.mjs, suppor
     handlers.agent_end({}, { cwd: wsDir });
     assert.equal(followUps.length, 1);
 
+    handlers.agent_end({
+      messages: [{ role: 'assistant', content: [{ type: 'text', text: 'OMP assistant note captured before compaction.' }] }]
+    }, { cwd: wsDir });
     await handlers.session_before_compact({}, { cwd: wsDir });
+    const ompCpDir = path.join(dataDir, '.compaction-checkpoints');
+    const ompCps = fs.readdirSync(ompCpDir).filter((f) => f.endsWith('.json'))
+      .map((f) => JSON.parse(fs.readFileSync(path.join(ompCpDir, f), 'utf8')))
+      .filter((rec) => rec.agent === 'omp');
+    assert.ok(
+      ompCps.some((rec) => Array.isArray(rec.assistantNotes) && rec.assistantNotes.some((n) => /OMP assistant note captured/.test(n))),
+      'OMP agent_end messages[].assistant content must be captured into checkpoint assistantNotes'
+    );
     handlers.session_start({}, { cwd: wsDir });
     const roCtx = { agent: { name: 'advisor-readonly' }, cwd: wsDir };
     assert.equal(await handlers.before_agent_start({ prompt: 'review diff' }, roCtx), undefined);

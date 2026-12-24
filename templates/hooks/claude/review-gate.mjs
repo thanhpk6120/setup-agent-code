@@ -13,8 +13,11 @@ const _ACCEL_LOCAL = path.join(_SELF_DIR, 'review-gate-accel.mjs');
 const _ACCEL_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-accel.mjs');
 const _BACKENDS_LOCAL = path.join(_SELF_DIR, 'review-gate-backends.mjs');
 const _BACKENDS_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-backends.mjs');
+const _DELEGATED_LOCAL = path.join(_SELF_DIR, 'review-gate-delegated.mjs');
+const _DELEGATED_COMMON = path.join(_SELF_DIR, '..', 'common', 'review-gate-delegated.mjs');
 let _accelPromise = null;
 let _backendsPromise = null;
+let _delegatedPromise = null;
 async function getAccel() {
   if (!_accelPromise) {
     _accelPromise = import(pathToFileURL(fs.existsSync(_ACCEL_LOCAL) ? _ACCEL_LOCAL : _ACCEL_COMMON).href);
@@ -26,6 +29,49 @@ async function getBackends() {
     _backendsPromise = import(pathToFileURL(fs.existsSync(_BACKENDS_LOCAL) ? _BACKENDS_LOCAL : _BACKENDS_COMMON).href);
   }
   return _backendsPromise;
+}
+async function getDelegated() {
+  if (!_delegatedPromise) {
+    _delegatedPromise = import(pathToFileURL(fs.existsSync(_DELEGATED_LOCAL) ? _DELEGATED_LOCAL : _DELEGATED_COMMON).href);
+  }
+  return _delegatedPromise;
+}
+const FALLBACK_AGENT_ALIASES = { agy: 'antigravity', 'antigravity-cli': 'antigravity', 'claude-code': 'claude', 'codex-cli': 'codex' };
+const FALLBACK_KNOWN_AGENTS = { antigravity: true, claude: true, codex: true, omp: true, dsh: true, opencode: true };
+function fallbackNormalizeModelKey(rawModel, defaultAgent = 'claude', forcedEffort = '') {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const normAgent = (v) => { const s = String(v || '').trim().toLowerCase(); return FALLBACK_AGENT_ALIASES[s] || s; };
+  let agent = normAgent(defaultAgent);
+  let rest = raw;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 0) {
+    const maybePrefix = normAgent(raw.slice(0, colonIdx));
+    const after = raw.slice(colonIdx + 1).trim();
+    if (FALLBACK_KNOWN_AGENTS[maybePrefix] && after) { agent = maybePrefix; rest = after; }
+  }
+  const forced = forcedEffort ? String(forcedEffort).trim().toLowerCase() : '';
+  if (rest.toLowerCase() === 'inherit') return agent === 'codex' ? `${agent}:inherit` : `${agent}:inherit:${forced}`;
+  const allowDash = agent === 'claude' || agent === 'antigravity';
+  const m = rest.match(allowDash ? /^(.*?)(?:[:\-#])(low|medium|high|xhigh|max)$/i : /^(.*?)(?:[:\#])(low|medium|high|xhigh|max)$/i);
+  const base = m && m[1] ? m[1] : rest;
+  const effort = m ? m[2].toLowerCase() : '';
+  const lowerBase = String(base || rest).trim().toLowerCase();
+  const eff = forced || effort;
+  return agent === 'codex' ? `${agent}:${lowerBase}` : `${agent}:${lowerBase}:${eff}`;
+}
+let normalizeModelKey = fallbackNormalizeModelKey;
+let _backendsTried = false;
+async function ensureBackendsForModelKeys() {
+  if (_backendsTried) return normalizeModelKey;
+  _backendsTried = true;
+  try {
+    const fn = (await getBackends()).normalizeModelKey;
+    if (typeof fn === 'function') normalizeModelKey = fn;
+  } catch (err) {
+    process.stderr.write(`[Review Gate] Optional backends module unavailable; using fallback model-key normalization (${err?.message || err})\n`);
+  }
+  return normalizeModelKey;
 }
 
 const DEFAULT_PARALLEL_CONFIG = Object.freeze({
@@ -52,14 +98,14 @@ const RESERVED_WORDS = new Set(['on', 'off', 'enable', 'disable', 'status', 'hel
 function splitModelEffort(rawModel) {
   const raw = typeof rawModel === 'string' ? rawModel.trim() : '';
   if (!raw) return { model: '', effort: '' };
-  const m = raw.match(/^(.*?)-(low|medium|high|xhigh|max)$/i);
+  const m = raw.match(/^(.*?)(?:[-:#])(low|medium|high|xhigh|max)$/i);
   if (!m || !m[1]) return { model: raw, effort: '' };
   const effort = m[2].toLowerCase();
   return { model: m[1], effort: EFFORT_SUFFIXES.has(effort) ? effort : '' };
 }
 
 function modelRequiresCli(rawModel) {
-  const spec = splitModelEffort(rawModel);
+  const spec = splitModelEffort(stripSameAgentPrefix(rawModel));
   return !VALID_TIERS.has(spec.model.toLowerCase()) || Boolean(spec.effort);
 }
 
@@ -196,6 +242,7 @@ function isValidEffort(raw) {
 }
 
 const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|codex(?:-cli)?|omp|dsh|opencode):/i;
+const ANY_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|omp|dsh|opencode):/i;
 
 function withEffortOverride(rawModel, effort) {
   const val = String(rawModel || '').trim();
@@ -218,11 +265,13 @@ function isValidConfiguredModel(rawModel) {
 function normalizeConfiguredModel(rawModel) {
   const val = typeof rawModel === 'string' ? rawModel.trim() : '';
   if (!val) return '';
-  const lower = val.toLowerCase();
+  const sameAgent = stripSameAgentPrefix(val);
+  const lower = sameAgent.toLowerCase();
   if (VALID_TIERS.has(lower)) return lower;
   if (!isValidConfiguredModel(val)) return '';
-  const spec = splitModelEffort(val);
-  return spec.effort ? `${spec.model}-${spec.effort}` : val;
+  if (ANY_AGENT_PREFIX_RE.test(val)) return val;
+  const spec = splitModelEffort(sameAgent);
+  return spec.effort ? `${spec.model}-${spec.effort}` : sameAgent;
 }
 
 function getConfigModels(config) {
@@ -846,6 +895,9 @@ function isCliReviewCall(call, expectedModel = null) {
         : (Array.isArray(expectedModel)
           ? new Set(expectedModel.filter(Boolean).map((m) => String(m).toLowerCase()))
           : (expectedModel ? new Set([String(expectedModel).toLowerCase()]) : null));
+      const allowedKeys = allowedLower
+        ? new Set([...allowedLower].map((m) => normalizeModelKey(m, 'claude')).filter(Boolean))
+        : null;
       const effortOk = !cliParsed.hasEffortFlag || isValidEffort(cliParsed.effort);
       const effectiveCliModel = cliParsed.hasModelFlag
         ? withEffortOverride(cliParsed.model, cliParsed.hasEffortFlag ? cliParsed.effort : '')
@@ -853,10 +905,11 @@ function isCliReviewCall(call, expectedModel = null) {
       let modelOk;
       if (cliParsed.hasModelFlag) {
         const isCrossModel = CROSS_AGENT_PREFIX_RE.test(String(cliParsed.model || '').trim());
-        modelOk = isValidConfiguredModel(effectiveCliModel) && (!cliParsed.hasEffortFlag || (!isCrossModel && effortOk)) && (!allowedLower || allowedLower.has(effectiveCliModel.toLowerCase()));
+        const effectiveKey = allowedKeys ? normalizeModelKey(effectiveCliModel, 'claude') : '';
+        modelOk = isValidConfiguredModel(effectiveCliModel) && (!cliParsed.hasEffortFlag || (!isCrossModel && effortOk)) && (!allowedKeys || allowedKeys.has(effectiveKey));
       } else if (cliParsed.hasEffortFlag) {
         const hasCrossAllowed = Boolean(allowedLower && [...allowedLower].some((m) => CROSS_AGENT_PREFIX_RE.test(m)));
-        modelOk = effortOk && !hasCrossAllowed && (!allowedLower || [...allowedLower].every((m) => withEffortOverride(m, cliParsed.effort).toLowerCase() === m));
+        modelOk = effortOk && !hasCrossAllowed && (!allowedLower || [...allowedLower].every((m) => normalizeModelKey(m, 'claude') === normalizeModelKey(m, 'claude', cliParsed.effort)));
       } else {
         modelOk = true;
       }
@@ -891,8 +944,375 @@ const SHELL_WRITE_PS_OTHER_PARAMS = new Set([
   'informationaction', 'errorvariable', 'warningvariable', 'outvariable', 'pipelinevariable',
   'argumentlist', 'computername', 'session'
 ]);
-const SHELL_WRITE_NODE_RE = /\b(?:writeFileSync|writeFile|appendFileSync|createWriteStream|copyFileSync|renameSync|rmSync|rmdirSync|unlinkSync|mkdirSync|openSync|truncateSync|ftruncateSync)\b/;
+const SHELL_WRITE_NODE_RE = /\b(?:writeFileSync|writeFile|appendFileSync|createWriteStream|copyFileSync|renameSync|rmSync|rmdirSync|unlinkSync|mkdirSync|mkdtempSync|mkdtemp|openSync|truncateSync|ftruncateSync)\b/;
 const SHELL_WRITE_PY_RE = /\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][rbtu]*[wax+][rbtu+]*['"]|\.write_text\s*\(|\.write_bytes\s*\(|\bshutil\.(?:copy2?|copyfile|move)\s*\(/;
+const SHELL_INLINE_LITERAL_WORDS = new Set(['true', 'false', 'null', 'undefined', 'None', 'True', 'False']);
+const SHELL_INLINE_NODE_OBJECTS = new Set(['path', 'os', 'fs', 'process', 'require', 'String', 'Number', 'Boolean']);
+const SHELL_INLINE_NODE_FUNCS = new Set(['require', 'join', 'resolve', 'normalize', 'tmpdir', 'mkdtempSync', 'mkdtemp']);
+const SHELL_INLINE_NODE_PROPS = new Set(['join', 'resolve', 'normalize', 'dirname', 'basename', 'sep', 'delimiter', 'tmpdir', 'mkdtempSync', 'mkdtemp', 'promises', 'env', 'TMPDIR', 'TEMP', 'TMP']);
+const SHELL_INLINE_PY_OBJECTS = new Set(['os', 'tempfile', 'shutil', 'pathlib', 'path', 'environ', 'ntpath', 'posixpath']);
+const SHELL_INLINE_PY_FUNCS = new Set(['gettempdir', 'mkdtemp', 'mkdtempdir', 'TemporaryDirectory', 'join', 'Path', 'str', 'fspath', 'getenv']);
+const SHELL_INLINE_PY_PROPS = new Set(['path', 'join', 'sep', 'gettempdir', 'mkdtemp', 'mkdtempdir', 'TemporaryDirectory', 'environ', 'get', 'getenv', 'copy', 'copy2', 'copyfile', 'move', 'rmtree', 'remove', 'unlink', 'rename', 'replace', 'mkdir', 'makedirs', 'rmdir', 'removedirs', 'write_text', 'write_bytes', 'resolve', 'absolute', 'parent', 'name']);
+const SHELL_INLINE_JS_WRITE_RE = /\b(writeFileSync|writeFile|writeSync|write|writevSync|writev|appendFileSync|appendFile|createWriteStream|copyFileSync|copyFile|cpSync|cp|renameSync|rename|rmSync|rm|rmdirSync|rmdir|unlinkSync|unlink|mkdirSync|mkdir|mkdtempSync|mkdtemp|openSync|open|truncateSync|truncate|ftruncateSync|chmodSync|chmod|chownSync|chown|lchownSync|lchown|utimesSync|utimes|linkSync|link|symlinkSync|symlink)\s*\(/g;
+const SHELL_INLINE_NODE_REQUIRE_MODULES = new Set(['fs', 'node:fs', 'fs/promises', 'node:fs/promises', 'os', 'node:os', 'path', 'node:path']);
+
+function shellInlineStripComments(code, lang) {
+  const s = String(code || '');
+  let out = '';
+  let quote = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < s.length) { out += s[i + 1]; i += 2; continue; }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; out += ch; i += 1; continue; }
+    if (ch === '/' && next === '/' && lang === 'node') {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*' && lang === 'node') {
+      i += 2;
+      while (i < s.length && !(s[i] === '*' && s[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '#' && lang === 'python') {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function shellInlineSplitTopLevel(text, breakChars) {
+  const s = String(text || '');
+  const parts = [];
+  let cur = '';
+  let depth = 0;
+  let quote = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < s.length) { cur += s[i + 1]; i += 2; continue; }
+      if (ch === quote) quote = '';
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; cur += ch; i += 1; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { depth += 1; cur += ch; i += 1; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') { depth = Math.max(0, depth - 1); cur += ch; i += 1; continue; }
+    if (depth === 0 && breakChars.includes(ch)) { parts.push(cur); cur = ''; i += 1; continue; }
+    cur += ch;
+    i += 1;
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function shellInlineFindClosingBrace(s, openIdx) {
+  let depth = 0;
+  let quote = '';
+  for (let i = openIdx; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') { depth -= 1; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+function shellInlineStripStrings(expr, lang) {
+  const s = String(expr || '');
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch !== "'" && ch !== '"' && ch !== '`') { out += ch; i += 1; continue; }
+    const q = ch;
+    const isTemplate = lang === 'node' && q === '`';
+    const isPyF = lang === 'python' && i > 0 && (s[i - 1] === 'f' || s[i - 1] === 'F');
+    if (isPyF && out.endsWith(s[i - 1])) out = out.slice(0, -1);
+    out += ' ';
+    i += 1;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '\\' && i + 1 < s.length) { i += 2; continue; }
+      if (c === q) { i += 1; break; }
+      if (isTemplate && c === '$' && s[i + 1] === '{') {
+        const end = shellInlineFindClosingBrace(s, i + 1);
+        if (end < 0) { i = s.length; break; }
+        out += ` ${shellInlineStripStrings(s.slice(i + 2, end), lang)} `;
+        i = end + 1;
+        continue;
+      }
+      if (isPyF && c === '{') {
+        const end = shellInlineFindClosingBrace(s, i);
+        if (end < 0) { i = s.length; break; }
+        out += ` ${shellInlineStripStrings(s.slice(i + 1, end), lang)} `;
+        i = end + 1;
+        continue;
+      }
+      i += 1;
+    }
+  }
+  return out;
+}
+
+function shellInlineExtractStringLiterals(expr) {
+  const s = String(expr || '');
+  const out = [];
+  let i = 0;
+  while (i < s.length) {
+    const q = s[i];
+    if (q !== "'" && q !== '"' && q !== '`') { i += 1; continue; }
+    let buf = '';
+    i += 1;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '\\' && i + 1 < s.length) { buf += s[i + 1]; i += 2; continue; }
+      if (c === q) { i += 1; break; }
+      buf += c;
+      i += 1;
+    }
+    out.push(buf);
+  }
+  return out;
+}
+
+function shellInlineHasTempAnchor(expr, lang) {
+  const raw = String(expr || '');
+  if (/(?:^|['"`])\s*\/tmp(?:\/|['"`]|$)/.test(raw)) return true;
+  if (lang === 'node') {
+    if (/\b(?:os\.tmpdir|tmpdir)\s*\(/.test(raw)) return true;
+    if (/\bprocess\.env\s*(?:\.\s*(?:TMPDIR|TEMP|TMP)\b|\[\s*['"](?:TMPDIR|TEMP|TMP)['"]\s*\])/i.test(raw)) return true;
+    if (/\$env:(?:TMPDIR|TEMP|TMP)\b|%(?:TMPDIR|TEMP|TMP)%/i.test(raw)) return true;
+    return false;
+  }
+  if (/\b(?:tempfile\.)?(?:gettempdir|mkdtemp|mkdtempdir|TemporaryDirectory)\s*\(/.test(raw)) return true;
+  if (/\b(?:os\.(?:environ|getenv)|environ)\s*(?:\.\s*get\s*)?(?:\(\s*|\[\s*)['"](?:TMPDIR|TEMP|TMP)['"]/i.test(raw)) return true;
+  if (/\$env:(?:TMPDIR|TEMP|TMP)\b|%(?:TMPDIR|TEMP|TMP)%/i.test(raw)) return true;
+  return false;
+}
+
+function shellInlineExprIdentifiers(text) {
+  const source = String(text || '');
+  const re = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+  const out = [];
+  let m;
+  while ((m = re.exec(source))) {
+    const tok = m[0];
+    const before = source.slice(0, m.index).trimEnd();
+    const after = source.slice(m.index + tok.length).trimStart();
+    out.push({ tok, isProp: before.endsWith('.'), isCall: after.startsWith('('), isObject: after.startsWith('.') });
+  }
+  return out;
+}
+
+function shellInlineIsTempSafeExpr(rawExpr, tempVars, lang) {
+  const expr = String(rawExpr || '').trim();
+  if (!expr || expr.includes('..')) return false;
+  for (const lit of shellInlineExtractStringLiterals(expr)) {
+    const t = lit.trim();
+    if (!t) continue;
+    if (/^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(t) && !/^\/tmp(?:\/|$)/i.test(t)) return false;
+  }
+  const stripped = shellInlineStripStrings(expr, lang);
+  const ids = shellInlineExprIdentifiers(stripped);
+  const objects = lang === 'node' ? SHELL_INLINE_NODE_OBJECTS : SHELL_INLINE_PY_OBJECTS;
+  const funcs = lang === 'node' ? SHELL_INLINE_NODE_FUNCS : SHELL_INLINE_PY_FUNCS;
+  const props = lang === 'node' ? SHELL_INLINE_NODE_PROPS : SHELL_INLINE_PY_PROPS;
+  let hasTempVar = false;
+  for (const { tok, isProp, isCall, isObject } of ids) {
+    if (tempVars.has(tok)) { hasTempVar = true; continue; }
+    if (isProp && props.has(tok)) continue;
+    if (isCall && funcs.has(tok)) continue;
+    if (isObject && objects.has(tok)) continue;
+    if (SHELL_INLINE_LITERAL_WORDS.has(tok)) continue;
+    return false;
+  }
+  return hasTempVar || shellInlineHasTempAnchor(expr, lang);
+}
+
+function shellInlineBindings(code, lang) {
+  const bindings = [];
+  for (const rawStmt of shellInlineSplitTopLevel(code, ';\n')) {
+    const stmt = rawStmt.trim();
+    if (!stmt) continue;
+    if (lang === 'node') {
+      const decl = stmt.match(/^(?:const|let|var)\s+([\s\S]+)$/);
+      if (decl) {
+        for (const part of shellInlineSplitTopLevel(decl[1], ',')) {
+          const m = part.trim().match(/^([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+)$/);
+          if (m) bindings.push([m[1], m[2]]);
+        }
+        continue;
+      }
+      const assign = stmt.match(/^([A-Za-z_$][\w$]*)\s*=\s*([\s\S]+)$/);
+      if (assign) bindings.push([assign[1], assign[2]]);
+    } else {
+      const assign = stmt.match(/^([A-Za-z_]\w*)\s*=\s*([\s\S]+)$/);
+      if (assign) bindings.push([assign[1], assign[2]]);
+      const asMatch = stmt.match(/\bas\s+([A-Za-z_]\w*)/);
+      if (asMatch && /TemporaryDirectory\s*\(/.test(stmt)) bindings.push([asMatch[1], 'tempfile.TemporaryDirectory()']);
+    }
+  }
+  return bindings;
+}
+
+function shellInlineParseCallArgs(code, openIdx) {
+  const args = [];
+  let cur = '';
+  let depth = 0;
+  let quote = '';
+  for (let i = openIdx + 1; i < code.length; i++) {
+    const ch = code[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < code.length) { cur += code[i + 1]; i += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') { quote = ch; cur += ch; continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { depth += 1; cur += ch; continue; }
+    if (ch === ')') {
+      if (depth === 0) {
+        if (cur.trim() || args.length > 0) args.push(cur.trim());
+        return { args, end: i };
+      }
+      depth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ']' || ch === '}') { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (ch === ',' && depth === 0) { args.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  return null;
+}
+
+function shellInlineCollectCalls(code, re, nameGroup = 1) {
+  const out = [];
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(code))) {
+    const open = m.index + m[0].length - 1;
+    if (code[open] !== '(') return null;
+    const parsed = shellInlineParseCallArgs(code, open);
+    if (!parsed) return null;
+    out.push({
+      name: String(m[nameGroup] || '').toLowerCase(),
+      receiver: nameGroup === 1 ? '' : String(m[1] || '').trim(),
+      args: parsed.args
+    });
+    re.lastIndex = m.index + m[0].length;
+  }
+  return out;
+}
+
+function shellInlineStringLiteralValue(arg) {
+  const m = String(arg || '').trim().match(/^(['"])([\s\S]*)\1$/);
+  return m ? m[2] : null;
+}
+
+function shellInlineScriptWritesTempOnly(rawCode, lang) {
+  const code = shellInlineStripComments(rawCode, lang);
+  if (lang === 'node') {
+    if (/\b(?:eval|Function|child_process|execSync|execFileSync|spawnSync|execFile|spawn|fork|cluster|worker_threads)\b/.test(code)) return false;
+    if (/\bimport\s*\(/.test(code)) return false;
+    const requireCalls = shellInlineCollectCalls(code, /\brequire\s*\(/g);
+    if (!requireCalls) return false;
+    for (const call of requireCalls) {
+      const mod = shellInlineStringLiteralValue(call.args[0] || '');
+      if (!mod || !SHELL_INLINE_NODE_REQUIRE_MODULES.has(mod)) return false;
+    }
+  } else if (/\b(?:subprocess|ctypes|socket|__import__|exec|eval)\b/.test(code) || /\bos\.(?:system|popen|spawn\w*)\s*\(/.test(code)) {
+    return false;
+  }
+  const bindings = shellInlineBindings(code, lang);
+  const tempVars = new Set();
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (const [name, expr] of bindings) {
+      if (tempVars.has(name)) continue;
+      if (shellInlineIsTempSafeExpr(expr, tempVars, lang)) {
+        tempVars.add(name);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const targetIsTemp = (expr) => shellInlineIsTempSafeExpr(expr, tempVars, lang);
+  if (lang === 'node') {
+    const calls = shellInlineCollectCalls(code, new RegExp(SHELL_INLINE_JS_WRITE_RE.source, 'g'));
+    if (!calls || calls.length === 0) return false;
+    const twoPathArgs = new Set(['copyfilesync', 'copyfile', 'cpsync', 'cp', 'renamesync', 'rename', 'linksync', 'link', 'symlinksync', 'symlink']);
+    for (const call of calls) {
+      const idxs = twoPathArgs.has(call.name) ? [0, 1] : [0];
+      for (const idx of idxs) {
+        if (!call.args[idx] || !targetIsTemp(call.args[idx])) return false;
+      }
+    }
+    return true;
+  }
+  let sawWrite = false;
+  const openCalls = shellInlineCollectCalls(code, /\bopen\s*\(/g);
+  if (!openCalls) return false;
+  for (const call of openCalls) {
+    if (call.args.length < 2) continue;
+    const modeArg = call.args[1].trim().replace(/^mode\s*=\s*/, '');
+    const modeLiteral = shellInlineStringLiteralValue(modeArg);
+    if (modeLiteral === null) return false;
+    if (!/[wax+]/.test(modeLiteral)) continue;
+    sawWrite = true;
+    if (!call.args[0] || !targetIsTemp(call.args[0])) return false;
+  }
+  const shutilCalls = shellInlineCollectCalls(code, /\bshutil\s*\.\s*(copy2|copy|copyfile|move|rmtree)\s*\(/g);
+  if (!shutilCalls) return false;
+  for (const call of shutilCalls) {
+    sawWrite = true;
+    const idxs = call.name === 'rmtree' ? [0] : [0, 1];
+    for (const idx of idxs) {
+      if (!call.args[idx] || !targetIsTemp(call.args[idx])) return false;
+    }
+  }
+  const osMutCalls = shellInlineCollectCalls(code, /\bos\s*\.\s*(remove|unlink|rename|replace|mkdir|makedirs|rmdir|removedirs|truncate|chmod|chown|link|symlink)\s*\(/g);
+  if (!osMutCalls) return false;
+  for (const call of osMutCalls) {
+    sawWrite = true;
+    const idxs = (call.name === 'rename' || call.name === 'replace' || call.name === 'link' || call.name === 'symlink') ? [0, 1] : [0];
+    for (const idx of idxs) {
+      if (!call.args[idx] || !targetIsTemp(call.args[idx])) return false;
+    }
+  }
+  const methodCalls = shellInlineCollectCalls(code, /([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*(write_text|write_bytes|mkdir|unlink|rmdir)\s*\(/g, 2);
+  if (!methodCalls) return false;
+  for (const call of methodCalls) {
+    sawWrite = true;
+    if (!call.receiver || !targetIsTemp(call.receiver)) return false;
+  }
+  const pathMethodCalls = shellInlineCollectCalls(code, /\bPath\s*\(([^)]*)\)\s*\.\s*(write_text|write_bytes|mkdir|unlink|rmdir)\s*\(/g, 2);
+  if (!pathMethodCalls) return false;
+  for (const call of pathMethodCalls) {
+    sawWrite = true;
+    if (!call.receiver || !targetIsTemp(call.receiver)) return false;
+  }
+  return sawWrite;
+}
 
 function stripShellHeredocBodies(s, mode = 'posix') {
   const isPs = mode === 'powershell';
@@ -1417,6 +1837,7 @@ function shellWriteTargetsFromStatement(stmt, depth, shellMode = '') {
   if (NODE_BINS.has(bin) || bin === 'nodejs') {
     const code = shellInlineEvalCode(args, ['-e', '--eval']);
     if (code && SHELL_WRITE_NODE_RE.test(code)) {
+      if (shellInlineScriptWritesTempOnly(code, 'node')) return null;
       return [SHELL_WRITE_UNKNOWN];
     }
     return null;
@@ -1424,6 +1845,7 @@ function shellWriteTargetsFromStatement(stmt, depth, shellMode = '') {
   if (/^(?:python(?:\d+(?:\.\d+)?)?|py)$/.test(bin)) {
     const code = shellInlineEvalCode(args, ['-c']);
     if (code && SHELL_WRITE_PY_RE.test(code)) {
+      if (shellInlineScriptWritesTempOnly(code, 'python')) return null;
       return [SHELL_WRITE_UNKNOWN];
     }
     return null;
@@ -1521,10 +1943,10 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   const editedPathsAfterReview = [];
   let lastUnknownEditSeq = -1;
   const configModels = getConfigModels(config);
-  const hasInherit = configModels.some((m) => m.toLowerCase() === 'inherit');
+  const hasInherit = configModels.some((m) => stripSameAgentPrefix(m).toLowerCase() === 'inherit');
   const expectedModelsLower = hasInherit
     ? null
-    : new Set(configModels.map((m) => m.toLowerCase()));
+    : new Set(configModels.map((m) => stripSameAgentPrefix(m).toLowerCase()));
   const expectedCliModelsLower = new Set(configModels.map((m) => m.toLowerCase()));
   const requiresCliReview = configRequiresCliReview(configModels, config);
 
@@ -2832,6 +3254,10 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
         if (settled || sawTerminal) return;
         stalled = true;
         timedOut = true;
+        accel.recordWatchdogTimeout('claude', {
+          reason: 'stalled_no_progress', pid: child.pid, model, backend: 'cli',
+          stalledAfterMs: stallTimeoutMs, timeoutMs, elapsedMs: Date.now() - startTime, lastActivity
+        }, { quiet });
         killProcessTree(child.pid);
         finish(1);
       }, stallTimeoutMs);
@@ -3100,6 +3526,11 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
 
     hardTimer = setTimeout(() => {
       timedOut = true;
+      accel.recordWatchdogTimeout('claude', {
+        reason: 'hard_timeout', pid: child.pid, model, backend: 'cli',
+        timeoutMs, elapsedMs: Date.now() - startTime, lastActivity,
+        stderrTail: stderr.slice(-500)
+      }, { quiet });
       killProcessTree(child.pid);
       finish(1);
     }, timeoutMs);
@@ -3405,40 +3836,57 @@ async function runCliReview(opts) {
       mcpConfigPath = '';
     }
   }
-  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+  const modelSpecMod = await getBackends();
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
   const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+  const candidateSpecs = candidateModels.map((m) => modelSpecMod.parseAgentModelSpec(m, 'claude'));
+  const anyCrossAgent = candidateSpecs.some((s) => s.isCrossAgent);
+  const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+    ? backendCfg.backends
+    : ['cli'];
+  const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
+  const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
+  let totalAttempts = 0;
   let activeModel = candidateModels[0];
   let res = null;
   let emptyOutput = true;
   let failed = true;
 
   const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-  for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+  for (const routeBackend of routeBackends) {
+    let backendUnavailable = false;
+    let finalSuccess = false;
+    if (routeBackend === 'orca' && cfg.allowUnenforcedOrca !== true) {
+      res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: 'Backend orca unavailable (set allowUnenforcedOrca: true to opt in)', error: null, timedOut: false, stalled: false, reads: 0, thinkingChars: 0, outputTokens: 0 };
+      failed = true;
+      emptyOutput = true;
+      backendUnavailable = true;
+      if (!quiet) process.stderr.write('[Review Gate] Backend orca unavailable (set allowUnenforcedOrca: true to opt in); falling back to next backend...\n');
+      continue;
+    }
+    for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
     const remainingMs = overallDeadline - Date.now();
-    if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
+    if (totalAttempts > 0 && remainingMs <= minFallbackBudgetMs) {
       process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+      backendUnavailable = false;
       break;
     }
-    let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+    let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
     let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
     const rawCandidateModel = candidateModels[candIdx];
-    const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'claude') : { targetAgent: 'claude', model: rawCandidateModel, effort: '', isCrossAgent: false };
+    const spec = candidateSpecs[candIdx];
     activeModel = rawCandidateModel;
+    totalAttempts += 1;
 
-    // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration -> CLI fallback.
-    if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
+    // Multi-backend routing: configured backends outer, candidate models inner.
+    if (routeBackend !== 'cli') {
       if (liveTracker) {
         if (!liveTracker.isFinished()) {
           liveTracker.finish({ status: 'error', verdict: 'Fallback' });
         }
         liveTracker.cleanup?.();
       }
-      const runnableBackends = backendCfg.backends.filter((b) => {
-        if (b === 'orca' && cfg.allowUnenforcedOrca !== true) return false;
-        if (b === 'cli' && spec.isCrossAgent) return false;
-        return true;
-      });
-      let activeBackend = runnableBackends[0] || '';
+      let activeBackend = routeBackend;
       const lastProgress = {
         reads: 0,
         lastActivity: `reviewing via ${spec.targetAgent}`,
@@ -3467,13 +3915,10 @@ async function runCliReview(opts) {
         process.stderr.write(`[Review Gate] [${mm}:${ss}] Still reviewing via backend (${spec.targetAgent})...\n`);
       }, hbMs) : null;
       hbTimer?.unref?.();
-      const effectiveBackendConfig = parentSessionId === 'default'
-        ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
-        : cfg;
       let chainRes;
       try {
         chainRes = await backendsMod.runBackendChain({
-          config: effectiveBackendConfig,
+          config: { ...cfg, backends: [routeBackend] },
           targetAgent: spec.targetAgent,
           isCrossAgent: spec.isCrossAgent,
           model: spec.model,
@@ -3580,36 +4025,39 @@ async function runCliReview(opts) {
         if (!hasFallbackBudget) break;
         continue;
       }
-      if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
-        const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false, reads: 0, thinkingChars: 0, outputTokens: 0 };
+      const backendFailure = backendsMod.classifyBackendFailure(chainRes);
+      if (backendFailure.level === 'backend') {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend ${routeBackend} unavailable (${detail})`, error: null, timedOut: false, stalled: false, reads: 0, thinkingChars: 0, outputTokens: 0 };
         failed = true;
         emptyOutput = true;
-        const cls = accel.classifyModelFailure(res);
-        if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
-          accel.markModelCooldown('claude', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
-        }
+        backendUnavailable = true;
         if (!quiet) {
-          process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
-        }
-        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
-        continue;
-      }
-      const cliRemainingMs = overallDeadline - Date.now();
-      if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false, reads: 0, thinkingChars: 0, outputTokens: 0 };
-        failed = true;
-        emptyOutput = true;
-        if (!quiet) {
-          process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
+          process.stderr.write(`[Review Gate] Backend ${routeBackend} unavailable (${detail}); falling back to next backend...\n`);
         }
         break;
       }
-      passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
-      passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-      if (!quiet && detail) {
-        process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
+      const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
+      res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Review failed for ${activeModel} via ${routeBackend} (${detail})`, error: null, timedOut: isTimedOut, stalled: false, reads: 0, thinkingChars: 0, outputTokens: 0 };
+      failed = true;
+      emptyOutput = true;
+      const cls = accel.classifyModelFailure(res);
+      if (cls.shouldCooldown && cfg.cooldownMinutes > 0) {
+        accel.markModelCooldown('claude', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
       }
+      if (!quiet) {
+        const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+        const fallbackPart = nextModel ? `. Falling back to ${nextModel} on same backend...` : '';
+        process.stderr.write(`[Review Gate] Model ${activeModel} failed via ${routeBackend} (${detail})${fallbackPart}\n`);
+      }
+      if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+      continue;
+    }
+    if (spec.isCrossAgent) {
+      res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Cross-agent model ${activeModel} cannot run via CLI backend`, error: null, timedOut: false, stalled: false, reads: 0, thinkingChars: 0, outputTokens: 0 };
+      failed = true;
+      emptyOutput = true;
+      if (!quiet) process.stderr.write(`[Review Gate] Model ${activeModel} skipped on CLI backend (cross-agent)\n`);
+      continue;
     }
     if (liveTracker) {
       if (!liveTracker.isFinished()) {
@@ -3625,6 +4073,10 @@ async function runCliReview(opts) {
       sessionId: String(opts.sessionId || packetData?.sessionId || deriveSessionIdFromTranscript(effectiveTranscript) || '').trim(),
       backend: 'cli'
     });
+
+    const warmKey = accel.buildWarmSessionKey({ cwd: effectiveCwd, parentSessionId, model: activeModel, effort: spec.effort || '', agentName });
+    const warmEntry = warmReuseEnabled ? accel.getWarmSession('claude', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
+    const warmResumeId = String(warmEntry?.sessionId || '');
 
     const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {
       const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
@@ -3663,7 +4115,7 @@ async function runCliReview(opts) {
           if (mcpConfigPath) claudeArgs.push('--mcp-config', mcpConfigPath);
         }
         if (sid) claudeArgs.push('--resume', sid);
-        else if (effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
+        else if (!warmReuseEnabled && effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) claudeArgs.push('--no-session-persistence');
         if (agentName) claudeArgs.push('--agent', agentName);
         const addDirs = new Set();
         if (passPatchPath) addDirs.add(path.dirname(passPatchPath));
@@ -3861,12 +4313,16 @@ async function runCliReview(opts) {
         sessionId: ''
       };
     } else {
-      res = await runSingleClaudePass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
+      res = await runSingleClaudePass(prompt, { resumeId: warmResumeId || (totalAttempts === 1 ? prevSessionId : '') });
     }
     emptyOutput = !res.parsedText || !res.parsedText.trim();
     failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
     if (!failed) {
       accel.clearModelCooldown('claude', activeModel);
+      if (warmReuseEnabled && !shardPlan.enabled && res.sessionId) {
+        accel.saveWarmSession('claude', warmKey, { sessionId: res.sessionId, model: activeModel, effort: spec.effort || '', idleTimeoutMinutes: warmIdleMinutes });
+      }
+      finalSuccess = true;
       break;
     }
     const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
@@ -3880,12 +4336,18 @@ async function runCliReview(opts) {
         detail: cls.detail
       });
     }
-    if (cls.shouldFallback === false) break;
+    if (cls.shouldFallback === false) {
+      backendUnavailable = true;
+      if (!quiet) process.stderr.write(`[Review Gate] Backend cli unavailable (${cls.detail || cls.reason}); falling back to next backend...\n`);
+      break;
+    }
     if (candIdx + 1 < candidateModels.length) {
       const nextModel = candidateModels[candIdx + 1];
       const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
-      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
+      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel} on same backend...\n`);
     }
+    }
+    if (finalSuccess || !backendUnavailable) break;
   }
   {
     const verdict = res.stalled
@@ -3915,7 +4377,7 @@ async function runCliReview(opts) {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep')) ? (res.sessionId || '') : '',
+        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep' || warmReuseEnabled)) ? (res.sessionId || '') : '',
         files: currentSnapshots
       });
     }
@@ -4449,9 +4911,47 @@ async function main() {
   try {
     const transcriptPath = payload.transcript_path || payload.transcriptPath;
     const steps = getCurrentTurnSteps(transcriptPath);
+    await ensureBackendsForModelKeys();
     const analysis = analyzeTurn(steps, config);
+    const markerCwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd();
+    let delegatedContext = '';
+    try {
+      const delegated = await getDelegated();
+      const hostSessionToken = String(payload.session_id || payload.sessionId || '').trim();
+      const pendingMarkers = delegated.findPendingMarkers(markerCwd, { hostSessionToken });
+      if (pendingMarkers.length > 0) {
+        const markerRoot = typeof delegated.canonicalWorkspaceRoot === 'function'
+          ? delegated.canonicalWorkspaceRoot(markerCwd)
+          : markerCwd;
+        const markerFiles = [...new Set(
+          pendingMarkers
+            .flatMap((m) => delegated.markerFiles(m))
+            .map((f) => path.resolve(markerRoot, f))
+        )];
+        const incompleteMarkers = pendingMarkers.filter((m) => m.incomplete === true);
+        if (markerFiles.length > 0 || incompleteMarkers.length > 0) {
+          analysis.needsReview = true;
+          analysis.files = [...new Set([...(analysis.files || []), ...markerFiles])];
+          analysis.fromDelegatedMarkers = pendingMarkers;
+          delegatedContext = pendingMarkers.map((m, idx) => {
+            const parts = [`Delegated worker task #${idx + 1}: ${String(m.taskPrompt || '').slice(0, 2000)}`];
+            if (m.acceptanceCriteria) parts.push(`Acceptance: ${String(m.acceptanceCriteria).slice(0, 1500)}`);
+            if (m.workerSummary) parts.push(`Worker summary: ${String(m.workerSummary).slice(0, 1500)}`);
+            const changed = Array.isArray(m.changedFiles) ? m.changedFiles : [];
+            const deleted = Array.isArray(m.deletedFiles) ? m.deletedFiles : [];
+            if (changed.length || deleted.length) parts.push(`Worker delta: changed=[${changed.join(', ')}] deleted=[${deleted.join(', ')}]`);
+            if (m.incomplete) parts.push(`Worker snapshot incomplete (${String(m.incompleteReason || 'unknown').slice(0, 300)}): inspect full workspace git diff; unlisted edits may exist`);
+            if (m.baseline?.head) parts.push(`Baseline head: ${String(m.baseline.head).slice(0, 80)} (pre-existing dirty files: ${Number(m.baseline.dirtyCount) || 0})`);
+            return parts.join(' | ');
+          }).join('\n');
+        }
+      }
+    } catch {
+      // Marker read failure must not lock the host session.
+    }
     if (analysis.needsReview) {
       const targetHint = analysis.files.length ? ` (${analysis.files.join(', ')})` : '';
+      const delegatedHint = delegatedContext ? `\n\n[Delegated context] ${delegatedContext.slice(0, 4000)}` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
       const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'claude');
@@ -4464,7 +4964,7 @@ async function main() {
             transcriptPath: transcriptPath || '',
             sessionId: stopSessionId,
             files: analysis.files,
-            userRequest: extractUserContext(transcriptPath)
+            userRequest: [extractUserContext(transcriptPath), delegatedContext].filter(Boolean).join('\n\n')
           })
         : null;
       const fileArgs = analysis.files.map((f) => formatShellFileArg(f)).join(' ');
@@ -4520,7 +5020,7 @@ async function main() {
       process.stdout.write(`${JSON.stringify({
         decision: 'block',
         reason: [
-          `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.`,
+          `[Review Gate] Bạn vừa sửa file${targetHint} nhưng chưa có review độc lập.${delegatedHint}`,
           invokeHint,
           mcpStopRule,
           '2) Nếu ổn và đáp ứng đúng yêu cầu thì trả `OK — no issues`; nếu có lỗi/rủi ro/lệch yêu cầu thì liệt kê ĐẦY ĐỦ (không giới hạn số dòng) kèm mức `[Critical]`/`[High]`/`[Medium]`, `file:line`, nguyên nhân và hướng sửa;',
@@ -4528,6 +5028,14 @@ async function main() {
           '4) Ngay sau khi có kết quả review, agent chính PHẢI hiển thị cho người dùng bằng ngôn ngữ tự nhiên TRONG CÙNG LƯỢT với lệnh gọi tool sửa file đầu tiên (không xuất text trần rồi kết thúc lượt) về kết quả review và các điểm sẽ sửa/bác bỏ rồi tiến hành sửa ngay, không âm thầm sửa mà không báo. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
         ].join(' ')
       })}\n`);
+      if (analysis.fromDelegatedMarkers?.length) {
+        try {
+          const delegated = await getDelegated();
+          delegated.markReviewRequested(markerCwd, analysis.fromDelegatedMarkers);
+        } catch {
+          // Marker bookkeeping failure must not undo the review request.
+        }
+      }
       return;
     }
   } catch {

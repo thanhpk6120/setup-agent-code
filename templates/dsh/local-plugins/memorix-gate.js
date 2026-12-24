@@ -31,7 +31,8 @@ const MEMORIX_SAVE_TOOLS = new Set([
 ]);
 const MEMORIX_LOAD_TOOLS = new Set(['project_context', 'session_start', 'search', 'graph_context', 'context_pack']);
 const CHECKPOINT_DEBOUNCE_MS = 45_000;
-const MAX_RECALL_CHARS = 8_000;
+const POST_COMPACT_RECALL_MAX_CHARS = 12_500;
+const MAX_RECALL_CHARS = 13_000;
 const MAX_REMINDER_CHARS = 2_000;
 
 let _recallPromise = null;
@@ -109,6 +110,61 @@ function extractUserPrompt(messages) {
   return { prompt: parts.join('\n\n').trim(), key: keys.join('|') };
 }
 
+function extractAssistantNotes(messages) {
+  const out = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role !== 'assistant') continue;
+    const text = extractText(message.content).trim();
+    if (text && text.length >= 20) out.push(text);
+  }
+  return out.slice(-6);
+}
+
+function mergeAssistantNotes(existing, incoming) {
+  const out = [];
+  for (const note of [...(Array.isArray(existing) ? existing : []), ...(Array.isArray(incoming) ? incoming : [])]) {
+    const clean = String(note || '').trim();
+    if (!clean || out.includes(clean)) continue;
+    out.push(clean);
+  }
+  return out.slice(-6);
+}
+
+function extractAssistantNotesFrom(value, depth = 0) {
+  const out = [];
+  if (!value || depth > 3) return out;
+  if (Array.isArray(value)) {
+    for (const item of value) out.push(...extractAssistantNotesFrom(item, depth + 1));
+    return out;
+  }
+  if (typeof value !== 'object') return out;
+  if (value.role === 'assistant') {
+    const text = extractText(value.content ?? value.text).trim();
+    if (text.length >= 20) out.push(text);
+    return out.slice(-6);
+  }
+  for (const key of ['messages', 'message', 'assistantMessage', 'assistant', 'data', 'output']) {
+    if (value[key] !== undefined && value[key] !== null) {
+      out.push(...extractAssistantNotesFrom(value[key], depth + 1));
+    }
+  }
+  return out.slice(-6);
+}
+
+function collectAssistantNotes(...sources) {
+  const notes = [];
+  for (const source of sources) notes.push(...extractAssistantNotesFrom(source));
+  return mergeAssistantNotes([], notes);
+}
+
+function recordUserPrompt(state, prompt) {
+  const clean = String(prompt || '').trim();
+  if (!clean) return;
+  if (!state.goal) state.goal = clean;
+  if (!state.userPrompts.includes(clean)) state.userPrompts.push(clean);
+  if (state.userPrompts.length > 6) state.userPrompts = state.userPrompts.slice(-6);
+}
+
 function extractPatchPaths(patchText) {
   const paths = [];
   for (const line of String(patchText || '').split(/\r?\n/)) {
@@ -168,6 +224,9 @@ function getState(session) {
   if (!state) {
     state = {
       task: '',
+      goal: '',
+      userPrompts: [],
+      assistantNotes: [],
       cwd: '',
       startedAt: new Date().toISOString(),
       editedFiles: [],
@@ -176,6 +235,9 @@ function getState(session) {
       memorixSessionId: '',
       seenStart: false,
       pendingCompact: false,
+      pendingEpochReset: false,
+      epochMessageFloor: 0,
+      epochAssistantCursor: 0,
       lastGapKey: '',
       checkpointPromise: null,
       lastCheckpointAt: 0,
@@ -201,8 +263,11 @@ function saveCheckpoint(state, reason, sourceEvent, extra = {}) {
       reason,
       sourceEvent,
       task: state.task,
+      goal: state.goal,
+      userPrompts: state.userPrompts,
       editedFiles: files,
       tools: state.tools,
+      assistantNotes: state.assistantNotes,
       savedObsIds: state.savedObsIds,
       memorixSessionId: state.memorixSessionId,
       sessionStartedAt: state.startedAt,
@@ -216,7 +281,10 @@ function saveCheckpoint(state, reason, sourceEvent, extra = {}) {
 }
 
 function makeNoticeMessage(text, reason) {
-  const clipped = text.length > MAX_RECALL_CHARS ? `${text.slice(0, MAX_RECALL_CHARS)}\n... [Memorix recall truncated]` : text;
+  const suffix = '\n... [Memorix recall truncated]';
+  const clipped = text.length > MAX_RECALL_CHARS
+    ? `${text.slice(0, Math.max(0, MAX_RECALL_CHARS - suffix.length))}${suffix}`
+    : text;
   return {
     id: crypto.randomUUID(),
     role: 'user',
@@ -242,6 +310,19 @@ function preparePreStep(ctx, payload) {
   return { state, session, prompt, key };
 }
 
+function collectNewAssistantNotes(state, payload) {
+  const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+  const floor = Math.max(0, Number(state.epochMessageFloor) || 0);
+  const cursor = Math.max(floor, Number(state.epochAssistantCursor) || 0);
+  const startIdx = Math.min(cursor, messages.length);
+  if (startIdx < cursor) state.epochMessageFloor = startIdx;
+  const freshNotes = collectAssistantNotes(messages.slice(startIdx));
+  if (freshNotes.length > 0) {
+    state.assistantNotes = mergeAssistantNotes(state.assistantNotes, freshNotes);
+  }
+  state.epochAssistantCursor = messages.length;
+}
+
 async function maybeInjectRecall(state, session, decision, prompt, key) {
   if (decision?.kind !== 'enter') return decision;
   const recallMod = await loadRecallMod();
@@ -259,6 +340,7 @@ async function maybeInjectRecall(state, session, decision, prompt, key) {
 
   if (trimmedPrompt && !isSynth && !isTrivial && !isContinuation && !isCompactCommand) {
     state.task = trimmedPrompt;
+    recordUserPrompt(state, trimmedPrompt);
   }
   if (!isContextGap) state.lastGapKey = '';
 
@@ -297,7 +379,8 @@ async function maybeInjectRecall(state, session, decision, prompt, key) {
         fallbackTask: reason === 'post-compact' ? state.task : '',
         reason,
         sessionId: state.sessionId || String(session?.id || ''),
-        agent: 'dsh'
+        agent: 'dsh',
+        ...(reason === 'post-compact' ? { maxChars: POST_COMPACT_RECALL_MAX_CHARS } : {})
       });
       if (recalled?.ok && recalled.text) text = recalled.text;
     } catch {}
@@ -379,11 +462,17 @@ function handleSessionEvent(ctx, session, event) {
   const state = getState(session);
   if (!state.sessionId && session.id) state.sessionId = String(session.id);
   if (!state.cwd && session.header?.cwd) state.cwd = session.header.cwd;
+  const eventNotes = collectAssistantNotes(event);
+  if (eventNotes.length > 0) state.assistantNotes = mergeAssistantNotes(state.assistantNotes, eventNotes);
   if (event.type === 'compaction/start') {
     state.pendingCompact = true;
     void saveCheckpoint(state, 'pre-compact', 'session.compaction', { sessionId: String(session.id || '') });
+    state.pendingEpochReset = true;
   } else if (event.type === 'compaction/end') {
-    if (event.data?.error) state.pendingCompact = false;
+    if (event.data?.error) {
+      state.pendingCompact = false;
+      state.pendingEpochReset = false;
+    }
   } else if ((event.type === 'workspace-root/change' || event.type === 'working-directory/change') && typeof event.data?.cwd === 'string' && event.data.cwd.trim()) {
     state.cwd = path.resolve(event.data.cwd);
   }
@@ -414,8 +503,21 @@ export function apply(ctx) {
           && !recallMod?.isContinuationPrompt?.(prompt)
           && !recallMod?.isCompactCommandPrompt?.(prompt)
           && !(recallMod?.isGateFollowUpPrompt?.(prompt));
-        if (isRealTask) prepared.state.task = prompt;
+        if (isRealTask) {
+          if (prepared.state.pendingEpochReset) {
+            const messagesLen = Array.isArray(payload?.messages) ? payload.messages.length : 0;
+            prepared.state.goal = '';
+            prepared.state.userPrompts = [];
+            prepared.state.assistantNotes = [];
+            prepared.state.epochMessageFloor = messagesLen;
+            prepared.state.epochAssistantCursor = messagesLen;
+            prepared.state.pendingEpochReset = false;
+          }
+          prepared.state.task = prompt;
+          recordUserPrompt(prepared.state, prompt);
+        }
       }
+      if (prepared) collectNewAssistantNotes(prepared.state, payload);
     } catch {}
     const decision = await next();
     if (!prepared || isDisabledGate()) return decision;
@@ -441,6 +543,8 @@ export function apply(ctx) {
     try {
       if (!payload?.agent || isDisabledGate()) return;
       const state = getState(payload.agent.session);
+      const turnNotes = collectAssistantNotes(payload);
+      if (turnNotes.length > 0) state.assistantNotes = mergeAssistantNotes(state.assistantNotes, turnNotes);
       await remindUnsaved(state, payload.agent);
     } catch {}
   });

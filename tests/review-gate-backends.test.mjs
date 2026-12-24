@@ -105,6 +105,7 @@ function runNodeAsync(args, { env, input = undefined, timeoutMs = 15_000 } = {})
   });
 }
 import {
+  normalizeModelKey,
   parseAgentModelSpec,
   probeBrokerStatus,
   resolveBackendsConfig,
@@ -215,18 +216,20 @@ test('parseAgentModelSpec parses same-agent, cross-agent, aliases, and efforts',
   assert.equal(cross.targetAgent, 'antigravity');
   assert.equal(cross.isCrossAgent, true);
   assert.equal(cross.model, 'gemini-4-neon-high');
-  assert.equal(cross.effort, '');
+  assert.equal(cross.effort, 'high');
 
   const alias = parseAgentModelSpec('agy:gemini-4-neon-medium', 'claude');
   assert.equal(alias.targetAgent, 'antigravity');
   assert.equal(alias.isCrossAgent, true);
   assert.equal(alias.model, 'gemini-4-neon-medium');
-  assert.equal(alias.effort, '');
+  assert.equal(alias.effort, 'medium');
 
   const omp = parseAgentModelSpec('omp:custom/claude-opus-5:high', 'antigravity');
   assert.equal(omp.targetAgent, 'omp');
   assert.equal(omp.isCrossAgent, true);
   assert.equal(omp.model, 'custom/claude-opus-5:high');
+  assert.equal(omp.baseModel, 'custom/claude-opus-5');
+  assert.equal(omp.effort, 'high');
 
   const claudeCross = parseAgentModelSpec('claude:claude-opus-5-high', 'codex');
   assert.equal(claudeCross.targetAgent, 'claude');
@@ -242,6 +245,57 @@ test('parseAgentModelSpec parses same-agent, cross-agent, aliases, and efforts',
   const codex = parseAgentModelSpec('codex:claude-opus-5-high', 'codex');
   assert.equal(codex.targetAgent, 'codex');
   assert.equal(codex.isCrossAgent, false);
+
+  // Unified canonical syntax: <agent>:<model>[:<effort>] works for every agent.
+  const canonClaude = parseAgentModelSpec('claude:claude-opus-5:high', 'omp');
+  assert.equal(canonClaude.targetAgent, 'claude');
+  assert.equal(canonClaude.isCrossAgent, true);
+  assert.equal(canonClaude.model, 'claude-opus-5');
+  assert.equal(canonClaude.effort, 'high');
+
+  const canonAg = parseAgentModelSpec('antigravity:byom/claude-opus-5:high', 'omp');
+  assert.equal(canonAg.targetAgent, 'antigravity');
+  assert.equal(canonAg.model, 'byom/claude-opus-5-high');
+  assert.equal(canonAg.baseModel, 'byom/claude-opus-5');
+  assert.equal(canonAg.effort, 'high');
+
+  const canonOmp = parseAgentModelSpec('omp:custom/claude-opus-5:high', 'omp');
+  assert.equal(canonOmp.targetAgent, 'omp');
+  assert.equal(canonOmp.isCrossAgent, false);
+  assert.equal(canonOmp.model, 'custom/claude-opus-5:high');
+  assert.equal(canonOmp.effort, 'high');
+
+  const canonCodex = parseAgentModelSpec('codex:claude-sonnet-5:high', 'omp');
+  assert.equal(canonCodex.targetAgent, 'codex');
+  assert.equal(canonCodex.model, 'claude-sonnet-5');
+  assert.equal(canonCodex.effort, 'high');
+
+  const canonOc = parseAgentModelSpec('opencode:anthropic/claude-sonnet-4:high', 'omp');
+  assert.equal(canonOc.targetAgent, 'opencode');
+  assert.equal(canonOc.model, 'anthropic/claude-sonnet-4#high');
+  assert.equal(canonOc.baseModel, 'anthropic/claude-sonnet-4');
+  assert.equal(canonOc.effort, 'high');
+
+  // Prefix is optional: omitted -> current agent.
+  const noPrefixOmp = parseAgentModelSpec('custom/claude-opus-5:high', 'omp');
+  assert.equal(noPrefixOmp.targetAgent, 'omp');
+  assert.equal(noPrefixOmp.isCrossAgent, false);
+  assert.equal(noPrefixOmp.model, 'custom/claude-opus-5:high');
+  assert.equal(noPrefixOmp.effort, 'high');
+
+  const noPrefixClaude = parseAgentModelSpec('claude-opus-5:high', 'claude');
+  assert.equal(noPrefixClaude.targetAgent, 'claude');
+  assert.equal(noPrefixClaude.isCrossAgent, false);
+  assert.equal(noPrefixClaude.model, 'claude-opus-5');
+  assert.equal(noPrefixClaude.effort, 'high');
+
+  assert.equal(normalizeModelKey('claude-opus-5-high', 'claude'), 'claude:claude-opus-5:high');
+  assert.equal(normalizeModelKey('antigravity:gemini-helium:high', 'antigravity'), 'antigravity:gemini-helium:high');
+  assert.equal(normalizeModelKey('omp:custom/claude-opus-5:high', 'omp'), 'omp:custom/claude-opus-5:high');
+  assert.equal(normalizeModelKey('opencode:anthropic/claude-sonnet-4:high', 'opencode'), 'opencode:anthropic/claude-sonnet-4:high');
+  // Codex carries effort outside --model, so config and native --model share the same base key.
+  assert.equal(normalizeModelKey('codex:claude-sonnet-5:high', 'codex'), 'codex:claude-sonnet-5');
+  assert.equal(normalizeModelKey('claude-sonnet-5', 'codex'), 'codex:claude-sonnet-5');
 });
 
 test('isWritePermissionRequest enforces read-only, blocks fetch, and applies mcpPolicy', () => {
@@ -1039,7 +1093,7 @@ test('Parallel runViaOrca sessions persist independently in sharded directory re
   }
 });
 
-test('runViaAcp disables reuse for default/empty parentSessionId and concurrent startBrokerServer elects one winner', async () => {
+test('runViaAcp reuses a warm default-parent session and concurrent startBrokerServer elects one winner', async () => {
   const tmpDir = mkTestDir('rg-cold-default-');
   const statePath = path.join(tmpDir, 'cold-broker.json');
   const mockScript = createMockAcpServerScript(tmpDir);
@@ -1080,8 +1134,9 @@ test('runViaAcp disables reuse for default/empty parentSessionId and concurrent 
     assert.equal(r1.ok, true);
     assert.equal(r2.ok, true);
     assert.equal(r1.reused, false);
-    assert.equal(r2.reused, false);
-    assert.notEqual(r1.sessionId, r2.sessionId);
+    assert.equal(r2.reused, true, 'default/empty parent must map to the same stable warm session key');
+    assert.equal(r2.sessionId, r1.sessionId);
+    assert.equal(r2.rounds, 2);
   } finally {
     await Promise.all([b1, b2].map((b) => b.stop()));
   }

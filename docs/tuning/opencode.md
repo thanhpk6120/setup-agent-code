@@ -30,6 +30,6 @@
 
 ## 4. Cấu hình áp dụng & Kết quả kiểm thử
 
-- **Trạng thái cài đặt:** **Chưa cài trên máy hiện tại** (`opencode` không có trong PATH).
-- **Áp dụng:** Bổ sung `"compaction": { "auto": true }` vào `templates/opencode/opencode.json` và xác nhận hợp lệ qua `npm run validate`.
-- **Kết quả kiểm thử:** Bỏ qua smoke test runtime do chưa cài binary trên máy; đã kiểm tra tính hợp lệ JSON/manifest.
+- **Trạng thái cài đặt:** Đã cài (`opencode v2.6.6`).
+- **Áp dụng:** Bổ sung `"compaction": { "auto": true }` và `"warming": { "interval": "4 minutes", "duration": "1 hour" }` vào `templates/opencode/opencode.json` + `~/.config/opencode/opencode.json`.
+- **Kết quả kiểm thử:** `opencode models` → exit `0`; `opencode reload` → `Configuration reloaded`; `opencode debug config` → `warming.interval = 240000 millis`, `warming.duration = 3600000 millis`; `node scripts/validate.mjs` và test template OpenCode đều pass.

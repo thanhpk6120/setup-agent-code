@@ -42,6 +42,8 @@ Thứ tự áp dụng từ dưới lên:
 | --- | --- | --- |
 | `providers.<id>.baseURL` | URL | Endpoint API/gateway của provider. |
 | `providers.<id>.apiKeyEnv` | Tên biến env | Tên biến môi trường chứa API key (vd `DEEPSEEK_API_KEY`). |
+| `providers.<id>.cacheRetention` | `"short"` / `"long"` / `"none"` | Thiên hướng giữ prompt cache của pi-ai cho mọi model trên route. `"long"` gửi `prompt_cache_retention` (`24h` cho OpenAI-completions, `ttl:"1h"` cho Anthropic-messages nếu `compat.supportsLongCacheRetention`) và bật `prompt_cache_key` (session affinity); `"none"` tắt cache/session key. Mặc định `auto`/unset. |
+| `providers.<id>.compat.promptCacheKeyMode` | `"auto"` / `"enabled"` / `"disabled"` | `enabled`: luôn gửi `prompt_cache_key` khi cache bật; `auto` chỉ gửi với `api.openai.com` hoặc khi `cacheRetention: long` + `supportsLongCacheRetention`. `supportsLongCacheRetention: false` để chặn field `prompt_cache_retention` với gateway không hỗ trợ. |
 | `providers.<id>.retryPolicy.mode` | `"normal"` | Chỉ retry các lỗi tạm thời hợp lệ (rate limit, lỗi mạng/5xx) trong giới hạn `maxRetries`. |
 | | `"always"` | **Unbounded retry:** bỏ qua cả `retryableCodes` **lẫn giới hạn `maxRetries`** (thử lại vô hạn cho tới khi thành công hoặc bạn hủy — cẩn thận vòng lặp vô tận khi sai key/hết quota). |
 | `retryPolicy.maxRetries` | `number` (vd `5`) | Số lần thử lại tối đa trước khi báo lỗi. |

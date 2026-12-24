@@ -90,6 +90,20 @@ function extractPromptInfo(event) {
   return { prompt: '', key: '' };
 }
 
+function collectUserPromptsFromMessages(event, recallMod, max = 6) {
+  if (!Array.isArray(event?.messages)) return [];
+  const out = [];
+  for (const m of event.messages) {
+    if (!m || m.role !== 'user') continue;
+    const text = extractText(m.content ?? m.text ?? m.parts).trim();
+    if (!text) continue;
+    const isSynth = recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(text) : SYNTHETIC_PROMPT_RE.test(text);
+    if (isSynth || recallMod?.isCompactCommandPrompt?.(text) || recallMod?.isTrivialPrompt?.(text) || recallMod?.isContinuationPrompt?.(text)) continue;
+    if (!out.includes(text)) out.push(text);
+  }
+  return out.slice(-max);
+}
+
 export default Plugin.define({
   id: 'memorix-gate',
   async setup(ctx) {
@@ -119,7 +133,7 @@ export default Plugin.define({
     const getMeta = (sessionID) => {
       let m = sessionMeta.get(sessionID);
       if (!m) {
-        m = { task: '', files: [], tools: [], savedObsIds: [], memorixSessionId: '', startedAt: new Date().toISOString(), lastCheckpointAt: 0, lastFilesSig: '' };
+        m = { task: '', goal: '', userPrompts: [], assistantNotes: [], epochMessageFloor: 0, epochAssistantCursor: 0, files: [], tools: [], savedObsIds: [], memorixSessionId: '', startedAt: new Date().toISOString(), lastCheckpointAt: 0, lastFilesSig: '', pendingEpochReset: false };
         sessionMeta.set(sessionID, m);
       }
       return m;
@@ -176,6 +190,19 @@ export default Plugin.define({
           && !recallMod?.isContinuationPrompt?.(promptInfo.prompt)
         );
         const task = meta.task || (promptIsReal ? promptInfo.prompt : '') || extractLastRealTaskFromMessages(event, recallMod);
+        const epochEvent = Array.isArray(event?.messages)
+          ? { ...event, messages: event.messages.slice(meta.epochMessageFloor || 0) }
+          : event;
+        const msgPrompts = collectUserPromptsFromMessages(epochEvent, recallMod, 6);
+        if (promptIsReal && promptInfo.prompt.trim() && !msgPrompts.includes(promptInfo.prompt.trim())) {
+          msgPrompts.push(promptInfo.prompt.trim());
+        }
+        for (const p of msgPrompts) {
+          if (p && !meta.userPrompts.includes(p)) meta.userPrompts.push(p);
+        }
+        if (meta.userPrompts.length > 6) meta.userPrompts = meta.userPrompts.slice(-6);
+        if (!meta.goal) meta.goal = meta.userPrompts[0] || task;
+        if (!meta.goal) meta.goal = task;
         const cwd = ctx?.location?.directory
           || ctx?.location?.project?.directory
           || event.cwd
@@ -183,15 +210,19 @@ export default Plugin.define({
           || event.workspaceRoot
           || process.cwd();
         const assistantNotes = [];
-        if (Array.isArray(event?.messages)) {
-          for (let i = event.messages.length - 1; i >= 0 && assistantNotes.length < 2; i--) {
-            const m = event.messages[i];
+        if (Array.isArray(epochEvent?.messages)) {
+          for (let i = epochEvent.messages.length - 1; i >= 0 && assistantNotes.length < 4; i--) {
+            const m = epochEvent.messages[i];
             if (m && m.role === 'assistant') {
               const t = extractText(m.content ?? m.text ?? m.parts);
               if (t && t.length >= 20) assistantNotes.unshift(t);
             }
           }
         }
+        for (const n of assistantNotes) {
+          if (!meta.assistantNotes.includes(n)) meta.assistantNotes.push(n);
+        }
+        if (meta.assistantNotes.length > 6) meta.assistantNotes = meta.assistantNotes.slice(-6);
         let savedFiles = meta.files.map((f) => normalizeRelPath(f, cwd));
         if (recallMod?.saveCompactionCheckpoint) {
           const cpRes = await recallMod.saveCompactionCheckpoint({
@@ -201,9 +232,11 @@ export default Plugin.define({
             reason: 'compaction',
             sourceEvent: 'session.compaction',
             task,
+            goal: meta.goal,
+            userPrompts: meta.userPrompts,
             editedFiles: meta.files,
             tools: meta.tools,
-            assistantNotes,
+            assistantNotes: meta.assistantNotes,
             savedObsIds: meta.savedObsIds,
             memorixSessionId: meta.memorixSessionId,
             sessionStartedAt: meta.startedAt,
@@ -216,12 +249,18 @@ export default Plugin.define({
         if (Array.isArray(event.system) && (task || savedFiles.length > 0)) {
           const noteLines = ['## Continuation Context (Memorix)'];
           if (task) noteLines.push(`- Active task: ${task.slice(0, 240)}`);
+          if (meta.goal && meta.goal !== task) noteLines.push(`- Goal: ${meta.goal.slice(0, 240)}`);
           if (savedFiles.length > 0) noteLines.push(`- Modified files: ${savedFiles.slice(-12).join(', ')}`);
           event.system.push({ type: 'text', text: noteLines.join('\n') });
         }
         meta.files = [];
         meta.tools = [];
         meta.lastFilesSig = '';
+        // Compaction rebuilds event.messages into a shorter list; positional cursors from
+        // the previous message array would exceed its length and silently drop post-compaction notes.
+        meta.epochMessageFloor = 0;
+        meta.epochAssistantCursor = 0;
+        meta.pendingEpochReset = true;
       });
     } catch {}
 
@@ -248,7 +287,32 @@ export default Plugin.define({
       const priorTask = meta.task;
       const trimmedPrompt = String(prompt || '').trim();
       if (trimmedPrompt && !isSynth && !recallMod?.isCompactCommandPrompt?.(trimmedPrompt) && !isTrivial && !isContinuation) {
+        if (meta.pendingEpochReset) {
+          meta.goal = '';
+          meta.userPrompts = [];
+          meta.assistantNotes = [];
+          meta.epochMessageFloor = Array.isArray(event?.messages) ? event.messages.length : 0;
+          meta.epochAssistantCursor = meta.epochMessageFloor;
+          meta.pendingEpochReset = false;
+        }
         meta.task = trimmedPrompt;
+        if (!meta.goal) meta.goal = trimmedPrompt;
+        if (!meta.userPrompts.includes(trimmedPrompt)) meta.userPrompts.push(trimmedPrompt);
+        if (meta.userPrompts.length > 6) meta.userPrompts = meta.userPrompts.slice(-6);
+      }
+      if (Array.isArray(event?.messages)) {
+        const cursor = Math.max(meta.epochAssistantCursor || 0, meta.epochMessageFloor || 0);
+        const startIdx = Math.min(cursor, event.messages.length);
+        if (startIdx < cursor) meta.epochMessageFloor = startIdx;
+        const newMessages = event.messages.slice(startIdx);
+        for (const m of newMessages) {
+          if (m && m.role === 'assistant') {
+            const t = extractText(m.content ?? m.text ?? m.parts);
+            if (t && t.length >= 20 && !meta.assistantNotes.includes(t)) meta.assistantNotes.push(t);
+          }
+        }
+        if (meta.assistantNotes.length > 6) meta.assistantNotes = meta.assistantNotes.slice(-6);
+        meta.epochAssistantCursor = event.messages.length;
       }
       if (!isContextGap && prompt && !isSynth) {
         lastGapKey.delete(event.sessionID);
@@ -343,8 +407,11 @@ export default Plugin.define({
                 reason: 'memorix-ref',
                 sourceEvent: 'tool.execute.after',
                 task: meta.task,
+                goal: meta.goal,
+                userPrompts: meta.userPrompts,
                 editedFiles: meta.files,
                 tools: meta.tools,
+                assistantNotes: meta.assistantNotes,
                 savedObsIds: meta.savedObsIds,
                 memorixSessionId: meta.memorixSessionId,
                 sessionStartedAt: meta.startedAt,
@@ -398,8 +465,11 @@ export default Plugin.define({
               reason: 'in-flight-checkpoint',
               sourceEvent: 'tool.execute.after',
               task: meta.task,
+              goal: meta.goal,
+              userPrompts: meta.userPrompts,
               editedFiles: meta.files,
               tools: meta.tools,
+              assistantNotes: meta.assistantNotes,
               savedObsIds: meta.savedObsIds,
               memorixSessionId: meta.memorixSessionId,
               sessionStartedAt: meta.startedAt,

@@ -174,6 +174,8 @@ function findToolResponseRaw(steps, plannerIdx, toolPos) {
 
 function extractSessionSnapshot(steps, afterIdx = -1) {
   let lastRealTask = '';
+  let goal = '';
+  const userPrompts = [];
   const editedFiles = [];
   const tools = [];
   const commandHighlights = [];
@@ -192,7 +194,13 @@ function extractSessionSnapshot(steps, afterIdx = -1) {
       const isCmd = recallMod?.isCompactCommandPrompt ? recallMod.isCompactCommandPrompt(txt) : /^\/compact\b/i.test(txt);
       const isTriv = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(txt) : false;
       const isCont = recallMod?.isContinuationPrompt ? recallMod.isContinuationPrompt(txt) : false;
-      if (txt && !isCmd && !isTriv && !isCont) lastRealTask = txt;
+      if (txt && !isCmd && !isTriv && !isCont) {
+        lastRealTask = txt;
+        if (i > afterIdx) {
+          if (!goal) goal = txt;
+          if (!userPrompts.includes(txt)) userPrompts.push(txt);
+        }
+      }
     }
     const calls = extractToolCalls(st);
     if (recallMod?.extractMemorixRefsFromText) {
@@ -232,10 +240,12 @@ function extractSessionSnapshot(steps, afterIdx = -1) {
 
   return {
     task: lastRealTask,
+    goal,
+    userPrompts,
     editedFiles: [...new Set(editedFiles)],
     tools: [...new Set(tools)],
     commandHighlights: [...new Set(commandHighlights)],
-    assistantNotes: assistantNotes.slice(-3),
+    assistantNotes: assistantNotes.slice(-6),
     savedObsIds,
     memorixSessionId,
     lastEditSeq,
@@ -475,6 +485,8 @@ async function handlePost(payload) {
           reason: 'in-flight-checkpoint',
           sourceEvent: 'PostInvocation',
           task: snap.task,
+          goal: snap.goal,
+          userPrompts: snap.userPrompts,
           editedFiles: snap.editedFiles,
           tools: snap.tools,
           assistantNotes: snap.assistantNotes,
@@ -537,6 +549,8 @@ async function handlePost(payload) {
           reason: 'memorix-ref',
           sourceEvent: 'PostInvocation',
           task: fullSnap.task,
+          goal: fullSnap.goal,
+          userPrompts: fullSnap.userPrompts,
           editedFiles: fullSnap.editedFiles,
           tools: fullSnap.tools,
           assistantNotes: fullSnap.assistantNotes,
@@ -669,6 +683,8 @@ async function handleStart(payload) {
         reason: 'manual-compact',
         sourceEvent: 'PreInvocation:/compact',
         task: snap.task,
+        goal: snap.goal,
+        userPrompts: snap.userPrompts,
         compactGuidance: guidance,
         editedFiles: snap.editedFiles,
         tools: snap.tools,
@@ -794,6 +810,8 @@ async function handleStart(payload) {
           reason: 'checkpoint-recovery',
           sourceEvent: 'PreInvocation:CHECKPOINT',
           task: preSnap.task,
+          goal: preSnap.goal,
+          userPrompts: preSnap.userPrompts,
           editedFiles: preSnap.editedFiles,
           tools: preSnap.tools,
           assistantNotes: preSnap.assistantNotes,

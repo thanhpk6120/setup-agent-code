@@ -93,6 +93,17 @@ Ví dụ:
 ./install.sh --target all --preset full --overwrite-all
 ```
 
+### Orchestrator (Claude-only, optional)
+
+Installer chính chưa cài orchestrator. Cài thủ công sau khi cài Claude Code:
+
+```bash
+npm run install:orchestrator
+# hoặc: node scripts/orchestrator-install-claude.mjs --dry-run
+```
+
+Xem thiết kế và trạng thái hiện tại tại [docs/orchestrator-design.md](docs/orchestrator-design.md). Installer này thêm MCP server `orchestrator`, hook `orchestrator-host-token.mjs`, các agent `orchestrator-worker`/`orchestrator-researcher` và skill `orchestrate` vào Claude Code.
+
 ---
 
 ## 4. Prerequisites: check-first → hỏi → cài → verify → hướng dẫn

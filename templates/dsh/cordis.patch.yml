@@ -30,6 +30,7 @@
       deepseek:
         baseURL: __AI_BASE_URL__
         apiKeyEnv: DEEPSEEK_API_KEY
+        cacheRetention: long
         retryPolicy:
           mode: normal
           maxRetries: 5

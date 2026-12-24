@@ -34,6 +34,9 @@
 | `outputStyle` | Tên style | Điều chỉnh văn phong trình bày phản hồi (súc tích, hướng dẫn chi tiết, v.v.). |
 | `alwaysThinkingEnabled` | `true` / `false` | `true`: luôn bật chế độ thinking mở rộng cho mọi lượt; `false`: chỉ bật khi cần. |
 | `autoCompactEnabled` *(mặc định: `true`)* | `true` / `false` | `true`: tự động nén hội thoại khi sắp chạm giới hạn context; `false`: tắt tự nén (giữ nguyên toàn bộ lịch sử cho đến khi bạn tự `/compact` hoặc hết context). |
+| `promptCacheTtl` *(cần v2.1.242+)* | `"5m"` / `"1h"` | TTL prompt cache cho hội thoại chính (lượt tương tác, `-p`, Agent SDK và helper inline). `"1h"` giữ cache nóng qua khoảng nghỉ dài hơn nhưng phí ghi cache cao hơn (2× so với 1,25× của 5m); `CLAUDE_CODE_PROMPT_CACHE_TTL` ghi đè key này. |
+| `subagentPromptCacheTtl` *(cần v2.1.242+)* | `"5m"` / `"1h"` | TTL cho mọi request ngoài hội thoại chính (subagent, workflow, teammate, compaction, tiêu đề phiên). `"1h"` giúp ACP/subagent phiên rảnh vẫn hit cache; `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` ghi đè key này. |
+| `idleCompaction` *(cần v2.1.290+, mặc định `true`)* | `true` / `false` | `true`: khi phiên dùng prompt cache TTL 1h, context ≥200k token và rảnh ~1 giờ, Claude Code tự nén hội thoại trước khi cache hết hạn (lần prompt sau dùng summary thay vì nguyên lịch sử). `false`: không tự nén khi idle/resume; `autoCompactEnabled: false` cũng tắt idle compaction. Đổi trực tiếp được trong `/config` (v2.1.302+). |
 | `cleanupPeriodDays` *(mặc định: `30`)* | Số ngày nguyên dương | Số ngày giữ transcript/cache phiên trên đĩa trước khi tự xóa (vd `99999` = gần như không bao giờ tự xóa). |
 | `attribution` | `false` | Tắt toàn bộ chữ ký `Co-authored-by` và link session khỏi git commit & PR *(cần v2.1.281+)*. |
 | | `{ commit: "", pr: "", sessionUrl: false }` | Dạng object chi tiết: đặt chuỗi rỗng `""` để bỏ trailer commit/PR, `sessionUrl: false` để không gắn link phiên web. |
@@ -65,6 +68,7 @@
 | `ANTHROPIC_MODEL` | Tên model | Ghi đè model chính ở cấp biến môi trường. |
 | `ANTHROPIC_DEFAULT_{FABLE,OPUS,SONNET,HAIKU}_MODEL` | Tên model | Ánh xạ alias (`fable`, `opus`, `sonnet`, `haiku`) sang ID model thực tế trên gateway. |
 | `CLAUDE_CODE_SUBAGENT_MODEL` | Tên model | Chỉ định model dùng riêng cho subagent (vd `sonnet[1m]`). |
+| `CLAUDE_CODE_PROMPT_CACHE_TTL` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` | `"5m"` / `"1h"` | Ghi đè `promptCacheTtl` / `subagentPromptCacheTtl` (env thắng setting). Qua gateway cần gateway forward `anthropic-beta`/`cache_control` nguyên vẹn; `t-router` đã kiểm chứng nhận `cache_control.ttl: "1h"` (HTTP 200). |
 | `MAX_THINKING_TOKENS` | Số (vd `"16000"`) | Giới hạn ngân sách token thinking tối đa cho mỗi lượt suy luận. |
 | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` | Số (vd `"32000"`) | Giới hạn số token đầu ra tối đa mỗi phản hồi. |
 | `API_TIMEOUT_MS` | Số ms (vd `"3000000"`) | Thời gian chờ tối đa cho 1 request API trước khi báo lỗi timeout. |

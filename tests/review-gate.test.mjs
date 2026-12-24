@@ -17,6 +17,17 @@ const OPENCODE_PLUGIN = path.join(ROOT, 'templates', 'hooks', 'opencode', 'revie
 const OPENCODE_RUNNER = path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate-run.mjs');
 const OMP_HOOK = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts');
 const OMP_RUNNER = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate-run.mjs');
+const COMMON_BACKENDS = path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-backends.mjs');
+const COMMON_BROKER = path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-acp-broker.mjs');
+
+function copyOpenCodePlugin(dest) {
+  const dir = path.dirname(dest);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.copyFileSync(OPENCODE_PLUGIN, dest);
+  fs.copyFileSync(COMMON_BACKENDS, path.join(dir, 'review-gate-backends.mjs'));
+  fs.copyFileSync(COMMON_BROKER, path.join(dir, 'review-gate-acp-broker.mjs'));
+  return dest;
+}
 const TMP_ROOT = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sac-rg-test-')));
 
 function makeTempDir() {
@@ -332,8 +343,7 @@ test('opencode review-gate plugin triggers synthetic review on idle after unrevi
   fs.writeFileSync(path.join(pluginPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
   fs.writeFileSync(path.join(pluginPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
-  const pluginCopy = path.join(dir, 'review-gate.js');
-  fs.copyFileSync(OPENCODE_PLUGIN, pluginCopy);
+  const pluginCopy = copyOpenCodePlugin(path.join(dir, 'review-gate.js'));
   const cfgPath = path.join(dir, 'review-gate.json');
   fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, model: 'inherit' }));
 
@@ -1652,8 +1662,7 @@ test('opencode plugin enforces runtime read-only permission lock and review-gate
   fs.writeFileSync(path.join(pluginPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
   fs.writeFileSync(path.join(pluginPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
-  const pluginCopy = path.join(dir, 'review-gate.js');
-  fs.copyFileSync(OPENCODE_PLUGIN, pluginCopy);
+  const pluginCopy = copyOpenCodePlugin(path.join(dir, 'review-gate.js'));
   const cfgPath = path.join(dir, 'review-gate.json');
   fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, model: 'custom/claude-opus-5' }));
 
@@ -1873,6 +1882,40 @@ test('omp review-gate routes explicit ACP/Orca backends through the CLI runner a
   }
 });
 
+test('omp review-gate CLI verification accepts prefixed canonical model config', async () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, 'omp-prefixed.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['omp:custom/claude-opus-5:high'], backends: ['cli'] }));
+  const prevCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+  const prevPkt = process.env.REVIEW_GATE_PACKET_DIR;
+  process.env.OMP_REVIEW_GATE_CONFIG = cfgPath;
+  process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'packets');
+  try {
+    const { default: register } = await import(`${pathToFileURL(OMP_HOOK).href}?t=${Date.now()}-prefixed`);
+    const handlers = {};
+    const followUps = [];
+    register({
+      on: (ev, fn) => { handlers[ev] = fn; },
+      sendUserMessage: (content, opts) => { followUps.push({ content, opts }); }
+    });
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/prefixed.js' } }, { agent: { name: 'default' } });
+    handlers.tool_call({ toolCallId: 'cli-pre-ok', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run --model custom/claude-opus-5:high' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-pre-ok', toolName: 'bash', status: 'completed', content: [{ type: 'text', text: 'OK — no issues' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 0);
+
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/prefixed-bad.js' } }, { agent: { name: 'default' } });
+    handlers.tool_call({ toolCallId: 'cli-pre-bad', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run --model other/model:high' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-pre-bad', toolName: 'bash', status: 'completed', content: [{ type: 'text', text: 'OK — no issues' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+  } finally {
+    if (prevCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+    else process.env.OMP_REVIEW_GATE_CONFIG = prevCfg;
+    if (prevPkt === undefined) delete process.env.REVIEW_GATE_PACKET_DIR;
+    else process.env.REVIEW_GATE_PACKET_DIR = prevPkt;
+  }
+});
 test('omp review-gate runner dry-run emits read-only prompt and CLI fallback parses OMP JSON stream', () => {
   const dir = makeTempDir();
   const repoDir = path.join(dir, 'repo');
@@ -2596,6 +2639,24 @@ test('codex review-gate allows read-only shell commands, blocks mutations, and p
   ].join('\n'));
   assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: arrayDirectOk }, cfg, CODEX_HOOK), {});
 
+  // Prefixed canonical config accepts the native base --model the Codex CLI runner emits.
+  const prefixedCfg = path.join(dir, 'codex-prefixed.json');
+  fs.writeFileSync(prefixedCfg, JSON.stringify({ enabled: true, models: ['codex:claude-sonnet-5:high'] }));
+  const prefixedOkT = path.join(dir, 'codex-prefixed-ok.jsonl');
+  fs.writeFileSync(prefixedOkT, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: c.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: 'node "C:/mock/review-gate.mjs" --run --model claude-sonnet-5' }) } })
+  ].join('\n'));
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: prefixedOkT }, prefixedCfg, CODEX_HOOK), {});
+  const prefixedBadT = path.join(dir, 'codex-prefixed-bad.jsonl');
+  fs.writeFileSync(prefixedBadT, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: c.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: 'node "C:/mock/review-gate.mjs" --run --model claude-opus-5' }) } })
+  ].join('\n'));
+  assert.equal(runHook({ stop_hook_active: false, transcript_path: prefixedBadT }, prefixedCfg, CODEX_HOOK).decision, 'block');
+
   const mockScript = path.join(dir, 'mock-codex-check.mjs');
   fs.writeFileSync(mockScript, [
     'if (process.argv.some((a) => a.includes("shell_tool=false"))) process.exit(8);',
@@ -2647,8 +2708,7 @@ test('opencode plugin & runner handle object agent, model match, CLI clear, erro
   fs.writeFileSync(path.join(pluginPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
   fs.writeFileSync(path.join(pluginPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
-  const pluginCopy = path.join(dir, 'review-gate.js');
-  fs.copyFileSync(OPENCODE_PLUGIN, pluginCopy);
+  const pluginCopy = copyOpenCodePlugin(path.join(dir, 'review-gate.js'));
   const cfgPath = path.join(dir, 'review-gate.json');
   fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, model: 'custom/claude-opus-5' }));
 
@@ -2695,6 +2755,12 @@ test('opencode plugin & runner handle object agent, model match, CLI clear, erro
     await toolHooks['execute.after']({ status: 'completed', tool: 'edit', sessionID: 's-case-inh', input: { filePath: 'a.js' } });
     await toolHooks['execute.after']({ status: 'completed', tool: 'task', sessionID: 's-case-inh', input: { subagent_type: 'advisor-readonly' } });
     await sessionHooks['experimental.idle']({ sessionID: 's-case-inh', background: [] });
+    assert.equal(syntheticCalls.length, 1);
+
+    fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['opencode:inherit'] }));
+    await toolHooks['execute.after']({ status: 'completed', tool: 'edit', sessionID: 's-case-prefixed-inh', input: { filePath: 'a.js' } });
+    await toolHooks['execute.after']({ status: 'completed', tool: 'task', sessionID: 's-case-prefixed-inh', input: { subagent_type: 'advisor-readonly' } });
+    await sessionHooks['experimental.idle']({ sessionID: 's-case-prefixed-inh', background: [] });
     assert.equal(syntheticCalls.length, 1);
 
     fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, model: 'status' }));
@@ -2772,6 +2838,18 @@ test('opencode plugin & runner handle object agent, model match, CLI clear, erro
       await sessionHooks['experimental.idle']({ sessionID: `scli-unsafe-${unsafeVar}`, background: [] });
     }
     assert.equal(syntheticCalls.length, 7);
+
+    const originalCfg = fs.readFileSync(cfgPath, 'utf8');
+    fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['opencode:anthropic/claude-sonnet-4:high'] }));
+    await toolHooks['execute.after']({ status: 'completed', tool: 'edit', sessionID: 'scli-prefixed', input: { filePath: 'a.js' } });
+    await toolHooks['execute.after']({ status: 'completed', tool: 'bash', sessionID: 'scli-prefixed', input: { command: 'node ~/.config/opencode/hooks/review-gate-run.mjs --run --model anthropic/claude-sonnet-4#high' } });
+    await sessionHooks['experimental.idle']({ sessionID: 'scli-prefixed', background: [] });
+    assert.equal(syntheticCalls.length, 7);
+    await toolHooks['execute.after']({ status: 'completed', tool: 'edit', sessionID: 'scli-prefixed-bad', input: { filePath: 'a.js' } });
+    await toolHooks['execute.after']({ status: 'completed', tool: 'bash', sessionID: 'scli-prefixed-bad', input: { command: 'node ~/.config/opencode/hooks/review-gate-run.mjs --run --model other/model#high' } });
+    await sessionHooks['experimental.idle']({ sessionID: 'scli-prefixed-bad', background: [] });
+    assert.equal(syntheticCalls.length, 8);
+    fs.writeFileSync(cfgPath, originalCfg);
   } finally {
     if (prevCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
     else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevCfg;
@@ -3044,8 +3122,7 @@ test('Hướng A+C: review-prompt.md, multi-turn extractUserContext, --packet li
   fs.writeFileSync(path.join(ocPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
   fs.writeFileSync(path.join(ocPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
   fs.writeFileSync(path.join(dir, 'oc-test', 'package.json'), JSON.stringify({ type: 'module' }));
-  const ocPluginCopy = path.join(dir, 'oc-test', 'review-gate.js');
-  fs.copyFileSync(OPENCODE_PLUGIN, ocPluginCopy);
+  const ocPluginCopy = copyOpenCodePlugin(path.join(dir, 'oc-test', 'review-gate.js'));
   const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
   const prevOcPkt = process.env.REVIEW_GATE_PACKET_DIR;
   const prevOcSkip = process.env.REVIEW_GATE_SKIP;
@@ -4037,8 +4114,7 @@ test('review-gate regressions: synthetic turn filtering, bat cache flag bypass, 
   fs.writeFileSync(path.join(ocPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
   fs.writeFileSync(path.join(ocPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
   fs.writeFileSync(path.join(dir, 'oc-inherit-test', 'package.json'), JSON.stringify({ type: 'module' }));
-  const ocPluginInheritCopy = path.join(dir, 'oc-inherit-test', 'review-gate.js');
-  fs.copyFileSync(OPENCODE_PLUGIN, ocPluginInheritCopy);
+  const ocPluginInheritCopy = copyOpenCodePlugin(path.join(dir, 'oc-inherit-test', 'review-gate.js'));
   const ocInheritCfg = path.join(dir, 'oc-inherit.json');
   fs.writeFileSync(ocInheritCfg, JSON.stringify({ enabled: true, model: 'inherit' }));
   const ocInheritPktRoot = path.join(dir, 'oc-inherit-pkts');
@@ -4219,8 +4295,7 @@ test('post-review inline report hooks surface findings before main agent fixes a
   fs.writeFileSync(path.join(ocPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
   fs.writeFileSync(path.join(ocPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
   fs.writeFileSync(path.join(dir, 'oc-toast-test', 'package.json'), JSON.stringify({ type: 'module' }));
-  const ocToastCopy = path.join(dir, 'oc-toast-test', 'review-gate.js');
-  fs.copyFileSync(OPENCODE_PLUGIN, ocToastCopy);
+  const ocToastCopy = copyOpenCodePlugin(path.join(dir, 'oc-toast-test', 'review-gate.js'));
   const ocToastCfg = path.join(dir, 'oc-toast-rg.json');
   fs.writeFileSync(ocToastCfg, JSON.stringify({ enabled: true, model: 'inherit' }));
   const prevOcToastCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
@@ -5360,4 +5435,330 @@ test('antigravity --run --dry-run honors --print-timeout in seconds and minutes'
   });
   assert.equal(rBad.status, 2);
   assert.match(rBad.stderr, /Invalid --print-timeout/i);
+});
+
+test('review-gate CLI runners pass native model/effort arguments for canonical and legacy specs', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const value = 1;\n');
+  execFileSync('git', ['init', '-q'], { cwd: repoDir });
+  execFileSync('git', ['add', 'a.js'], { cwd: repoDir });
+  execFileSync('git', ['-c', 'user.email=test@example.com', '-c', 'user.name=Test', 'commit', '-qm', 'init'], { cwd: repoDir });
+  fs.writeFileSync(path.join(repoDir, 'a.js'), 'export const value = 2;\n');
+
+  const mockScript = path.join(dir, 'mock-model-args.mjs');
+  fs.writeFileSync(mockScript, [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'const kind = process.env.MOCK_KIND || "";',
+    'if (process.env.ARGS_LOG) fs.writeFileSync(process.env.ARGS_LOG, JSON.stringify(process.argv.slice(2)));',
+    'if (process.env.LIVE_LOG && process.env.LIVE_STATE_DIR) {',
+    '  let found = "";',
+    '  try {',
+    '    for (const f of fs.readdirSync(process.env.LIVE_STATE_DIR)) {',
+    '      if (!f.startsWith("live-") || !f.endsWith(".json")) continue;',
+    '      const rec = JSON.parse(fs.readFileSync(path.join(process.env.LIVE_STATE_DIR, f), "utf8"));',
+    '      if (rec.status === "running") { found = rec.sessionId || ""; break; }',
+    '    }',
+    '  } catch {}',
+    '  fs.writeFileSync(process.env.LIVE_LOG, found);',
+    '}',
+    'try { fs.readFileSync(0, "utf8"); } catch {}',
+    'if (kind === "codex") {',
+    '  console.log(JSON.stringify({ type: "turn.started" }));',
+    '  console.log(JSON.stringify({ type: "item.completed", item: { id: "2", type: "agent_message", text: "OK — no issues" } }));',
+    '  console.log(JSON.stringify({ type: "turn.completed" }));',
+    '} else if (kind === "omp") {',
+    '  console.log(JSON.stringify({ type: "session", id: "sess-args" }));',
+    '  console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "OK — no issues" } }));',
+    '  console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "OK — no issues" }] } }));',
+    '  console.log(JSON.stringify({ type: "agent_end", messages: [] }));',
+    '} else if (kind === "opencode") {',
+    '  console.log(JSON.stringify({ type: "step_start", part: { type: "step-start" } }));',
+    '  console.log(JSON.stringify({ type: "text", part: { type: "text", text: "OK — no issues" } }));',
+    '} else if (kind === "agy") {',
+    '  console.log(JSON.stringify({ event: "init" }));',
+    '  console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "OK — no issues" } }));',
+    '}'
+  ].join('\n'));
+  const shim = path.join(dir, process.platform === 'win32' ? 'mock-model-args.cmd' : 'mock-model-args.sh');
+  if (process.platform === 'win32') {
+    fs.writeFileSync(shim, `@echo off\r\n"${process.execPath}" "${mockScript}" %*\r\n`);
+  } else {
+    fs.writeFileSync(shim, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`);
+    fs.chmodSync(shim, 0o755);
+  }
+
+  const runRunner = (name, runner, cfg, envKey, extraEnv = {}, extraArgs = []) => {
+    const caseDir = path.join(dir, name);
+    fs.mkdirSync(caseDir, { recursive: true });
+    const cfgPath = path.join(caseDir, 'review-gate.json');
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+    const argsLog = path.join(caseDir, 'args.json');
+    const env = isolatedRunEnv(caseDir, { ...extraEnv, ARGS_LOG: argsLog, [envKey]: cfgPath });
+    const res = spawnSync(process.execPath, [runner, '--run', ...extraArgs, '--cwd', repoDir, '--files', 'a.js'], { encoding: 'utf8', env });
+    assert.equal(res.status, 0, `${name}: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), 'OK — no issues', name);
+    return JSON.parse(fs.readFileSync(argsLog, 'utf8'));
+  };
+
+  const codexArgs = runRunner('codex-args', CODEX_HOOK, { enabled: true, models: ['codex:claude-sonnet-5:high'] }, 'REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_CODEX_BIN: shim, MOCK_KIND: 'codex'
+  });
+  const codexModelIdx = codexArgs.indexOf('--model');
+  assert.notEqual(codexModelIdx, -1, JSON.stringify(codexArgs));
+  assert.equal(codexArgs[codexModelIdx + 1], 'claude-sonnet-5');
+  assert.ok(codexArgs.includes('model_reasoning_effort="high"'), JSON.stringify(codexArgs));
+
+  const ompArgs = runRunner('omp-args', OMP_RUNNER, { enabled: true, models: ['omp:custom/claude-opus-5:high'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
+  });
+  const ompModelIdx = ompArgs.indexOf('--model');
+  assert.notEqual(ompModelIdx, -1, JSON.stringify(ompArgs));
+  assert.equal(ompArgs[ompModelIdx + 1], 'custom/claude-opus-5:high');
+  const ompLiveDir = path.join(dir, 'omp-args', 'live');
+  assert.deepEqual(
+    fs.existsSync(ompLiveDir) ? fs.readdirSync(ompLiveDir).filter((f) => f.startsWith('live-')) : [],
+    [],
+    'OMP live state must be removed/retired after the runner exits'
+  );
+
+  const ocArgs = runRunner('opencode-args', OPENCODE_RUNNER, { enabled: true, models: ['opencode:anthropic/claude-sonnet-4:high'], backends: ['cli'] }, 'OPENCODE_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_OPENCODE_BIN: shim, MOCK_KIND: 'opencode'
+  });
+  const ocModelIdx = ocArgs.indexOf('--model');
+  assert.notEqual(ocModelIdx, -1, JSON.stringify(ocArgs));
+  assert.equal(ocArgs[ocModelIdx + 1], 'anthropic/claude-sonnet-4#high');
+
+  const agyArgs = runRunner('agy-args', HOOK, { enabled: true, models: ['antigravity:gemini-helium:high'] }, 'REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_AGY_BIN: shim, MOCK_KIND: 'agy'
+  });
+  const agyModelIdx = agyArgs.indexOf('--model');
+  assert.notEqual(agyModelIdx, -1, JSON.stringify(agyArgs));
+  assert.equal(agyArgs[agyModelIdx + 1], 'gemini-helium-high');
+
+  const agyLegacyArgs = runRunner('agy-legacy-args', HOOK, { enabled: true, models: ['gemini-4-neon-high'] }, 'REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_AGY_BIN: shim, MOCK_KIND: 'agy'
+  });
+  const agyLegacyModelIdx = agyLegacyArgs.indexOf('--model');
+  assert.notEqual(agyLegacyModelIdx, -1, JSON.stringify(agyLegacyArgs));
+  assert.equal(agyLegacyArgs[agyLegacyModelIdx + 1], 'gemini-4-neon-high');
+
+  const ompWorkerArgs = runRunner('omp-worker-args', OMP_RUNNER, { enabled: true, models: ['omp:custom/claude-opus-5:high'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_WORKER: '1', REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
+  });
+  const ompWorkerModelIdx = ompWorkerArgs.indexOf('--model');
+  assert.notEqual(ompWorkerModelIdx, -1, JSON.stringify(ompWorkerArgs));
+  assert.equal(ompWorkerArgs[ompWorkerModelIdx + 1], 'custom/claude-opus-5:high');
+
+  const ompLiveLog = path.join(dir, 'omp-live-session.txt');
+  const ompLiveArgs = runRunner('omp-live-session', OMP_RUNNER, { enabled: true, models: ['omp:custom/claude-opus-5:high'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp', LIVE_LOG: ompLiveLog, LIVE_STATE_DIR: path.join(dir, 'omp-live-session', 'live')
+  }, ['--session', 'sess-omp-live-1']);
+  assert.equal(fs.readFileSync(ompLiveLog, 'utf8').trim(), 'sess-omp-live-1');
+  assert.ok(ompLiveArgs.includes('--model'));
+
+  const ompInheritArgs = runRunner('omp-inherit-args', OMP_RUNNER, { enabled: true, models: ['omp:inherit'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
+  });
+  assert.equal(ompInheritArgs.includes('--model'), false, `omp:inherit must not pass --model: ${JSON.stringify(ompInheritArgs)}`);
+
+  const ompInheritExplicitArgs = runRunner('omp-inherit-explicit-args', OMP_RUNNER, { enabled: true, models: ['omp:inherit'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
+  }, ['--model', 'omp:inherit']);
+  assert.equal(ompInheritExplicitArgs.includes('--model'), false, `explicit omp:inherit must not pass --model: ${JSON.stringify(ompInheritExplicitArgs)}`);
+
+  const agyWorkerArgs = runRunner('agy-worker-args', HOOK, { enabled: true, models: ['antigravity:gemini-helium:high'] }, 'REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_WORKER: '1', REVIEW_GATE_AGY_BIN: shim, MOCK_KIND: 'agy'
+  });
+  const agyWorkerModelIdx = agyWorkerArgs.indexOf('--model');
+  assert.notEqual(agyWorkerModelIdx, -1, JSON.stringify(agyWorkerArgs));
+  assert.equal(agyWorkerArgs[agyWorkerModelIdx + 1], 'gemini-helium-high');
+});
+
+test('<agent>:inherit accepts the same native review path as unbranded inherit across hosts', async () => {
+  const dir = makeTempDir();
+
+  const claudeCfg = path.join(dir, 'claude-inherit.json');
+  fs.writeFileSync(claudeCfg, JSON.stringify({ enabled: true, models: ['claude:inherit'] }));
+  const claudeTranscript = path.join(dir, 'claude-inherit.jsonl');
+  fs.writeFileSync(claudeTranscript, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/app.js' } }] } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Agent', input: { subagent_type: 'Explore', description: 'independent reviewer' } }] } })
+  ].join('\n'));
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: claudeTranscript }, claudeCfg, CLAUDE_HOOK), {});
+
+  const codexCfg = path.join(dir, 'codex-inherit.json');
+  fs.writeFileSync(codexCfg, JSON.stringify({ enabled: true, models: ['codex:inherit'] }));
+  const codexTranscript = path.join(dir, 'codex-inherit.jsonl');
+  fs.writeFileSync(codexTranscript, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/app.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', arguments: JSON.stringify({ agent_type: 'explorer' }) } })
+  ].join('\n'));
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: codexTranscript }, codexCfg, CODEX_HOOK), {});
+
+  const agyCfg = path.join(dir, 'agy-inherit.json');
+  fs.writeFileSync(agyCfg, JSON.stringify({ enabled: true, models: ['antigravity:inherit'] }));
+  const agyTranscript = path.join(dir, 'agy-inherit.jsonl');
+  fs.writeFileSync(agyTranscript, [
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file' }] }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research' } }] })
+  ].join('\n'));
+  assert.deepEqual(runHook({ terminationReason: 'NO_TOOL_CALL', continuationActive: false, transcript_path: agyTranscript }, agyCfg, HOOK), {});
+
+  const ompCfg = path.join(dir, 'omp-inherit.json');
+  fs.writeFileSync(ompCfg, JSON.stringify({ enabled: true, models: ['omp:inherit'] }));
+  const prevCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+  const prevSkip = process.env.REVIEW_GATE_SKIP;
+  const prevReadonly = process.env.REVIEW_GATE_READONLY;
+  delete process.env.REVIEW_GATE_SKIP;
+  delete process.env.REVIEW_GATE_READONLY;
+  process.env.OMP_REVIEW_GATE_CONFIG = ompCfg;
+  try {
+    const { default: register } = await import(`${pathToFileURL(OMP_HOOK).href}?t=${Date.now()}-inherit-prefix`);
+    const handlers = {};
+    const followUps = [];
+    register({ on: (ev, fn) => { handlers[ev] = fn; }, sendUserMessage: (content, opts) => { followUps.push({ content, opts }); } });
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/app.js' } }, { agent: { name: 'default' } });
+    handlers.tool_call({ toolCallId: 'tc-inherit-ok', toolName: 'task', input: { agent: 'advisor-readonly' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'tc-inherit-ok', toolName: 'task', isError: false });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 0);
+  } finally {
+    if (prevCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG; else process.env.OMP_REVIEW_GATE_CONFIG = prevCfg;
+    if (prevSkip === undefined) delete process.env.REVIEW_GATE_SKIP; else process.env.REVIEW_GATE_SKIP = prevSkip;
+    if (prevReadonly === undefined) delete process.env.REVIEW_GATE_READONLY; else process.env.REVIEW_GATE_READONLY = prevReadonly;
+  }
+});
+
+test('claude inline node/python scripts only writing temp paths do not trigger Review Gate', () => {
+  const dir = makeTempDir();
+  const missingCfg = path.join(dir, 'missing.json');
+  const run = (command, toolName = 'Bash') => {
+    const transcript = path.join(dir, `claude-inline-${crypto.randomBytes(4).toString('hex')}.jsonl`);
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'benchmark temp dir' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: toolName, input: { command } }] } })
+    ].join('\n'));
+    return runHook({ stop_hook_active: false, transcript_path: transcript }, missingCfg, CLAUDE_HOOK);
+  };
+
+  const tempOnly = [
+    String.raw`node -e 'const fs=require("fs"), os=require("os"), path=require("path"); const d=fs.mkdtempSync(path.join(os.tmpdir(),"bench-")); fs.mkdirSync(path.join(d,"home"),{recursive:true});'`,
+    String.raw`node -e "const fs=require('fs'), path=require('path'); fs.writeFileSync(path.join(process.env.TEMP, 'x.txt'), 'ok')"`,
+    String.raw`node -e "const fs=require('fs'); fs.writeFileSync('/tmp/rg-inline.txt', 'ok')"`,
+    String.raw`python -c "import os, tempfile; d = tempfile.mkdtemp(); open(os.path.join(d, 'x.txt'), 'w').write('ok')"`,
+    String.raw`python -c "import os, tempfile; p = os.path.join(tempfile.gettempdir(), 'x.txt'); open(p, 'w').write('ok')"`
+  ];
+  for (const command of tempOnly) {
+    assert.deepEqual(run(command), {}, `temp-only inline write must not block: ${command}`);
+  }
+
+  const stillWrites = [
+    String.raw`node -e "const fs=require('fs'); fs.writeFileSync('src/a.js', 'x')"`,
+    String.raw`node -e "const fs=require('fs'); fs.renameSync('src/a.js', 'src/b.js')"`,
+    String.raw`node -e "const fs=require('fs'); fs.unlinkSync('src/a.js')"`,
+    String.raw`python -c "open('a.txt', 'w').write('x')"`,
+    String.raw`node -e "const fs=require('fs'), os=require('os'), path=require('path'); fs.writeFileSync(path.join(os.tmpdir(), 'a'), 'x'); fs.writeFileSync('src/a.js', 'y');"`,
+    String.raw`node -e "const fs=require('fs'), os=require('os'), path=require('path'); const d=os.tmpdir(); fs.writeFileSync(path.join(d,'a'),'x'); fs.cpSync(d,'src')"`,
+    String.raw`node -e "const fs=require('fs'), os=require('os'), path=require('path'); const d=os.tmpdir(); fs.writeFileSync(path.join(d,'a'),'x'); fs.cpSync('src',d)"`,
+    String.raw`node -e "const fs=require('fs'); const p=process.argv[1]; fs.writeFileSync(p, 'x')"`,
+    String.raw`node -e "const fs=require('fs'), os=require('os'), path=require('path'); const sub='src'; fs.writeFileSync(path.join(os.tmpdir(), sub, 'a'), 'x')"`,
+    String.raw`python -c "p = unknown_path; open(p, 'w')"`,
+    String.raw`node -e "const fs=require('fs'); fs.mkdirSync('src/newdir', {recursive:true});"`,
+    String.raw`node -e "const fs=require('fs'); fs.mkdirSync(getDir());"`
+  ];
+  for (const command of stillWrites) {
+    const res = run(command);
+    assert.equal(res.decision, 'block', `workspace/ambiguous inline write must still block: ${command}`);
+  }
+});
+
+test('Stop hook hints normalize same-agent prefix for inherit and Claude tiers', () => {
+  const dir = makeTempDir();
+  const claudeCases = [
+    { label: 'claude-inherit', models: ['claude:inherit'] },
+    { label: 'claude-haiku', models: ['claude:haiku'], expected: 'model: "haiku"' }
+  ];
+  for (const c of claudeCases) {
+    const cfg = path.join(dir, `${c.label}.json`);
+    fs.writeFileSync(cfg, JSON.stringify({ enabled: true, models: c.models }));
+    const transcript = path.join(dir, `${c.label}.jsonl`);
+    fs.writeFileSync(transcript, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/app.js' } }] } })
+    ].join('\n'));
+    const res = runHook({ stop_hook_active: false, transcript_path: transcript }, cfg, CLAUDE_HOOK);
+    assert.equal(res.decision, 'block', c.label);
+    assert.ok(!res.reason.includes('claude:inherit') && !res.reason.includes('claude:haiku'), res.reason);
+    if (c.expected) assert.ok(res.reason.includes(c.expected), res.reason);
+  }
+
+  const codexCfg = path.join(dir, 'codex-inherit.json');
+  fs.writeFileSync(codexCfg, JSON.stringify({ enabled: true, models: ['codex:inherit'] }));
+  const codexTranscript = path.join(dir, 'codex-inherit.jsonl');
+  fs.writeFileSync(codexTranscript, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/app.js\n*** End Patch' } })
+  ].join('\n'));
+  const codexRes = runHook({ stop_hook_active: false, transcript_path: codexTranscript }, codexCfg, CODEX_HOOK);
+  assert.equal(codexRes.decision, 'block');
+  assert.ok(!codexRes.reason.includes('codex:inherit'), codexRes.reason);
+  assert.ok(codexRes.reason.includes('inherit'), codexRes.reason);
+});
+
+test('Stop hooks keep enforcing when optional review-gate-backends module is missing', () => {
+  const dir = makeTempDir();
+  const accelSrc = path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-accel.mjs');
+  const cases = [
+    {
+      name: 'claude', src: CLAUDE_HOOK, expected: 'block',
+      transcript: [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+        JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/app.js' } }] } })
+      ].join('\n'),
+      payload: { stop_hook_active: false }
+    },
+    {
+      name: 'codex', src: CODEX_HOOK, expected: 'block',
+      transcript: [
+        JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+        JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/app.js\n*** End Patch' } })
+      ].join('\n'),
+      payload: { stop_hook_active: false }
+    },
+    {
+      name: 'antigravity', src: HOOK, expected: 'continue',
+      transcript: [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'edit_file' }] })
+      ].join('\n'),
+      payload: { terminationReason: 'NO_TOOL_CALL', continuationActive: false }
+    }
+  ];
+  for (const item of cases) {
+    const hooksDir = path.join(dir, item.name);
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const hookPath = path.join(hooksDir, 'review-gate.mjs');
+    fs.copyFileSync(item.src, hookPath);
+    fs.copyFileSync(accelSrc, path.join(hooksDir, 'review-gate-accel.mjs'));
+    const transcript = path.join(dir, `${item.name}-missing-backends.jsonl`);
+    fs.writeFileSync(transcript, item.transcript);
+    const cfg = path.join(dir, `${item.name}-missing-backends.json`);
+    fs.writeFileSync(cfg, JSON.stringify({ enabled: true, model: 'inherit' }));
+    const env = isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg });
+    const res = spawnSync(process.execPath, [hookPath], {
+      input: JSON.stringify({ ...item.payload, transcript_path: transcript }),
+      encoding: 'utf8',
+      env
+    });
+    assert.equal(res.status, 0, `${item.name}: ${res.stderr}`);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.decision, item.expected, `${item.name}: ${res.stdout}`);
+    assert.match(res.stderr, /Optional backends module unavailable/);
+  }
 });

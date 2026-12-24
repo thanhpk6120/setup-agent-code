@@ -1,4 +1,12 @@
 shellPath: C:\Program Files\Git\bin\bash.exe
+# Explicit extension paths. OMP 19.8.12 merges this list with auto-discovery (not a replacement);
+# hud-activity.ts is listed explicitly too so older replace-semantics versions still load the HUD.
+extensions:
+  - ~/.omp/agent/extensions/hud-activity.ts
+  - ~/.omp/extensions/review-gate.ts
+  - ~/.omp/extensions/no-hard-delete.ts
+  - ~/.omp/extensions/check-in-guard.ts
+  - ~/.omp/extensions/workspace-snapshot.ts
 symbolPreset: unicode
 composer:
   shape: claude
@@ -69,7 +77,9 @@ task:
 dev:
   autoqaConsent: granted
 advisor:
-  enabled: true
+  # Built-in auto-review off: it blocked every yield with "Waiting for advisor review".
+  # Re-enable per session with /advisor on (or launch with --advisor) when you want a review.
+  enabled: false
 statusLine:
   preset: custom
   separator: pipe
@@ -83,13 +93,34 @@ statusLine:
     - hostname
     - path
     - git
+    - pr
+    - subagents
   rightSegments:
     - context_pct
     - cache_hit
+    - token_in
+    - token_out
+    - token_rate
     - cost
     - usage
-    - subagents
-    # ponytail: dropped token_rate + time_spent (live-ticking segments repaint every tick; re-add if freeze proven elsewhere)
+    - time_spent
+  segmentOptions:
+    model:
+      showThinkingLevel: true
+    path:
+      abbreviate: true
+      maxLength: 50
+    git:
+      showBranch: true
+      showStaged: true
+      showUnstaged: true
+      showUntracked: true
+providers:
+  cacheRetention: long
+  cacheWarming: idle
+  cacheWarmingStrategy: keepalive
+  anthropic:
+    cacheKeepalive: true
 update:
   auto: false
 

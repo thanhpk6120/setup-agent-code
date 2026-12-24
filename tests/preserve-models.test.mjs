@@ -410,6 +410,64 @@ test('mergeOmpConfigYaml unit tests: empty/null/placeholder scalars, fail-closed
   assert.equal(R.mergeOmpConfigYaml(invalid, template), invalid);
 });
 
+test('mergeOmpConfigYaml unions extensions and preserves live providers scalars and live-only children', () => {
+  const existing = [
+    'extensions:',
+    '  - ~/.omp/extensions/custom-extra.ts',
+    '  - ~/.omp/extensions/review-gate.ts',
+    'providers:',
+    '  cacheRetention: short',
+    '  cacheWarming: off',
+    '  customProvider:',
+    '    baseUrl: http://localhost:1234/v1',
+    '  anthropic:',
+    '    cacheKeepalive: false',
+    '    extraFlag: true',
+    ''
+  ].join('\n');
+  const template = [
+    'extensions:',
+    '  - ~/.omp/agent/extensions/hud-activity.ts',
+    '  - ~/.omp/extensions/review-gate.ts',
+    'providers:',
+    '  cacheRetention: long',
+    '  cacheWarming: idle',
+    '  anthropic:',
+    '    cacheKeepalive: true',
+    '    nestedDefault: on',
+    ''
+  ].join('\n');
+  const merged = R.mergeOmpConfigYaml(existing, template);
+  assert.match(merged, /^  - ~\/\.omp\/agent\/extensions\/hud-activity\.ts$/m);
+  assert.match(merged, /^  - ~\/\.omp\/extensions\/custom-extra\.ts$/m);
+  assert.equal((merged.match(/^  - ~\/\.omp\/extensions\/review-gate\.ts$/gm) || []).length, 1);
+  assert.match(merged, /^  cacheRetention: short$/m);
+  assert.match(merged, /^  cacheWarming: off$/m);
+  assert.match(merged, /^  customProvider:\n    baseUrl: http:\/\/localhost:1234\/v1$/m);
+  assert.match(merged, /^  anthropic:\n    cacheKeepalive: false\n    nestedDefault: on\n    extraFlag: true$/m);
+});
+
+test('mergeOmpConfigYaml fails closed for flow/scalar live blocks and keeps provider comments', () => {
+  const template = 'extensions:\n  - ~/.omp/extensions/review-gate.ts\nproviders:\n  cacheRetention: long\n  cacheWarming: idle\n';
+
+  const flowExt = R.mergeOmpConfigYaml('extensions: ["~/custom.ts"]\n', template);
+  assert.match(flowExt, /^extensions: \["~\/custom\.ts"\]$/m);
+  assert.doesNotMatch(flowExt, /review-gate\.ts/);
+  assert.match(flowExt, /^providers:\n  cacheRetention: long$/m);
+
+  const scalarExt = R.mergeOmpConfigYaml('extensions: ./my-ext.ts\n', template);
+  assert.match(scalarExt, /^extensions: \.\/my-ext\.ts$/m);
+
+  const flowProviders = R.mergeOmpConfigYaml('providers: { cacheRetention: short, custom: { baseUrl: http://localhost:9000 } }\n', template);
+  assert.match(flowProviders, /^providers: \{ cacheRetention: short, custom: \{ baseUrl: http:\/\/localhost:9000 \} \}$/m);
+  assert.doesNotMatch(flowProviders, /^  cacheRetention: long$/m);
+
+  const commented = 'providers:\n  # keep my provider note\n  cacheRetention: short\n';
+  const mergedComments = R.mergeOmpConfigYaml(commented, template);
+  assert.match(mergedComments, /^  # keep my provider note$/m);
+  assert.match(mergedComments, /^  cacheRetention: short$/m);
+});
+
 test('mergeOmpConfigYaml drops retired invalid snapcompact.systemPrompt but keeps a custom snapcompact block', () => {
   const template = 'setupVersion: 3\nupdate:\n  auto: false\n';
   const retired = `setupVersion: 2\nsnapcompact:\n  systemPrompt: "agents-md,rules-md"\nupdate:\n  auto: true\n`;

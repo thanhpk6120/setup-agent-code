@@ -26,6 +26,7 @@
 | `watcher.ignore` | `string[]` | Các glob pattern thư mục/file bỏ qua khi theo dõi thay đổi (giảm tải CPU/RAM). |
 | `snapshots` | `true` / `false` | `true`: tự lưu snapshot hoàn tác sau mỗi bước sửa đổi. |
 | `websearch` | `false` / `object` | `false`: gỡ hoàn toàn tool tìm kiếm web khỏi request gửi model; `object`: cấu hình provider và tham số tìm kiếm web. |
+| `warming` *(mặc định: `false`)* | `true` / `{ prompt, interval, duration }` | Bật keep-alive ping cho phiên top-level đang rảnh: `"auto"` ping ở 90% `cache.ttl` của model (hoặc 4 phút khi không khai báo ttl), kéo dài `duration` (mặc định `"30 minutes"`) tính từ request thật cuối; ping làm miss cache → dừng warming phiên đó. Với gateway có TTL cố định (vd cache 5m), đặt `interval` tường minh (`"4 minutes"`) để không phụ thuộc metadata `cache.ttl` của model catalog. |
 
 ## 2. `compaction` — Nén ngữ cảnh tự động
 
@@ -56,6 +57,8 @@
 | `providers.<id>.env` | `string[]` | Tên biến môi trường chứa API key. |
 | `providers.<id>.package` | `string` | Adapter SDK V2 (vd `@opencode/ai/providers/openai-compatible`). |
 | `providers.<id>.settings.baseURL` / `apiKey` | URL / string | Endpoint API (Ollama/LM Studio/gateway) và khóa xác thực. |
+| `providers.<id>.settings.cache.ttl` / `.warming` | Duration (`5m`/`1h`…) / `boolean` \| `{ interval, duration }` | `ttl`: TTL cache provider gửi/khai báo cho model (model-level `settings.cache` ghi đè provider). `warming`: bật/tắt hoặc tùy chỉnh warming riêng cho provider/model; object con kế thừa phần thiếu từ `warming` top-level. |
+| `providers.<id>.models.<mid>.settings.cache` | `{ ttl?, warming? }` | Override `cache.ttl` / `cache.warming` theo từng model (ưu tiên cao nhất). **Lưu ý:** chỉ đặt `ttl` khi provider thật sự nhận TTL đó; với provider `openai-compatible` sau gateway, để trống để warming chạy interval mặc định 4 phút khớp cache 5m phía gateway. |
 | `providers.<id>.settings.compaction` / `models.<mid>.settings.compaction` | `{ type: "native" \| "summary" }` | `native`: dùng cơ chế nén gốc của provider; `summary`: dùng cơ chế tóm tắt nội bộ của OpenCode. |
 | `providers.<id>.models.<mid>.limit.context` / `output` | `number` | Giới hạn token đầu vào (context window) và tối đa đầu ra mỗi lượt. |
 | `providers.<id>.models.<mid>.capabilities` | `{ tools, input, output }` | Khai báo model có gọi được tool (`tools: true`) và nhận/xuất định dạng nào (`text`/`image`). |

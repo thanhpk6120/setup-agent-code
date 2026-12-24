@@ -265,6 +265,53 @@ test('dsh review-gate changes reader bounds large files and skips binary content
   assert.ok(changes.text.length < 200_000, 'bounded file content does not read the whole file');
 });
 
+test('dsh review-gate tries all models per backend and only falls back backend on backend-level failure', async () => {
+  const runScenario = async (sessionId, backends, chainHandler) => {
+    const repo = makeRepo();
+    const configPath = writeConfig(repo, { enabled: true, models: ['dsh:model-a', 'dsh:model-b'], maxAttempts: 2, timeoutSec: 30, backends });
+    const calls = [];
+    const harness = makeHarness(repo, async (opts) => {
+      const backend = Array.isArray(opts.config?.backends) ? opts.config.backends[0] : 'acp';
+      const key = `${backend}:${opts.model}`;
+      calls.push(key);
+      return chainHandler(key, backend, opts);
+    });
+    const { agent, steered } = makeAgent(sessionId);
+    await withEnv({
+      REVIEW_GATE_CONFIG: configPath,
+      REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+      REVIEW_GATE_COOLDOWN_FILE: path.join(repo, `${sessionId}-cooldown.json`),
+      REVIEW_GATE_WORKER: undefined,
+      REVIEW_GATE_SKIP: undefined,
+      REVIEW_GATE_READONLY: undefined,
+      REVIEW_GATE_TIMEOUT_MS: undefined
+    }, async () => {
+      await startTurn(harness, agent, 1, 'edit app');
+      fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 9;\n');
+      await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+      await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    });
+    return { calls, steered };
+  };
+
+  const quotaThenOk = await runScenario('dsh-quota-then-ok', ['acp', 'orca'], (key) => {
+    if (key === 'acp:model-a') return { handled: false, rateLimited: true, rateLimitReason: 'HTTP 429 RESOURCE_EXHAUSTED', attempts: [{ backend: 'acp', ok: false, reason: 'HTTP 429' }] };
+    if (key === 'acp:model-b') return { handled: true, backend: 'acp', text: 'OK — no issues' };
+    throw new Error(`unexpected backend/model after model-level failure: ${key}`);
+  });
+  assert.deepEqual(quotaThenOk.calls, ['acp:model-a', 'acp:model-b']);
+  assert.equal(quotaThenOk.steered.length, 0);
+
+  const backendThenModels = await runScenario('dsh-backend-then-models', ['acp', 'orca'], (key) => {
+    if (key === 'acp:model-a') return { handled: false, attempts: [{ backend: 'acp', ok: false, reason: 'No ACP binary found for agent "dsh"' }] };
+    if (key === 'orca:model-a') return { handled: false, attempts: [{ backend: 'orca', ok: false, reason: 'ACP RPC error (-32000): overloaded' }] };
+    if (key === 'orca:model-b') return { handled: true, backend: 'orca', text: 'OK — no issues' };
+    throw new Error(`unexpected call: ${key}`);
+  });
+  assert.deepEqual(backendThenModels.calls, ['acp:model-a', 'orca:model-a', 'orca:model-b']);
+  assert.equal(backendThenModels.steered.length, 0);
+});
+
 test('dsh review-gate plugin fail-opens when reviewer is unavailable', async () => {
   const repo = makeRepo();
   const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 2, timeoutSec: 30 });

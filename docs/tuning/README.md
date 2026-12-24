@@ -8,11 +8,11 @@ Tài liệu này tổng hợp kinh nghiệm cấu hình từ cộng đồng (Red
 | --- | --- | :---: | --- | --- | --- | --- |
 | `antigravity-cli` (`agy`) | Google | Có | `1.6.1` | `~/.gemini/antigravity-cli/settings.json` | `~/.gemini/AGENTS.md` | [antigravity-cli.md](./antigravity-cli.md) |
 | `claude-code` (`claude`) | Anthropic | Có | `2.1.332` | `~/.claude/settings.json` | `~/.claude/CLAUDE.md` | [claude-code.md](./claude-code.md) |
-| `omp` (`omp`) | oh-my-pi | Có | `omp/19.8.6` | `~/.omp/agent/config.yml` | `~/.omp/agent/AGENTS.md` | [omp.md](./omp.md) |
+| `omp` (`omp`) | oh-my-pi | Có | `omp/19.8.12` | `~/.omp/agent/config.yml` | `~/.omp/agent/AGENTS.md` | [omp.md](./omp.md) |
 | `codex-cli` (`codex`) | OpenAI | Có | `0.172.0` | `~/.codex/config.toml` | `~/.codex/AGENTS.md` | [codex-cli.md](./codex-cli.md) |
 | `dsh` (`dsh`) | DeepSeek | Có | `0.3.0-rc.1` | `~/.dsh/profiles/web/cordis.patch.yml` | `~/.dsh/AGENTS.md` | [dsh.md](./dsh.md) |
-| `opencode` | Anomaly | Chưa | — | `~/.config/opencode/opencode.json` | `~/.config/opencode/AGENTS.md` | [opencode.md](./opencode.md) |
-| `goose` | Block / AAIF | Chưa | — | `%APPDATA%/Block/goose/config/config.yaml` | `.goosehints` | [goose.md](./goose.md) |
+| `opencode` | Anomaly | Có | `v2.6.6` | `~/.config/opencode/opencode.json` | `~/.config/opencode/AGENTS.md` | [opencode.md](./opencode.md) |
+| `goose` | Block / AAIF | Có | `1.64.0` | `%APPDATA%/Block/goose/config/config.yaml` | `.goosehints` | [goose.md](./goose.md) |
 | `roo-code` | Roo Code Inc | Chưa | — | VS Code globalStorage / `.roo/` | `.roorules` / `AGENTS.md` | [roo-code.md](./roo-code.md) |
 
 ## 2. Các nguyên tắc tinh chỉnh chung (Best Practices 2026)
@@ -40,8 +40,9 @@ Tài liệu này tổng hợp kinh nghiệm cấu hình từ cộng đồng (Red
 | --- | --- | --- | --- |
 | `claude-code` | `templates/claude/settings.json` | `attribution` (rỗng), `prefersReducedMotion: true`, `env.BASH_MAX_OUTPUT_LENGTH: "99999"`, `permissions.deny` thu hẹp (`.env`, `.env.local`, `.env.*.local`, `*.pem`, `id_rsa`, `id_ed25519`, `secrets.json`, `secrets/**`) | Giữ nguyên gateway, `bypassPermissions`, hooks, HUD; `unionArrayKeys` bảo toàn rule của user |
 | `antigravity-cli` | `templates/antigravity/settings.json` | `verbosity: "low"`, `showTips: false`, `copyOnSelect: true` | Đã kiểm chứng CLI và áp dụng lên máy thật; `preserveDefaultKeys` bảo toàn lựa chọn của user |
-| `opencode` | `templates/opencode/opencode.json` | `compaction.auto: true` | Chưa cài trên máy để smoke test live |
-| `omp`, `codex-cli`, `dsh`, `goose`, `roo-code` | Giữ nguyên template hiện tại | Đã tối ưu tốt trong repo | Xem chi tiết từng file để cân nhắc nâng cấp tùy nhu cầu |
+| `opencode` | `templates/opencode/opencode.json` | `compaction.auto: true`, `warming: { interval: "4 minutes", duration: "1 hour" }` | Đã cài v2.6.6; `opencode models` / `reload` / `debug config` xác nhận warming được nạp |
+| `claude-code`, `omp`, `opencode`, `dsh`, `goose` | Templates tương ứng | Cache warming/TTL: `promptCacheTtl`/`subagentPromptCacheTtl`, `providers.cacheWarming`, `warming`, `cacheRetention`, `GOOSE_CACHE_TTL` | Chi tiết + kiểm chứng: [cache-warming.md](./cache-warming.md) |
+| `codex-cli`, `roo-code` | Giữ nguyên template hiện tại | Không có key cache TTL/warming phía người dùng | Xem chi tiết từng file để cân nhắc nâng cấp tùy nhu cầu |
 
 ## 4. Kết quả kiểm thử trên máy hiện tại
 
@@ -54,9 +55,13 @@ Tài liệu này tổng hợp kinh nghiệm cấu hình từ cộng đồng (Red
 | --- | --- | :---: | --- |
 | `antigravity-cli` (`agy 1.6.1`) | `agy --settings '{"verbosity":"low","showTips":false,"copyOnSelect":true}' agents` & `agy agents` | `0` | Trả về `advisor-readonly`, không lỗi schema |
 | `claude-code` (`2.1.332`) | `claude --version` & parse JSON `~/.claude/settings.json` | `0` | `CLAUDE_JSON_OK`, giữ nguyên gateway/hooks/HUD |
-| `omp` (`omp/19.8.6`) | `omp config list --scope=global` | `0` | Đọc config OK; phát hiện `snapcompact.systemPrompt = agents-md,rules-md` không khớp enum (`none\|agents-md\|all`) |
+| `omp` (`omp/19.8.12`) | `omp config list --scope=global`; `omp config list --json` | `0` | Đọc config OK; key `extensions` hợp lệ và merge với auto-discovery; `snapcompact.systemPrompt` cũng đã kiểm tra trên 19.8.6 trước đây |
 | `codex-cli` (`0.172.0`) | `codex --version` | `0` | Hoạt động bình thường |
 | `dsh` (`0.3.0-rc.1`) | `dsh --profile web --dump-config` | `0` | Merge Cordis sạch, không lỗi schema |
-| `opencode` | — | — | Chưa cài, bỏ qua |
-| `goose` | — | — | Chưa cài, bỏ qua |
+| `opencode` (`v2.6.6`) | `opencode models`; `opencode reload`; `opencode debug config` | `0` | Config load OK; warming decode `240000`/`3600000` millis |
+| `goose` (`1.64.0`) | `goose --version`; kiểm tra `GOOSE_CACHE_TTL: "1h"` trong config | `0` | Nhận key hợp lệ (`5m`/`1h`); chưa chạy smoke test session |
 | `roo-code` | — | — | Chưa cài (VS Code extension), bỏ qua |
+
+## 5. Giữ ấm prompt cache cho phiên đang mở
+
+Cấu hình TTL/keep-alive theo từng agent và trạng thái gateway: xem [cache-warming.md](./cache-warming.md).

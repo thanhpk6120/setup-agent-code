@@ -4052,3 +4052,291 @@ test('isReadOnlyMcpTool allows byom telemetry read-only tools consistently with 
     );
   }
 });
+test('worker-mode CLI fallback parses canonical <agent>:<model>:<effort> specs for Codex and OpenCode', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-worker-cli-spec-'));
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    initTempGitRepo(repo);
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'export const v = 2;\n');
+
+    const codexStub = path.join(dir, 'codex-worker-stub.mjs');
+    fs.writeFileSync(codexStub, [
+      'import fs from "node:fs";',
+      'fs.appendFileSync(process.env.LOG_ARGS, JSON.stringify(process.argv.slice(2)) + "\\n");',
+      'console.log(JSON.stringify({ type: "item.completed", item: { id: "1", type: "agent_message", text: "OK — no issues" } }));',
+      'console.log(JSON.stringify({ type: "turn.completed" }));'
+    ].join('\n'));
+    const codexBin = makeShim(dir, 'codex-worker-stub', codexStub);
+    const codexLog = path.join(dir, 'codex-worker-args.jsonl');
+    const codexCfg = path.join(dir, 'codex-worker-cfg.json');
+    fs.writeFileSync(codexCfg, JSON.stringify({ enabled: true, models: ['codex:gpt-5.4:high'] }));
+    const codexEnv = cleanAccelEnv(dir, {
+      REVIEW_GATE_WORKER: '1',
+      REVIEW_GATE_CONFIG: codexCfg,
+      REVIEW_GATE_CODEX_BIN: codexBin,
+      LOG_ARGS: codexLog
+    });
+    const codexRes = spawnSync(process.execPath, [CODEX_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: codexEnv
+    });
+    assert.equal(codexRes.status, 0, codexRes.stderr);
+    const codexArgs = JSON.parse(fs.readFileSync(codexLog, 'utf8').trim().split(/\r?\n/)[0]);
+    const codexModelIdx = codexArgs.indexOf('--model');
+    assert.ok(codexModelIdx >= 0, `expected --model in ${JSON.stringify(codexArgs)}`);
+    assert.equal(codexArgs[codexModelIdx + 1], 'gpt-5.4');
+    assert.ok(
+      codexArgs.some((arg, idx) => arg === '-c' && codexArgs[idx + 1] === 'model_reasoning_effort="high"'),
+      `expected reasoning effort high in ${JSON.stringify(codexArgs)}`
+    );
+
+    const opencodeStub = path.join(dir, 'opencode-worker-stub.mjs');
+    fs.writeFileSync(opencodeStub, [
+      'import fs from "node:fs";',
+      'fs.appendFileSync(process.env.LOG_ARGS, JSON.stringify(process.argv.slice(2)) + "\\n");',
+      'console.log(JSON.stringify({ type: "text", sessionID: "oc_worker_1", part: { type: "text", text: "OK — no issues" } }));'
+    ].join('\n'));
+    const opencodeBin = makeShim(dir, 'opencode-worker-stub', opencodeStub);
+    const opencodeLog = path.join(dir, 'opencode-worker-args.jsonl');
+    const opencodeCfg = path.join(dir, 'opencode-worker-cfg.json');
+    fs.writeFileSync(opencodeCfg, JSON.stringify({ enabled: true, models: ['opencode:anthropic/claude-sonnet-4:high'] }));
+    const opencodeEnv = cleanAccelEnv(dir, {
+      REVIEW_GATE_WORKER: '1',
+      OPENCODE_REVIEW_GATE_CONFIG: opencodeCfg,
+      REVIEW_GATE_OPENCODE_BIN: opencodeBin,
+      LOG_ARGS: opencodeLog
+    });
+    const opencodeRes = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repo, '--files', 'app.js'], {
+      encoding: 'utf8',
+      env: opencodeEnv
+    });
+    assert.equal(opencodeRes.status, 0, opencodeRes.stderr);
+    const opencodeArgs = JSON.parse(fs.readFileSync(opencodeLog, 'utf8').trim().split(/\r?\n/)[0]);
+    const opencodeModelIdx = opencodeArgs.indexOf('--model');
+    assert.ok(opencodeModelIdx >= 0, `expected --model in ${JSON.stringify(opencodeArgs)}`);
+    assert.equal(opencodeArgs[opencodeModelIdx + 1], 'anthropic/claude-sonnet-4#high');
+  } finally {
+    trashTempDir(dir);
+  }
+});
+
+test('same-agent prefixed config canonicalizes model keys across OMP/OpenCode plugins and runners', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-prefixed-models-'));
+  try {
+    const repoDir = path.join(dir, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const x = 1;\n');
+
+    // OMP plugin: task uses native unprefixed model, cooldown must use configured prefixed key.
+    const ompExtPath = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts');
+    const ompPluginCfg = path.join(dir, 'omp-plugin-cfg.json');
+    const ompPluginCd = path.join(dir, 'omp-plugin-cd.json');
+    fs.writeFileSync(ompPluginCfg, JSON.stringify({
+      enabled: true,
+      models: ['omp:custom/claude-opus-5:high', 'omp:custom/claude-opus-5:low'],
+      cooldownMinutes: 30
+    }));
+    const ompProbe = path.join(dir, 'omp-prefix-probe.mjs');
+    fs.writeFileSync(ompProbe, [
+      `import { pathToFileURL } from 'node:url';`,
+      `const { default: register } = await import(pathToFileURL(${JSON.stringify(ompExtPath)}).href);`,
+      `const handlers = {};`,
+      `const messages = [];`,
+      `register({ on: (ev, fn) => { handlers[ev] = fn; }, sendUserMessage: (msg) => { messages.push(msg); } });`,
+      `handlers.tool_call({ toolName: 'edit', input: { path: 'a.js' } });`,
+      `handlers.agent_end({});`,
+      `handlers.tool_call({ toolName: 'task', toolCallId: 'p1', input: { agent: 'advisor-readonly', model: 'custom/claude-opus-5:high' } });`,
+      `handlers.tool_result({ toolName: 'task', toolCallId: 'p1', isError: true, error: { statusCode: 429, message: 'Rate limit exceeded' } });`,
+      `handlers.agent_end({});`,
+      `console.log(JSON.stringify({ messages }));`
+    ].join('\n'));
+    const ompProbeRes = spawnSync(process.execPath, [ompProbe], {
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: cleanAccelEnv(dir, {
+        OMP_REVIEW_GATE_CONFIG: ompPluginCfg,
+        REVIEW_GATE_COOLDOWN_FILE: ompPluginCd
+      })
+    });
+    assert.equal(ompProbeRes.status, 0, ompProbeRes.stderr);
+    const ompProbeOut = JSON.parse(ompProbeRes.stdout);
+    assert.equal(ompProbeOut.messages.length, 2);
+    assert.match(ompProbeOut.messages[0], /model `omp:custom\/claude-opus-5:high`/);
+    assert.match(ompProbeOut.messages[1], /model `omp:custom\/claude-opus-5:low`/, '429 fallback must move past prefixed config model');
+    const ompPluginCdData = JSON.parse(fs.readFileSync(ompPluginCd, 'utf8'));
+    assert.ok(ompPluginCdData['omp:custom/claude-opus-5:high'], 'OMP cooldown must use canonical configured key');
+    assert.equal(ompPluginCdData['custom/claude-opus-5:high'], undefined, 'OMP cooldown must not use unprefixed raw key');
+
+    // OpenCode plugin: prefixed config + unprefixed native subagent model must share cooldown key and allowed-model check.
+    const ocDir = path.join(dir, 'oc-prefixed-plugin');
+    const ocPkgDir = path.join(ocDir, 'node_modules', '@opencode', 'plugin');
+    fs.mkdirSync(ocPkgDir, { recursive: true });
+    fs.writeFileSync(path.join(ocPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
+    fs.writeFileSync(path.join(ocPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
+    fs.writeFileSync(path.join(ocDir, 'package.json'), JSON.stringify({ type: 'module' }));
+    fs.copyFileSync(path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate.js'), path.join(ocDir, 'review-gate.js'));
+    fs.copyFileSync(path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-backends.mjs'), path.join(ocDir, 'review-gate-backends.mjs'));
+    fs.copyFileSync(path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-acp-broker.mjs'), path.join(ocDir, 'review-gate-acp-broker.mjs'));
+    const ocPluginMod = await import(pathToFileURL(path.join(ocDir, 'review-gate.js')).href + `?t=${Date.now()}-prefix`);
+    const ocHooks = {};
+    const ocSynthetics = [];
+    const ocCfg = path.join(dir, 'oc-prefixed-cfg.json');
+    fs.writeFileSync(ocCfg, JSON.stringify({
+      enabled: true,
+      models: ['opencode:anthropic/claude-sonnet-4#high', 'opencode:anthropic/claude-sonnet-4#low'],
+      cooldownMinutes: 30
+    }));
+    const ocCd = path.join(dir, 'oc-prefixed-cd.json');
+    const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
+    const prevCd = process.env.REVIEW_GATE_COOLDOWN_FILE;
+    const prevPkt = process.env.REVIEW_GATE_PACKET_DIR;
+    process.env.OPENCODE_REVIEW_GATE_CONFIG = ocCfg;
+    process.env.REVIEW_GATE_COOLDOWN_FILE = ocCd;
+    process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'oc-packets');
+    try {
+      await ocPluginMod.default.setup({
+        tool: { hook: async (ev, fn) => { ocHooks[`tool:${ev}`] = fn; } },
+        session: {
+          hook: async (ev, fn) => { ocHooks[`session:${ev}`] = fn; },
+          synthetic: async (msg) => { ocSynthetics.push(msg); }
+        },
+        tui: { showToast: async () => {} }
+      });
+      await ocHooks['tool:execute.after']({ sessionID: 's-prefix-fail', status: 'completed', tool: 'edit', input: { filePath: 'src/a.js' } });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-prefix-fail' });
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `opencode:anthropic\/claude-sonnet-4#high`/);
+      await ocHooks['tool:execute.before']({ sessionID: 's-prefix-fail', callID: 'pf1', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'anthropic/claude-sonnet-4#high' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-prefix-fail', callID: 'pf1', status: 'failed', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'anthropic/claude-sonnet-4#high' }, error: { name: 'APIError', data: { statusCode: 429, message: 'Rate limit exceeded' } } });
+      const ocCdData = JSON.parse(fs.readFileSync(ocCd, 'utf8'));
+      assert.ok(ocCdData['opencode:anthropic/claude-sonnet-4#high'], 'OpenCode cooldown must use canonical configured key');
+      assert.equal(ocCdData['anthropic/claude-sonnet-4#high'], undefined, 'OpenCode cooldown must not use unprefixed raw key');
+      await ocHooks['session:experimental.idle']({ sessionID: 's-prefix-fail' });
+      assert.match(ocSynthetics[ocSynthetics.length - 1].text, /model `opencode:anthropic\/claude-sonnet-4#low`/, 'OpenCode 429 fallback must move past prefixed config model');
+
+      // Completing with an unprefixed equivalent model must still clear the dirty state.
+      const ocSuccessCd = path.join(dir, 'oc-prefixed-success-cd.json');
+      process.env.REVIEW_GATE_COOLDOWN_FILE = ocSuccessCd;
+      await ocHooks['tool:execute.after']({ sessionID: 's-prefix-success', status: 'completed', tool: 'edit', input: { filePath: 'src/b.js' } });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-prefix-success' });
+      const beforeSuccessIdle = ocSynthetics.length;
+      await ocHooks['tool:execute.before']({ sessionID: 's-prefix-success', callID: 'ps1', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'anthropic/claude-sonnet-4#high' } });
+      await ocHooks['tool:execute.after']({ sessionID: 's-prefix-success', callID: 'ps1', status: 'completed', tool: 'task', input: { subagent_type: 'advisor-readonly', model: 'anthropic/claude-sonnet-4#high' }, output: 'OK — no issues' });
+      await ocHooks['session:experimental.idle']({ sessionID: 's-prefix-success' });
+      assert.equal(ocSynthetics.length, beforeSuccessIdle, 'Unprefixed equivalent review model must count as configured model and clear dirty');
+    } finally {
+      if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
+      else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
+      if (prevCd === undefined) delete process.env.REVIEW_GATE_COOLDOWN_FILE;
+      else process.env.REVIEW_GATE_COOLDOWN_FILE = prevCd;
+      if (prevPkt === undefined) delete process.env.REVIEW_GATE_PACKET_DIR;
+      else process.env.REVIEW_GATE_PACKET_DIR = prevPkt;
+    }
+
+    // OMP runner: explicit unprefixed --model must lock/clear the same config key used by later config-driven runs.
+    const ompRunner = path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate-run.mjs');
+    const ompRunnerCfg = path.join(dir, 'omp-runner-cfg.json');
+    const ompRunnerCd = path.join(dir, 'omp-runner-cd.json');
+    const ompCalls = path.join(dir, 'omp-runner-calls.log');
+    fs.writeFileSync(ompRunnerCfg, JSON.stringify({
+      enabled: true,
+      models: ['omp:prov/quota-model-1:high', 'omp:prov/healthy-model-2:low'],
+      cooldownMinutes: 30
+    }));
+    const ompStub = path.join(dir, 'omp-runner-stub.mjs');
+    fs.writeFileSync(ompStub, [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'fs.appendFileSync(process.env.CALL_LOG, `${model}\\n`);',
+      'if (model.includes("quota-model-1")) { process.stderr.write("429 RESOURCE_EXHAUSTED: quota exceeded\\n"); process.exit(1); }',
+      'console.log(JSON.stringify({ type: "session", id: "sess-prefix" }));',
+      'console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "OK — no issues" } }));',
+      'console.log(JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "OK — no issues" }] } }));',
+      'console.log(JSON.stringify({ type: "agent_end", messages: [] }));'
+    ].join('\n'));
+    const ompBin = makeShim(dir, 'omp-prefix-runner', ompStub);
+    const ompEnv = cleanAccelEnv(dir, {
+      OMP_REVIEW_GATE_CONFIG: ompRunnerCfg,
+      REVIEW_GATE_OMP_BIN: ompBin,
+      REVIEW_GATE_COOLDOWN_FILE: ompRunnerCd,
+      REVIEW_GATE_TIMEOUT_MS: '15000',
+      REVIEW_GATE_HEARTBEAT_MS: '0',
+      CALL_LOG: ompCalls,
+      REVIEW_GATE_QUIET: '0'
+    });
+    const ompExplicit = spawnSync(process.execPath, [ompRunner, '--run', '--no-cache', '--model', 'prov/quota-model-1:high', '--cwd', repoDir, '--files', 'app.js'], {
+      encoding: 'utf8', timeout: 20_000, env: ompEnv
+    });
+    assert.notEqual(ompExplicit.status, 0);
+    const ompRunnerCdData = JSON.parse(fs.readFileSync(ompRunnerCd, 'utf8'));
+    assert.ok(ompRunnerCdData['omp:prov/quota-model-1:high'], 'OMP runner explicit failure must lock canonical config key');
+    assert.equal(ompRunnerCdData['prov/quota-model-1:high'], undefined);
+    fs.writeFileSync(ompCalls, '');
+    const ompSkip = spawnSync(process.execPath, [ompRunner, '--run', '--no-cache', '--cwd', repoDir, '--files', 'app.js'], {
+      encoding: 'utf8', timeout: 20_000, env: ompEnv
+    });
+    assert.equal(ompSkip.status, 0, ompSkip.stderr);
+    assert.deepEqual(fs.readFileSync(ompCalls, 'utf8').trim().split(/\r?\n/), ['prov/healthy-model-2:low']);
+    const ompClear = spawnSync(process.execPath, [ompRunner, '--clear-cooldown', '--model', 'prov/quota-model-1:high'], {
+      encoding: 'utf8', timeout: 20_000, env: ompEnv
+    });
+    assert.equal(ompClear.status, 0, ompClear.stderr);
+    assert.deepEqual(readModelCooldowns('omp', { cooldownPath: ompRunnerCd }), {});
+
+    // OpenCode runner: legacy explicit --model maps to the configured prefixed model and skips on next run.
+    const ocRunnerCfg = path.join(dir, 'oc-runner-cfg.json');
+    const ocRunnerCd = path.join(dir, 'oc-runner-cd.json');
+    const ocCalls = path.join(dir, 'oc-runner-calls.log');
+    fs.writeFileSync(ocRunnerCfg, JSON.stringify({
+      enabled: true,
+      models: ['opencode:prov/quota-model-1#high', 'opencode:prov/healthy-model-2#low'],
+      cooldownMinutes: 30
+    }));
+    const ocStub = path.join(dir, 'oc-runner-stub.mjs');
+    fs.writeFileSync(ocStub, [
+      'import fs from "node:fs";',
+      'const args = process.argv.slice(2);',
+      'const mIdx = args.indexOf("--model");',
+      'const model = mIdx >= 0 ? args[mIdx + 1] : "inherit";',
+      'fs.appendFileSync(process.env.CALL_LOG, `${model}\\n`);',
+      'if (model.includes("quota-model-1")) { process.stderr.write("429 RESOURCE_EXHAUSTED: quota exceeded\\n"); process.exit(1); }',
+      'console.log(JSON.stringify({ type: "step_start", part: { type: "step-start" } }));',
+      'console.log(JSON.stringify({ type: "text", part: { type: "text", text: "OK — no issues" } }));'
+    ].join('\n'));
+    const ocBin = makeShim(dir, 'oc-prefix-runner', ocStub);
+    const ocEnv = cleanAccelEnv(dir, {
+      OPENCODE_REVIEW_GATE_CONFIG: ocRunnerCfg,
+      REVIEW_GATE_OPENCODE_BIN: ocBin,
+      REVIEW_GATE_COOLDOWN_FILE: ocRunnerCd,
+      REVIEW_GATE_TIMEOUT_MS: '15000',
+      REVIEW_GATE_HEARTBEAT_MS: '0',
+      CALL_LOG: ocCalls,
+      REVIEW_GATE_QUIET: '0'
+    });
+    const ocExplicit = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--model', 'prov/quota-model-1:high', '--cwd', repoDir, '--files', 'app.js'], {
+      encoding: 'utf8', timeout: 20_000, env: ocEnv
+    });
+    assert.notEqual(ocExplicit.status, 0);
+    const ocRunnerCdData = JSON.parse(fs.readFileSync(ocRunnerCd, 'utf8'));
+    assert.ok(ocRunnerCdData['opencode:prov/quota-model-1#high'], 'OpenCode runner explicit failure must lock canonical config key');
+    assert.equal(ocRunnerCdData['prov/quota-model-1:high'], undefined);
+    fs.writeFileSync(ocCalls, '');
+    const ocSkip = spawnSync(process.execPath, [OPENCODE_HOOK, '--run', '--no-cache', '--cwd', repoDir, '--files', 'app.js'], {
+      encoding: 'utf8', timeout: 20_000, env: ocEnv
+    });
+    assert.equal(ocSkip.status, 0, ocSkip.stderr);
+    assert.deepEqual(fs.readFileSync(ocCalls, 'utf8').trim().split(/\r?\n/), ['prov/healthy-model-2#low']);
+    const ocClear = spawnSync(process.execPath, [OPENCODE_HOOK, '--clear-cooldown', '--model', 'prov/quota-model-1:high'], {
+      encoding: 'utf8', timeout: 20_000, env: ocEnv
+    });
+    assert.equal(ocClear.status, 0, ocClear.stderr);
+    assert.deepEqual(readModelCooldowns('opencode', { cooldownPath: ocRunnerCd }), {});
+  } finally {
+    trashTempDir(dir);
+  }
+});

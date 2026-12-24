@@ -6,6 +6,10 @@
   "compaction": {
     "auto": true
   },
+  "warming": {
+    "interval": "4 minutes",
+    "duration": "1 hour"
+  },
   "model": "custom/claude-sonnet-5",
   "providers": {
     "custom": {

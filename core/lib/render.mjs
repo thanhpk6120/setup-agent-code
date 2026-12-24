@@ -1280,9 +1280,151 @@ function mergeFlatChildScalars(tplLines, liveLines, parentKey, minParentIndent, 
   return [...updated.slice(0, insertAt), ...extraLines, ...updated.slice(insertAt)];
 }
 
+function canonicalYamlListValue(raw) {
+  let value = stripYamlInlineComment(raw).trim();
+  if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+    value = value.slice(1, -1);
+  }
+  return value.trim();
+}
+
+function extractYamlListItems(lines) {
+  const items = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    const m = line.match(/^\s*-\s+(.*)$/);
+    if (!m) continue;
+    const raw = stripYamlInlineComment(m[1]).trim();
+    if (raw) items.push({ value: canonicalYamlListValue(raw), raw });
+  }
+  return items;
+}
+
+function yamlBlockHeaderValue(line) {
+  const m = String(line || '').trimStart().match(/^(?:"[^"]+"|'[^']+'|[A-Za-z0-9_.-]+):(.*)$/);
+  return m ? stripYamlInlineComment(m[1]).trim() : null;
+}
+
+function mergeTopLevelYamlList(tplLines, liveLines) {
+  const liveHeader = yamlBlockHeaderValue(liveLines[0]);
+  if (liveHeader === null || liveHeader !== '') {
+    log.warn('Khong the parse tron ven muc extensions trong config.yml -> giu nguyen cau hinh live.');
+    return liveLines;
+  }
+  const hasNonListBody = liveLines.slice(1).some((line) => {
+    const trimmed = line.trim();
+    return trimmed && !trimmed.startsWith('#') && !trimmed.startsWith('-');
+  });
+  if (hasNonListBody) {
+    log.warn('Khong the parse tron ven muc extensions trong config.yml -> giu nguyen cau hinh live.');
+    return liveLines;
+  }
+  const tplItems = extractYamlListItems(tplLines);
+  const liveItems = extractYamlListItems(liveLines);
+  const seen = new Set(tplItems.map((item) => item.value));
+  const extras = liveItems.filter((item) => !seen.has(item.value));
+  if (extras.length === 0) return tplLines;
+  let insertAt = tplLines.length;
+  while (insertAt > 1 && tplLines[insertAt - 1].trim() === '') insertAt -= 1;
+  return [...tplLines.slice(0, insertAt), ...extras.map((item) => `  - ${item.raw}`), ...tplLines.slice(insertAt)];
+}
+
+function yamlIndent(line) {
+  return (line.match(/^ */) || [''])[0].length;
+}
+
+function parseMappingChildren(lines, headerIndent) {
+  let childIndent = null;
+  const entries = [];
+  const prefixLines = [];
+  let current = null;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) {
+      if (current) current.lines.push(line);
+      else prefixLines.push(line);
+      continue;
+    }
+    const indent = yamlIndent(line);
+    if (indent <= headerIndent) break;
+    if (childIndent === null) childIndent = indent;
+    if (indent === childIndent) {
+      const m = line.match(/^(\s*)(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+)):(.*)$/);
+      if (m) {
+        current = { key: m[2] || m[3] || m[4], indent, lines: [line] };
+        entries.push(current);
+        continue;
+      }
+    }
+    if (current) current.lines.push(line);
+    else prefixLines.push(line);
+  }
+  return { childIndent, entries, prefixLines };
+}
+
+function trimTrailingBlankLines(lines) {
+  let end = lines.length;
+  while (end > 1 && lines[end - 1].trim() === '') end -= 1;
+  return lines.slice(0, end);
+}
+
+function hasMappingChildren(entry) {
+  const parsed = parseMappingChildren(entry.lines, entry.indent);
+  return parsed.childIndent !== null && parsed.entries.length > 0;
+}
+
+function reindentLines(lines, delta) {
+  if (!delta) return lines;
+  return lines.map((line) => {
+    if (!line.trim()) return line;
+    if (delta > 0) return `${' '.repeat(delta)}${line}`;
+    return line.slice(Math.min(-delta, yamlIndent(line)));
+  });
+}
+
+function mergeYamlMappingBlock(tplLines, liveLines) {
+  const liveHeader = yamlBlockHeaderValue(liveLines[0]);
+  if (liveHeader === null || (liveHeader !== '' && liveHeader !== '{}')) {
+    log.warn('Khong the parse tron ven muc providers trong config.yml -> giu nguyen cau hinh live.');
+    return liveLines;
+  }
+  const tplParsed = parseMappingChildren(tplLines, yamlIndent(tplLines[0]));
+  const liveParsed = parseMappingChildren(liveLines, yamlIndent(liveLines[0]));
+  if (tplParsed.childIndent === null && liveParsed.childIndent === null) return tplLines;
+  if (liveParsed.childIndent === null) {
+    if (tplParsed.childIndent === null) return tplLines;
+    return [...tplLines.slice(0, 1), ...tplParsed.prefixLines, ...liveParsed.prefixLines, ...tplLines.slice(1)];
+  }
+  if (tplParsed.childIndent === null) return liveLines;
+  const tplEntries = tplParsed.entries.map((entry) => ({ ...entry, lines: trimTrailingBlankLines(entry.lines) }));
+  const liveEntries = liveParsed.entries.map((entry) => ({ ...entry, lines: trimTrailingBlankLines(entry.lines) }));
+  const liveMap = new Map(liveEntries.map((entry) => [entry.key, entry]));
+  const tplKeys = new Set(tplEntries.map((entry) => entry.key));
+  const out = [tplLines[0], ...tplParsed.prefixLines, ...liveParsed.prefixLines];
+  for (const tplEntry of tplEntries) {
+    const liveEntry = liveMap.get(tplEntry.key);
+    if (liveEntry) {
+      if (hasMappingChildren(tplEntry) && hasMappingChildren(liveEntry)) {
+        out.push(...mergeYamlMappingBlock(tplEntry.lines, liveEntry.lines));
+      } else {
+        out.push(...reindentLines(liveEntry.lines, tplParsed.childIndent - liveEntry.indent));
+      }
+    } else {
+      out.push(...tplEntry.lines);
+    }
+  }
+  for (const liveEntry of liveEntries) {
+    if (tplKeys.has(liveEntry.key)) continue;
+    out.push(...reindentLines(liveEntry.lines, tplParsed.childIndent - liveEntry.indent));
+  }
+  return out;
+}
+
 /**
  * Merge live OMP `config.yml` with a freshly rendered template so `--overwrite-all`
- * preserves user-selected `modelRoles.*`, `task.agentModelOverrides.*`, and custom top-level keys.
+ * preserves user-selected `modelRoles.*`, `task.agentModelOverrides.*`, `extensions` entries,
+ * `providers` child settings, and custom top-level keys.
  */
 export function mergeOmpConfigYaml(existingText, templateText) {
   const existing = splitTopLevelYamlBlocks(existingText);
@@ -1306,6 +1448,10 @@ export function mergeOmpConfigYaml(existingText, templateText) {
       lines = mergeFlatChildScalars(lines, liveBlock.lines, 'modelRoles', 0, 0, 2);
     } else if (tplBlock.key === 'task') {
       lines = mergeFlatChildScalars(lines, liveBlock.lines, 'agentModelOverrides', 1, 6, 4);
+    } else if (tplBlock.key === 'extensions') {
+      lines = mergeTopLevelYamlList(lines, liveBlock.lines);
+    } else if (tplBlock.key === 'providers') {
+      lines = mergeYamlMappingBlock(lines, liveBlock.lines);
     }
     mergedBlocks.push(...lines);
   }

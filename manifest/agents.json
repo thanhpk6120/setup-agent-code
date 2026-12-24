@@ -127,6 +127,11 @@
           "register": null
         },
         {
+          "template": "hooks/omp/hud-activity.ts",
+          "dest": "<dir>/extensions/hud-activity.ts",
+          "register": null
+        },
+        {
           "template": "hooks/omp/check-in-guard.ts",
           "dest": "<ompExt>/check-in-guard.ts",
           "register": null
@@ -188,6 +193,7 @@
           "<dir>/review-gate.json",
           "<dir>/agents/advisor-readonly.md",
           "<dir>/review-prompt.md",
+          "<dir>/extensions/hud-activity.ts",
           "<ompExt>/review-gate.ts",
           "<dir>/hooks/review-gate-run.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
@@ -515,6 +521,11 @@
           "template": "hooks/common/review-gate-backends.mjs",
           "dest": "<dir>/hooks/review-gate-backends.mjs",
           "register": null
+        },
+        {
+          "template": "hooks/common/review-gate-delegated.mjs",
+          "dest": "<dir>/hooks/review-gate-delegated.mjs",
+          "register": null
         }
       ],
       "verify": {
@@ -529,6 +540,7 @@
           "<dir>/hooks/review-gate-accel.mjs",
           "<dir>/hooks/review-gate-acp-broker.mjs",
           "<dir>/hooks/review-gate-backends.mjs",
+          "<dir>/hooks/review-gate-delegated.mjs",
           "<dir>/hooks/check-in-guard.mjs",
           "<dir>/hooks/workspace-snapshot.mjs",
           "<dir>/hooks/workspace-snapshot-core.mjs",

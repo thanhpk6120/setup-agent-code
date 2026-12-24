@@ -30,6 +30,6 @@
 
 ## 4. Cấu hình áp dụng & Kết quả kiểm thử
 
-- **Trạng thái cài đặt:** **Chưa cài trên máy hiện tại** (`goose` không có trong PATH).
-- **Áp dụng:** Giữ nguyên `templates/goose/config.yaml` (đã tối ưu gọn và có `preserve: true` cho config cá nhân).
-- **Kết quả kiểm thử:** Bỏ qua smoke test runtime do chưa cài binary trên máy.
+- **Trạng thái cài đặt:** Đã cài (`goose 1.64.0`).
+- **Áp dụng:** Bổ sung `GOOSE_CACHE_TTL: "1h"` vào `templates/goose/config.yaml` + `%APPDATA%/Block/goose/config/config.yaml` (giữ nguyên `preserve: true` cho config cá nhân).
+- **Kết quả kiểm thử:** `goose --version` → `1.64.0`; xác nhận `GOOSE_CACHE_TTL: "1h"` trong config khớp giá trị hợp lệ `5m`/`1h` của binary; chưa chạy smoke test session.

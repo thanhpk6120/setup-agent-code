@@ -80,6 +80,24 @@ function normalizeConfiguredModel(rawModel) {
   return val.toLowerCase() === 'inherit' ? 'inherit' : val;
 }
 
+async function canonicalizeConfiguredModelForRunner(rawModel, runner, configModels) {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  const list = Array.isArray(configModels) ? configModels.filter((m) => typeof m === 'string' && m.trim()) : [];
+  if (list.length === 0) return raw;
+  try {
+    const backends = await getBackends();
+    if (typeof backends?.normalizeModelKey === 'function') {
+      const targetKey = backends.normalizeModelKey(raw, runner);
+      const match = list.find((m) => backends.normalizeModelKey(m, runner) === targetKey);
+      if (match) return match;
+    }
+  } catch {}
+  const lower = raw.toLowerCase();
+  const match = list.find((m) => m.toLowerCase() === lower);
+  return match || raw;
+}
+
 function getConfigModels(config) {
   if (Array.isArray(config?.models) && config.models.length > 0) return config.models;
   const m = typeof config?.model === 'string' ? config.model.trim() : '';
@@ -1180,6 +1198,16 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
         if (settled) return;
         stalled = true;
         timedOut = true;
+        accel.recordWatchdogTimeout('opencode', {
+          reason: 'stalled_no_progress',
+          pid: child.pid,
+          model,
+          backend: 'cli',
+          stalledAfterMs: stallTimeoutMs,
+          timeoutMs,
+          elapsedMs: Date.now() - startTime,
+          lastActivity
+        }, { quiet });
         killProcessTree(child.pid);
         finish(1);
       }, stallTimeoutMs);
@@ -1375,6 +1403,11 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
 
     hardTimer = setTimeout(() => {
       timedOut = true;
+      accel.recordWatchdogTimeout('opencode', {
+        reason: 'hard_timeout', pid: child.pid, model, backend: 'cli',
+        timeoutMs, elapsedMs: Date.now() - startTime, lastActivity,
+        stderrTail: stderr.slice(-500)
+      }, { quiet });
       killProcessTree(child.pid);
       finish(1);
     }, timeoutMs);
@@ -1392,12 +1425,14 @@ async function runCliReview(opts) {
   let candidateModels = [];
   let modelPlan = { candidates: [], skipped: [], allBlocked: false, activeCooldowns: {} };
   if (opts.hasModelFlag) {
-    const explicit = (opts.model || '').trim();
-    if (!isValidConfiguredModel(explicit)) {
-      process.stderr.write(`[Review Gate] Invalid model for --run: "${explicit}"\n`);
+    const requestedModel = (opts.model || '').trim();
+    if (!isValidConfiguredModel(requestedModel)) {
+      process.stderr.write(`[Review Gate] Invalid model for --run: "${requestedModel}"\n`);
       process.exitCode = 2;
       return;
     }
+    const configuredModels = getConfigModels(cfg).filter((m) => isValidConfiguredModel(m));
+    const explicit = await canonicalizeConfiguredModelForRunner(requestedModel, 'opencode', configuredModels);
     candidateModels = [explicit];
     modelPlan = accel.planModelCandidates([explicit], 'opencode', { explicitModel: explicit });
   } else {
@@ -1867,108 +1902,125 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
 
   const overallDeadline = Date.now() + timeoutMs;
   const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? await getBackends() : null;
+  const modelSpecMod = await getBackends();
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
   const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+  const anyCrossAgent = candidateModels.some((m) => modelSpecMod.parseAgentModelSpec(m, 'opencode').isCrossAgent);
+  const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+    ? backendCfg.backends
+    : ['cli'];
+  const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
+  const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
+  let totalAttempts = 0;
   let activeModel = candidateModels[0];
   let res = null;
   let emptyOutput = true;
   let failed = true;
 
-  for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
-    const remainingMs = overallDeadline - Date.now();
-    if (candIdx > 0 && remainingMs <= minFallbackBudgetMs) {
-      process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
-      break;
-    }
-    let passTimeoutMs = candIdx === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
-    let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-    const rawCandidateModel = candidateModels[candIdx];
-    const spec = backendsMod ? backendsMod.parseAgentModelSpec(rawCandidateModel, 'opencode') : { targetAgent: 'opencode', model: rawCandidateModel, effort: '', isCrossAgent: false };
-    activeModel = rawCandidateModel;
+  for (const routeBackend of routeBackends) {
+    let backendUnavailable = false;
+    let finalSuccess = false;
+    for (let candIdx = 0; candIdx < candidateModels.length; candIdx++) {
+      const remainingMs = overallDeadline - Date.now();
+      if (totalAttempts > 0 && remainingMs <= minFallbackBudgetMs) {
+        process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
+        backendUnavailable = false;
+        break;
+      }
+      let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
+      let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      const rawCandidateModel = candidateModels[candIdx];
+      const spec = modelSpecMod.parseAgentModelSpec(rawCandidateModel, 'opencode');
+      activeModel = rawCandidateModel;
+      totalAttempts += 1;
 
-    // Cross-agent / multi-backend routing per candidate: ACP broker -> Orca Orchestration (opt-in) -> CLI fallback.
-    if (backendsMod && backendCfg && (spec.isCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))) {
-      const effectiveBackendConfig = parentSessionId === 'default'
-        ? { ...cfg, sessionReuse: { ...(backendCfg.sessionReuse || {}), enabled: false } }
-        : cfg;
-      const chainRes = await backendsMod.runBackendChain({
-        config: effectiveBackendConfig,
-        targetAgent: spec.targetAgent,
-        isCrossAgent: spec.isCrossAgent,
-        model: spec.model,
-        effort: spec.effort || '',
-        cwd: effectiveCwd,
-        parentSessionId,
-        prompt,
-        timeoutMs: passTimeoutMs,
-        stallTimeoutMs: passStallTimeoutMs,
-        agentName: spec.isCrossAgent ? undefined : agentName,
-        mcpPolicy: effMcp,
-        quiet
-      });
-      if (chainRes.handled && String(chainRes.text || '').trim()) {
-        const outText = String(chainRes.text).trim();
-        const verdict = summarizeReviewVerdict(outText);
-        accel.clearModelCooldown('opencode', activeModel);
-        const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
-        if (useCache && !hasUnreadableSnapshot) {
-          accel.saveCheckpoint(ckptPath, {
-            status: 'done',
-            headCommit: changes.headCommit,
-            model: activeModel,
-            round: incrementalPlan.round,
-            verdict,
-            findings: outText.slice(0, 12_000),
-            sessionId: '',
-            backend: chainRes.backend,
-            backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
-            files: currentSnapshots
-          });
+      if (routeBackend !== 'cli' && backendsMod) {
+        const chainRes = await backendsMod.runBackendChain({
+          config: { ...cfg, backends: [routeBackend] },
+          targetAgent: spec.targetAgent,
+          isCrossAgent: spec.isCrossAgent,
+          model: spec.model,
+          effort: spec.effort || '',
+          cwd: effectiveCwd,
+          parentSessionId,
+          prompt,
+          timeoutMs: passTimeoutMs,
+          stallTimeoutMs: passStallTimeoutMs,
+          agentName: spec.isCrossAgent ? undefined : agentName,
+          mcpPolicy: effMcp,
+          quiet
+        });
+        if (chainRes.handled && String(chainRes.text || '').trim()) {
+          const outText = String(chainRes.text).trim();
+          const verdict = summarizeReviewVerdict(outText);
+          accel.clearModelCooldown('opencode', activeModel);
+          const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
+          if (useCache && !hasUnreadableSnapshot) {
+            accel.saveCheckpoint(ckptPath, {
+              status: 'done',
+              headCommit: changes.headCommit,
+              model: activeModel,
+              round: incrementalPlan.round,
+              verdict,
+              findings: outText.slice(0, 12_000),
+              sessionId: '',
+              backend: chainRes.backend,
+              backendSessionId: chainRes.sessionId || chainRes.dispatchId || '',
+              files: currentSnapshots
+            });
+          }
+          process.stdout.write(`${outText}\n`);
+          if (!quiet) {
+            process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
+            process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+          }
+          process.exitCode = 0;
+          return;
         }
-        process.stdout.write(`${outText}\n`);
-        if (!quiet) {
-          process.stderr.write(`[Review Gate] Completed via ${chainRes.backend} backend (agent=${spec.targetAgent}, reused=${Boolean(chainRes.reused)})\n`);
-          process.stderr.write(`[Review Gate] Summary: ${verdict}\n`);
+        const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
+        if (chainRes.rateLimited) {
+          const reasonDetail = String(chainRes.rateLimitReason || detail).trim();
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: false, stalled: false };
+          failed = true;
+          emptyOutput = true;
+          if (cfg.cooldownMinutes > 0) {
+            accel.markModelCooldown('opencode', activeModel, { reason: 'quota', detail: reasonDetail, cooldownMinutes: cfg.cooldownMinutes });
+          }
+          if (!quiet) {
+            const lockPart = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
+            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+            const fallbackPart = nextModel ? `. Falling back to ${nextModel}...` : '';
+            process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
+          }
+          if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
+          continue;
         }
-        process.exitCode = 0;
-        return;
-      }
-      const detail = (chainRes.attempts || []).map((a) => `${a.backend}:${a.reason || 'failed'}`).join(', ');
-      if (chainRes.rateLimited) {
-        const reasonDetail = String(chainRes.rateLimitReason || detail).trim();
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: false, stalled: false };
-        failed = true;
-        emptyOutput = true;
-        if (cfg.cooldownMinutes > 0) {
-          accel.markModelCooldown('opencode', activeModel, { reason: 'quota', detail: reasonDetail, cooldownMinutes: cfg.cooldownMinutes });
+        if (chainRes.timedOut || chainRes.stalled) {
+          const reasonDetail = String(chainRes.timeoutReason || detail).trim();
+          const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled) };
+          failed = true;
+          emptyOutput = true;
+          if (!quiet) {
+            const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
+            const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+            const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
+            process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
+          }
+          if (!hasFallbackBudget) break;
+          continue;
         }
-        if (!quiet) {
-          const lockPart = cfg.cooldownMinutes > 0 ? `; locked for ${cfg.cooldownMinutes}m` : '';
-          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
-          const fallbackPart = nextModel ? `. Falling back to ${nextModel}...` : '';
-          process.stderr.write(`[Review Gate] Model ${activeModel} failed (quota: ${reasonDetail})${lockPart}${fallbackPart}\n`);
+        const backendFailure = backendsMod.classifyBackendFailure(chainRes);
+        if (backendFailure.level === 'backend') {
+          res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend ${routeBackend} unavailable (${detail})`, error: null, timedOut: false, stalled: false };
+          failed = true;
+          emptyOutput = true;
+          backendUnavailable = true;
+          if (!quiet) process.stderr.write(`[Review Gate] Backend ${routeBackend} unavailable (${detail}); falling back to next backend...\n`);
+          break;
         }
-        if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
-        continue;
-      }
-      if (chainRes.timedOut || chainRes.stalled) {
-        const reasonDetail = String(chainRes.timeoutReason || detail).trim();
-        const hasFallbackBudget = overallDeadline - Date.now() > minFallbackBudgetMs;
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: reasonDetail, error: null, timedOut: Boolean(chainRes.timedOut), stalled: Boolean(chainRes.stalled) };
-        failed = true;
-        emptyOutput = true;
-        if (!quiet) {
-          const backendLabel = String(chainRes.timedOutBackend || 'backend').toUpperCase();
-          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
-          const fallbackPart = (nextModel && hasFallbackBudget) ? `. Falling back to ${nextModel}...` : '';
-          process.stderr.write(`[Review Gate] Model ${activeModel} ${chainRes.stalled ? 'stalled' : 'timed out'} via ${backendLabel} (${reasonDetail})${fallbackPart}\n`);
-        }
-        if (!hasFallbackBudget) break;
-        continue;
-      }
-      if (spec.isCrossAgent || !backendCfg.backends.includes('cli')) {
         const isTimedOut = Boolean(chainRes.timedOut) || (overallDeadline - Date.now() <= 0);
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend routing failed for ${activeModel} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Review failed for ${activeModel} via ${routeBackend} (${detail})`, error: null, timedOut: isTimedOut, stalled: false };
         failed = true;
         emptyOutput = true;
         const cls = accel.classifyModelFailure(res);
@@ -1976,213 +2028,219 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
           accel.markModelCooldown('opencode', activeModel, { reason: cls.reason, detail: cls.detail, cooldownMinutes: cfg.cooldownMinutes });
         }
         if (!quiet) {
-          process.stderr.write(`[Review Gate] Skipping CLI fallback for ${activeModel} (${detail})\n`);
+          const nextModel = candIdx + 1 < candidateModels.length ? candidateModels[candIdx + 1] : '';
+          process.stderr.write(`[Review Gate] Model ${activeModel} failed via ${routeBackend} (${detail})${nextModel ? `; trying ${nextModel} on same backend...` : ''}\n`);
         }
         if (overallDeadline - Date.now() <= minFallbackBudgetMs) break;
         continue;
       }
-      const cliRemainingMs = overallDeadline - Date.now();
-      if (chainRes.timedOut || cliRemainingMs <= minFallbackBudgetMs) {
-        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Backend timeout budget exhausted for ${activeModel} (${detail})`, error: null, timedOut: true, stalled: false };
+
+      if (spec.isCrossAgent) {
+        res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Cross-agent model ${activeModel} cannot run via CLI backend`, error: null, timedOut: false, stalled: false };
         failed = true;
         emptyOutput = true;
-        if (!quiet) {
-          process.stderr.write(`[Review Gate] Overall timeout budget exhausted after backend attempt for ${activeModel} (${detail})\n`);
+        if (!quiet) process.stderr.write(`[Review Gate] Model ${activeModel} skipped on CLI backend (cross-agent)\n`);
+        continue;
+      }
+      const warmKey = accel.buildWarmSessionKey({ cwd: effectiveCwd, parentSessionId, model: activeModel, effort: spec.effort || '', agentName: agentName || 'explore' });
+      const warmEntry = warmReuseEnabled ? accel.getWarmSession('opencode', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
+      const warmResumeId = String(warmEntry?.sessionId || '');
+      const runSingleOpenCodePass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
+        const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+        const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
+        const execPass = async (sid) => {
+          const ocArgs = [
+            'run',
+            '--agent', agentName || 'explore',
+            '--format', 'json',
+            '--thinking'
+          ];
+          if (sid) ocArgs.push('--session', sid);
+          else if (!warmReuseEnabled && effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) ocArgs.push('--archived');
+          const cliModel = String(spec.model || '').trim();
+          if (cliModel && cliModel.toLowerCase() !== 'inherit') ocArgs.push('--model', cliModel);
+          return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
+            cwd: effectiveCwd,
+            input: passPrompt,
+            timeoutMs: effectiveTimeoutMs,
+            stallTimeoutMs: effectiveStallTimeoutMs,
+            model: activeModel,
+            agentName: agentName || 'explore',
+            heartbeatMs: resolveHeartbeatMs(),
+            quiet,
+            extraEnv: childExtraEnv
+          });
+        };
+        let passRes = await execPass(resumeId);
+        if (resumeId && isOpenCodeResultFailed(passRes)) {
+          if (!quiet) process.stderr.write('[Review Gate] OpenCode session --continue failed; falling back to fresh review...\n');
+          passRes = await execPass('');
         }
+        return passRes;
+      };
+
+      if (shardPlan.enabled) {
+        const shardQueue = [...shardPlan.shards];
+        const shardOutputs = new Array(shardPlan.shards.length);
+        const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
+        if (!quiet) {
+          process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+        }
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (shardQueue.length > 0) {
+            const shard = shardQueue.shift();
+            if (!shard) break;
+            const shardIdx = shardPlan.shards.indexOf(shard);
+            const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
+            let shardChanges = changes;
+            let shardPrepacked = prepackedContext;
+            let shardPrechecks = prechecks;
+            if (!isPerspective) {
+              const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
+              shardChanges = collectChanges({
+                cwd: effectiveCwd,
+                files: shardRealFiles,
+                maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS
+              });
+              if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+              shardPrepacked = accel.collectPrepackedContext({
+                cwd: effectiveCwd,
+                gitRoot: shardChanges.gitRoot,
+                changedFiles: shardChanges.changedFiles,
+                fileMap: shardChanges.changedFileMap,
+                repoFilesList: shardChanges.allRepoFiles,
+                skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+              });
+              shardPrechecks = runPrechecks
+                ? accel.runLocalStaticPrechecks({
+                    cwd: effectiveCwd,
+                    gitRoot: shardChanges.gitRoot,
+                    files: shardChanges.changedFiles,
+                    fileMap: shardChanges.changedFileMap,
+                    diffText: shardChanges.rawDiffText
+                  })
+                : null;
+            }
+            const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
+            const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
+              userRequest,
+              taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
+              promptTemplate,
+              prechecks: shardPrechecks,
+              incrementalPlan,
+              prepackedContext: shardPrepacked,
+              mcpMode: effMcp.mode
+            });
+            const r = await runSingleOpenCodePass(shardPrompt);
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: isOpenCodeResultFailed(r),
+              text: r.parsedText,
+              error: r.parsedError || (r.stalled ? 'Stalled (no progress)' : (r.timedOut ? 'Timed out' : (r.error?.message || ''))),
+              raw: r
+            };
+          }
+        });
+        await Promise.all(workers);
+
+        const okShards = shardOutputs.filter((s) => s && !s.failed);
+        let synthRes = null;
+        if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
+          const synthRemainingMs = overallDeadline - Date.now();
+          if (synthRemainingMs >= 5_000) {
+            const synthPrompt = accel.buildSynthesisPrompt({
+              allChangedFiles: changes.changedFiles,
+              shardReports: okShards,
+              userRequest,
+              taskNotes,
+              prechecks,
+              promptTemplate,
+              strategy: shardPlan.strategy || 'shard',
+              mcpMode: effMcp.mode
+            });
+            synthRes = await runSingleOpenCodePass(synthPrompt, {
+              timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+            });
+          } else {
+            if (!quiet) {
+              process.stderr.write('[Review Gate] Overall timeout budget exhausted before synthesis pass; failing closed.\n');
+            }
+            synthRes = {
+              timedOut: true,
+              status: 1,
+              parsedText: '',
+              parsedError: 'Overall timeout budget exhausted before synthesis pass',
+              stderr: '',
+              error: null
+            };
+          }
+        }
+        const synthFailed = synthRes ? isOpenCodeResultFailed(synthRes) : false;
+        const synthErr = synthRes
+          ? (synthRes.parsedError || (synthRes.stalled ? 'Stalled (no progress)' : (synthRes.timedOut ? 'Timed out' : (synthRes.error?.message || (synthRes.status !== 0 ? `exit ${synthRes.status}` : '')))))
+          : '';
+        const merged = accel.mergeShardResults(
+          shardOutputs,
+          synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
+        );
+        const failedRawPasses = [
+          ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
+          ...(synthFailed ? [synthRes] : [])
+        ].filter(Boolean);
+        const firstFail = failedRawPasses[0] || null;
+        const failedParsedErrors = failedRawPasses
+          .map((r) => r?.parsedError)
+          .filter((s) => typeof s === 'string' && s.trim());
+        const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
+        res = {
+          status: merged.failed ? (firstFail?.status || 1) : 0,
+          parsedText: merged.text,
+          parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
+          stderr: failedStderr,
+          error: merged.failed ? (firstFail?.error || null) : null,
+          timedOut: failedRawPasses.some((r) => r?.timedOut),
+          stalled: failedRawPasses.some((r) => r?.stalled),
+          failedPasses: failedRawPasses,
+          sessionId: ''
+        };
+      } else {
+        res = await runSingleOpenCodePass(prompt, { resumeId: warmResumeId || (totalAttempts === 1 ? prevSessionId : '') });
+      }
+      emptyOutput = !res.parsedText || !res.parsedText.trim();
+      failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
+      if (!failed) {
+        accel.clearModelCooldown('opencode', activeModel);
+        if (warmReuseEnabled && res.sessionId) {
+          accel.saveWarmSession('opencode', warmKey, { sessionId: res.sessionId, model: activeModel, effort: spec.effort || '', idleTimeoutMinutes: warmIdleMinutes });
+        }
+        finalSuccess = true;
         break;
       }
-      passTimeoutMs = Math.min(passTimeoutMs, cliRemainingMs);
-      passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
-      if (!quiet && detail) {
-        process.stderr.write(`[Review Gate] Backend fallback to CLI for ${activeModel} (${detail})\n`);
-      }
-    }
-    const runSingleOpenCodePass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
-      const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
-      const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
-      const execPass = async (sid) => {
-        const ocArgs = [
-          'run',
-          '--agent', agentName || 'explore',
-          '--format', 'json',
-          '--thinking'
-        ];
-        if (sid) ocArgs.push('--session', sid);
-        else if (effSessionPersistence !== 'keep' && !(wantContinue && useCache && !shardPlan.enabled)) ocArgs.push('--archived');
-        const cliModel = String(activeModel || '').replace(/^opencode:/i, '').trim();
-        if (cliModel && cliModel.toLowerCase() !== 'inherit') ocArgs.push('--model', cliModel);
-        return spawnOpenCodeReview(buildCliLaunch(target, ocArgs), {
-          cwd: effectiveCwd,
-          input: passPrompt,
-          timeoutMs: effectiveTimeoutMs,
-          stallTimeoutMs: effectiveStallTimeoutMs,
-          model: activeModel,
-          agentName: agentName || 'explore',
-          heartbeatMs: resolveHeartbeatMs(),
-          quiet,
-          extraEnv: childExtraEnv
+      const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
+        ? accel.classifyModelFailures(res.failedPasses)
+        : accel.classifyModelFailure(res);
+      const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
+      if (locked) {
+        accel.markModelCooldown('opencode', activeModel, {
+          cooldownMinutes: cfg.cooldownMinutes,
+          reason: cls.reason,
+          detail: cls.detail
         });
-      };
-      let passRes = await execPass(resumeId);
-      if (resumeId && isOpenCodeResultFailed(passRes)) {
-        if (!quiet) process.stderr.write('[Review Gate] OpenCode session --continue failed; falling back to fresh review...\n');
-        passRes = await execPass('');
       }
-      return passRes;
-    };
-
-    if (shardPlan.enabled) {
-      const shardQueue = [...shardPlan.shards];
-      const shardOutputs = new Array(shardPlan.shards.length);
-      const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
-      if (!quiet) {
-        process.stderr.write(`[Review Gate] Parallel review (${shardPlan.strategy || 'shard'}, ${shardPlan.shards.length} workers, concurrency=${concurrency})...\n`);
+      if (cls.shouldFallback === false) {
+        backendUnavailable = true;
+        if (!quiet) process.stderr.write(`[Review Gate] Backend cli unavailable (${cls.detail || cls.reason}); falling back to next backend...\n`);
+        break;
       }
-      const workers = Array.from({ length: concurrency }, async () => {
-        while (shardQueue.length > 0) {
-          const shard = shardQueue.shift();
-          if (!shard) break;
-          const shardIdx = shardPlan.shards.indexOf(shard);
-          const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
-          let shardChanges = changes;
-          let shardPrepacked = prepackedContext;
-          let shardPrechecks = prechecks;
-          if (!isPerspective) {
-            const shardRealFiles = shard.files.map((f) => changes.changedFileMap?.[f]?.abs || f);
-            shardChanges = collectChanges({
-              cwd: effectiveCwd,
-              files: shardRealFiles,
-              maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS
-            });
-            if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
-            shardPrepacked = accel.collectPrepackedContext({
-              cwd: effectiveCwd,
-              gitRoot: shardChanges.gitRoot,
-              changedFiles: shardChanges.changedFiles,
-              fileMap: shardChanges.changedFileMap,
-              repoFilesList: shardChanges.allRepoFiles,
-              skipRelSet: new Set(shardChanges.inlineFullFiles || [])
-            });
-            shardPrechecks = runPrechecks
-              ? accel.runLocalStaticPrechecks({
-                  cwd: effectiveCwd,
-                  gitRoot: shardChanges.gitRoot,
-                  files: shardChanges.changedFiles,
-                  fileMap: shardChanges.changedFileMap,
-                  diffText: shardChanges.rawDiffText
-                })
-              : null;
-          }
-          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
-          const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
-            userRequest,
-            taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
-            promptTemplate,
-            prechecks: shardPrechecks,
-            incrementalPlan,
-            prepackedContext: shardPrepacked,
-            mcpMode: effMcp.mode
-          });
-          const r = await runSingleOpenCodePass(shardPrompt);
-          shardOutputs[shardIdx] = {
-            id: shard.id,
-            label: shard.label,
-            files: shard.files,
-            failed: isOpenCodeResultFailed(r),
-            text: r.parsedText,
-            error: r.parsedError || (r.stalled ? 'Stalled (no progress)' : (r.timedOut ? 'Timed out' : (r.error?.message || ''))),
-            raw: r
-          };
-        }
-      });
-      await Promise.all(workers);
-
-      const okShards = shardOutputs.filter((s) => s && !s.failed);
-      let synthRes = null;
-      if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthRemainingMs = overallDeadline - Date.now();
-        if (synthRemainingMs >= 5_000) {
-          const synthPrompt = accel.buildSynthesisPrompt({
-            allChangedFiles: changes.changedFiles,
-            shardReports: okShards,
-            userRequest,
-            taskNotes,
-            prechecks,
-            promptTemplate,
-            strategy: shardPlan.strategy || 'shard',
-            mcpMode: effMcp.mode
-          });
-          synthRes = await runSingleOpenCodePass(synthPrompt, {
-            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
-          });
-        } else {
-          if (!quiet) {
-            process.stderr.write('[Review Gate] Overall timeout budget exhausted before synthesis pass; failing closed.\n');
-          }
-          synthRes = {
-            timedOut: true,
-            status: 1,
-            parsedText: '',
-            parsedError: 'Overall timeout budget exhausted before synthesis pass',
-            stderr: '',
-            error: null
-          };
-        }
+      if (candIdx + 1 < candidateModels.length) {
+        const nextModel = candidateModels[candIdx + 1];
+        const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
+        process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
       }
-      const synthFailed = synthRes ? isOpenCodeResultFailed(synthRes) : false;
-      const synthErr = synthRes
-        ? (synthRes.parsedError || (synthRes.stalled ? 'Stalled (no progress)' : (synthRes.timedOut ? 'Timed out' : (synthRes.error?.message || (synthRes.status !== 0 ? `exit ${synthRes.status}` : '')))))
-        : '';
-      const merged = accel.mergeShardResults(
-        shardOutputs,
-        synthRes ? { failed: synthFailed, text: synthRes.parsedText, error: synthErr } : null
-      );
-      const failedRawPasses = [
-        ...shardOutputs.filter((s) => s?.failed).map((s) => s?.raw),
-        ...(synthFailed ? [synthRes] : [])
-      ].filter(Boolean);
-      const firstFail = failedRawPasses[0] || null;
-      const failedParsedErrors = failedRawPasses
-        .map((r) => r?.parsedError)
-        .filter((s) => typeof s === 'string' && s.trim());
-      const failedStderr = failedRawPasses.map((r) => r?.stderr || '').filter(Boolean).join('\n');
-      res = {
-        status: merged.failed ? (firstFail?.status || 1) : 0,
-        parsedText: merged.text,
-        parsedError: merged.failed ? (failedParsedErrors.join('\n') || synthErr || 'One or more review shards failed') : '',
-        stderr: failedStderr,
-        error: merged.failed ? (firstFail?.error || null) : null,
-        timedOut: failedRawPasses.some((r) => r?.timedOut),
-        stalled: failedRawPasses.some((r) => r?.stalled),
-        failedPasses: failedRawPasses,
-        sessionId: ''
-      };
-    } else {
-      res = await runSingleOpenCodePass(prompt, { resumeId: candIdx === 0 ? prevSessionId : '' });
     }
-    emptyOutput = !res.parsedText || !res.parsedText.trim();
-    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || emptyOutput;
-    if (!failed) {
-      accel.clearModelCooldown('opencode', activeModel);
-      break;
-    }
-    const cls = Array.isArray(res.failedPasses) && res.failedPasses.length > 0
-      ? accel.classifyModelFailures(res.failedPasses)
-      : accel.classifyModelFailure(res);
-    const locked = cls.shouldCooldown && cfg.cooldownMinutes > 0;
-    if (locked) {
-      accel.markModelCooldown('opencode', activeModel, {
-        cooldownMinutes: cfg.cooldownMinutes,
-        reason: cls.reason,
-        detail: cls.detail
-      });
-    }
-    if (cls.shouldFallback === false) break;
-    if (candIdx + 1 < candidateModels.length) {
-      const nextModel = candidateModels[candIdx + 1];
-      const lockNote = locked ? `; locked for ${cfg.cooldownMinutes}m` : '';
-      process.stderr.write(`[Review Gate] Model ${activeModel} failed (${cls.reason}${cls.detail ? `: ${cls.detail}` : ''})${lockNote}. Falling back to ${nextModel}...\n`);
-    }
+    if (finalSuccess || !backendUnavailable) break;
   }
   {
     const verdict = res.stalled
@@ -2205,7 +2263,7 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         round: incrementalPlan.round,
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
-        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep')) ? (res.sessionId || '') : '',
+        sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep' || warmReuseEnabled)) ? (res.sessionId || '') : '',
         files: currentSnapshots
       });
     }
@@ -2261,7 +2319,12 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
 
 const cliOpts = parseCliArgs(process.argv.slice(2));
 if (cliOpts.clearCooldown && !cliOpts.run) {
-  const target = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+  const requestedTarget = cliOpts.hasModelFlag && cliOpts.model ? cliOpts.model : '*';
+  let target = requestedTarget;
+  if (requestedTarget !== '*') {
+    const configuredModels = getConfigModels(loadConfig()).filter((m) => isValidConfiguredModel(m));
+    target = await canonicalizeConfiguredModelForRunner(requestedTarget, 'opencode', configuredModels);
+  }
   accel.clearModelCooldown('opencode', target);
   process.stdout.write(`[Review Gate] Cleared cooldown for ${target === '*' ? 'all models' : target}\n`);
 } else if (cliOpts.run && !cliOpts.clearCooldown) {

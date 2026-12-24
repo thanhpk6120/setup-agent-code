@@ -293,10 +293,14 @@ function getModelTierColor(model) {
 
 function shortenModelName(modelId) {
   if (!modelId || typeof modelId !== "string") return "";
-  return modelId
+  let short = modelId
     .trim()
-    .replace(/^(?:gemini-[0-9.]+-|claude-|gpt-)/i, "")
-    .slice(0, 22);
+    .replace(/^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|codex(?:-cli)?|omp|dsh|opencode):/i, "");
+  const effortMatch = short.match(/^(.*?)[-:#](low|medium|high|xhigh|max)$/i);
+  const effort = effortMatch ? `-${effortMatch[2].toLowerCase()}` : "";
+  if (effortMatch) short = effortMatch[1];
+  short = short.replace(/^(?:gemini-[0-9.]+-|claude-|gpt-)/i, "");
+  return `${short.slice(0, 22)}${effort}`;
 }
 
 function formatDurationCompact(ms) {

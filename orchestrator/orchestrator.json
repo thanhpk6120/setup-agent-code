@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "enabled": true,
+  "agents": {
+    "claude": {
+      "enabled": true,
+      "acp": { "bin": "claude-agent-acp", "args": [] },
+      "workerAgent": "orchestrator-worker",
+      "permissionProfile": "workspace-write",
+      "trustedAuto": false,
+      "model": "",
+      "effort": "",
+      "env": {},
+      "mcp": { "mode": "off", "allowServers": [] }
+    }
+  },
+  "roles": {
+    "implement": { "agent": "orchestrator-worker", "permissionProfile": "workspace-write" },
+    "research": { "agent": "orchestrator-researcher", "permissionProfile": "readonly" },
+    "plan": { "agent": "orchestrator-researcher", "permissionProfile": "readonly" }
+  },
+  "permissions": {
+    "workspaceOnly": true,
+    "denyPaths": [".env", ".env.*", "**/*.pem", "**/id_rsa", "**/id_ed25519", "**/secrets*", "**/secrets/**", "**/.ssh/**", "**/.git/**", ".git/**", "**/.claude/settings*.json", ".claude/settings*.json", "**/.mcp.json", ".mcp.json"],
+    "denyShellPatterns": [
+      "rm\\s+(?:-[A-Za-z]+\\s+)*-[A-Za-z]*[rf][A-Za-z]*",
+      "Remove-Item\\s+.*-(?:Recurse|Force)",
+      "del\\s+/[A-Za-z]*[sqf]",
+      "rd\\s+/s",
+      "git\\s+reset\\s+--hard",
+      "git\\s+push\\s+.*--force",
+      "git\\s+clean\\s+-[a-z]*f",
+      "\\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|scp|ssh|nc|netcat)\\b",
+      "\\bgit\\s+(?:push|commit|checkout|reset|clean|rebase|merge|branch\\s+-D)\\b"
+    ],
+    "shellAllowPatterns": [
+      "^\\s*node\\b",
+      "^\\s*(?:npm|pnpm|yarn)\\s+(?:test|run|run-script|ls|list|--version|-v)\\b",
+      "^\\s*(?:tsc|eslint|vitest|jest|pytest|python3?|cargo|go|dotnet|java|mvn|gradle)\\b",
+      "^\\s*git\\s+(?:status|diff|log|show|rev-parse|ls-files)\\b"
+    ]
+  },
+  "timeouts": {
+    "initMs": 180000,
+    "taskMs": 900000,
+    "stallMs": 600000,
+    "permissionMs": 30000,
+    "waitMaxMs": 45000,
+    "cancelGraceMs": 5000
+  },
+  "sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 30 }
+}

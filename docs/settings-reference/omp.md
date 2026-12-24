@@ -1,6 +1,6 @@
-# Tham chiếu Setting/Config nội bộ — Oh My Pi (`omp/19.8.6`)
+# Tham chiếu Setting/Config nội bộ — Oh My Pi (`omp/19.8.12`)
 
-Danh sách dưới đây được trích từ `omp config list` trên `omp/19.8.6` (bao gồm kiểu dữ liệu và tập giá trị enum chính xác). Các mục 7–11 tóm tắt theo nhóm; để xem toàn bộ tên key và giá trị mặc định máy đọc được hãy chạy `omp config list --json`.
+Danh sách dưới đây được trích từ `omp config list` trên `omp/19.8.12` (bao gồm kiểu dữ liệu và tập giá trị enum chính xác; đối chiếu thêm `omp-extension-roots.ts` cho key `extensions`). Các mục 7–11 tóm tắt theo nhóm; để xem toàn bộ tên key và giá trị mặc định máy đọc được hãy chạy `omp config list --json`.
 
 - **Nơi lưu:** `~/.omp/agent/config.yml` (global), `<cwd>/.omp/config.yml` (project-local), `~/.omp/agent/models.yml` (định nghĩa model/provider).
 - **Xem toàn bộ:** `omp config list` (hoặc `--scope=global` / `--scope=project` / `--json`).
@@ -228,6 +228,7 @@ Danh sách dưới đây được trích từ `omp config list` trên `omp/19.8.
 | `providers.cacheWarming` | `off` / `streaming` / `idle` | `off`: tắt giữ ấm; `streaming`: giữ ấm khi đang stream; `idle`: gửi ping/nén khi phiên rảnh để không hết hạn cache. |
 | `providers.cacheWarmingStrategy` | `auto` / `keepalive` / `compact` | `auto`: tự chọn chiến lược phù hợp; `keepalive`: ping nhẹ giữ cache nóng; `compact`: nén bớt context để tiết kiệm chi phí giữ cache. |
 | `providers.cacheWarmingCompactPercent` / `providers.cacheWarmingCompactTokens` | `number` (`60`% / `150000` token) | Ngưỡng `%` hoặc token để nén khi giữ ấm cache. |
+| `providers.anthropic.cacheKeepalive` | `boolean` (`true`) | Giữ ấm cache 1h của phiên Claude subscription khi đang active: renew mỗi 30 giây qua beta `cache-keepalive-2026-09-03` (khi account hỗ trợ); cache hết hạn ~5 phút sau lần renew cuối thay vì 1h sau request cuối. |
 | `providers.streamFirstEventTimeoutSeconds` / `providers.streamIdleTimeoutSeconds` | `number` (`-1` = mặc định) | Timeout nhận sự kiện đầu tiên và giữa các chunk stream (giây). |
 | `providers.fetch` | `auto` / `local` / `parallel` / `firecrawl` / `jina` | `auto`: tự chọn backend khả dụng; `local`: tải HTTP trực tiếp; `parallel`: gọi song song nhiều nguồn/fallback; `firecrawl`/`jina`: dịch vụ bóc tách Markdown sạch. |
 | `providers.webSearchTimeoutSeconds` | `number` (`60` s) | Timeout tìm kiếm web. |
@@ -263,6 +264,7 @@ Danh sách dưới đây được trích từ `omp config list` trên `omp/19.8.
 | `task.maxRecursionDepth` | `number` (`1`) | Độ sâu tối đa khi subagent gọi lồng subagent. |
 | `task.maxEffort` | `minimal\|low\|medium\|high\|xhigh\|max` | Trần thinking effort cho subagent. |
 | `task.isolation.enabled` | `boolean` (`false`) | Cô lập mỗi subagent trong worktree/overlay riêng. |
+| `task.agentCacheRetentionOverrides` | `Record<agentName, "auto"\|"short"\|"long"\|"none">` (`{}`) | Ghi đè `providers.cacheRetention` theo tên agent chính xác (vd `reviewer: short`); áp dụng cho cả cache warming/cold revive của agent đó và không kế thừa cho con của nó. |
 | `isolation.backend` | `auto` / `apfs` / `btrfs` / `zfs` / `reflink` / `overlayfs` / `projfs` / `block-clone` / `rcopy` | Backend cô lập filesystem *(không có prefix `task.`)*: `auto` tự chọn tốt nhất theo OS; `apfs` (macOS), `btrfs`/`zfs`/`reflink`/`overlayfs` (Linux CoW/overlay), `projfs`/`block-clone` (Windows), `rcopy` (copy thường khi không hỗ trợ CoW). |
 | `worktree.onStart` / `worktree.onExit` | `off\|ask\|create` / `keep\|ask\|remove\|force` | Lúc bắt đầu (`off` không tạo, `ask` hỏi, `create` tự tạo worktree mới); lúc thoát (`keep` giữ, `ask` hỏi, `remove` xóa sạch, `force` ép xóa kể cả chưa commit). |
 | `plan.enabled` / `plan.defaultOnStartup` / `plan.autosave` | `boolean` | Bật chế độ Plan, mặc định bật lúc khởi động, tự lưu file plan (`plan.autosaveDir`). |
@@ -299,6 +301,7 @@ Danh sách dưới đây được trích từ `omp config list` trên `omp/19.8.
 | `setupVersion` | `number` (`3`) | Phiên bản schema cấu hình khởi tạo bởi OMP. |
 | `session.warnCost` / `session.maxCost` | `number` | Ngưỡng cảnh báo và trần chi phí tối đa cho mỗi phiên. |
 | `enabledModels` / `disabledProviders` | `string[]` | Lọc danh sách model bật hoặc provider bị tắt. |
+| `extensions` / `disabledExtensions` / `enabledExtensions` | `string[]` | Danh sách path extension. Xác nhận trên OMP 19.8.12: `extensions` được **merge** thêm vào auto-discovery (`~/.omp/agent/extensions/*.ts` và plugin roots), không thay thế; template vẫn liệt kê `~/.omp/agent/extensions/hud-activity.ts` tường minh để an toàn trên bản có semantics thay thế. `disabledExtensions`/`enabledExtensions` lọc module theo tên. |
 
 *(Các khóa nội bộ khác: `auth.{broker.*,encrypt,accountPolicies}`, `modelPresets`, `modelPreset`, `modelTags`, `modelProviderOrder`, `cycleOrder`, `statusLine.{leftSegments,rightSegments,segmentOptions}`, `systemPromptTemplates`, `retry.{enabled,baseDelayMs}`, `compaction.{modelThresholds,modelThresholdsEnabled,reserveTokens,summaryMaxTokens,keepRecentTokens,autoContinue,remoteEndpoint,v2RetainedMessageBudget}`, `memories.*`, `sharpshooter.*`, `autolearn.{minToolCalls,maxTurns}`, `mnemopi.*`, `hindsight.*`, `toolInterceptor.rules`, `bashInterceptor.patterns`, `shellMinimizer.*`, `eval.envPassthrough.*`, `skills.*`, `searxng.*`, `mcp.{allowedServers,acpServers}`, `commit.*`, `gc.*`, `spotlight.*`, `models.{noJudge,noSpotlight,offline}`, `shellCommandPrefix`, `providers.anthropic.slowMode`, `providers.antigravity-cli.conversationSweep`.)*
 

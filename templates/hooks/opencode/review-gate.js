@@ -9,6 +9,25 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Plugin } from '@opencode/plugin';
 
 const _PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
+// Installed plugins live under plugins/../hooks while templates live under hooks/opencode/../common;
+// tests also load a standalone copy beside the shared helper.
+const _BACKENDS_CANDIDATES = [
+  path.join(_PLUGIN_DIR, 'review-gate-backends.mjs'),
+  path.join(_PLUGIN_DIR, '..', 'hooks', 'review-gate-backends.mjs'),
+  path.join(_PLUGIN_DIR, '..', 'common', 'review-gate-backends.mjs')
+];
+let _backendsMod = null;
+for (const candidate of _BACKENDS_CANDIDATES) {
+  if (!fs.existsSync(candidate)) continue;
+  const mod = await import(pathToFileURL(candidate).href);
+  if (typeof mod.normalizeModelKey === 'function') {
+    _backendsMod = mod;
+    break;
+  }
+}
+const normalizeModelKey = typeof _backendsMod?.normalizeModelKey === 'function'
+  ? _backendsMod.normalizeModelKey
+  : (rawModel) => String(rawModel || '').trim().toLowerCase();
 let _accelMod = null;
 async function getAccel() {
   if (_accelMod) return _accelMod;
@@ -75,10 +94,14 @@ function getConfigModels(config) {
   return m ? [m] : [DEFAULT_CONFIG.model];
 }
 
-function getAllowedModelsLower(config) {
+function stripSameAgentPrefix(rawModel) {
+  return String(rawModel || '').trim().replace(/^opencode:/i, '');
+}
+
+function getAllowedModelKeys(config) {
   const list = getConfigModels(config);
-  if (list.some((m) => m.toLowerCase() === 'inherit')) return null;
-  return new Set(list.map((m) => m.toLowerCase()));
+  if (list.some((m) => stripSameAgentPrefix(m).toLowerCase() === 'inherit')) return null;
+  return new Set(list.map((m) => normalizeModelKey(stripSameAgentPrefix(m) || m, 'opencode')).filter(Boolean));
 }
 
 function isReadOnlyReviewSubagent(input, config = DEFAULT_CONFIG) {
@@ -86,10 +109,10 @@ function isReadOnlyReviewSubagent(input, config = DEFAULT_CONFIG) {
     input?.subagent_type || input?.agent_type || input?.type || extractAgentName(input?.agent) || ''
   ).trim().toLowerCase();
   if (!READONLY_SUBAGENT_TYPES.has(kind)) return false;
-  const allowedLower = getAllowedModelsLower(config);
-  if (!allowedLower) return true;
-  const subModel = String(input?.model || '').trim().toLowerCase();
-  return allowedLower.has(subModel);
+  const allowedKeys = getAllowedModelKeys(config);
+  if (!allowedKeys) return true;
+  const subModel = String(input?.model || '').trim();
+  return allowedKeys.has(normalizeModelKey(subModel, 'opencode'));
 }
 
 function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
@@ -231,7 +254,7 @@ function splitShellStatements(cmd, mode = 'posix', strictQuotes = true) {
 function isValidConfiguredModel(rawModel) {
   const val = String(rawModel || '').trim();
   if (!val) return false;
-  const lower = val.toLowerCase();
+  const lower = stripSameAgentPrefix(val).toLowerCase();
   if (lower === 'inherit') return true;
   return !RESERVED_WORDS.has(lower) && SAFE_MODEL_RE.test(val);
 }
@@ -248,7 +271,7 @@ function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
   if (!SHELL_TOOLS.has(tool)) return false;
   const cmd = String(input?.command || input?.cmd || input?.CommandLine || '').trim();
   if (!cmd) return false;
-  const allowedLower = getAllowedModelsLower(config);
+  const allowedKeys = getAllowedModelKeys(config);
   const hasUnsafeEnv = (st) => st.some((tok) =>
     matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_ENV_VAR_RE) ||
     matchesWithUnescapedIdent(tok.text, UNSAFE_CLI_INLINE_ENV_RE) ||
@@ -334,7 +357,7 @@ function isCliReviewRunCall(tool, input, config = DEFAULT_CONFIG) {
         }
       }
       const modelOk = hasModelFlag
-        ? (isValidConfiguredModel(cliModel) && (!allowedLower || allowedLower.has(cliModel.toLowerCase())))
+        ? (isValidConfiguredModel(cliModel) && (!allowedKeys || allowedKeys.has(normalizeModelKey(cliModel, 'opencode'))))
         : true;
       if (hasRun && !hasDryRun && !hasUnknownFlag && !hasInvalidFlagValue && modelOk) return true;
     }
@@ -449,7 +472,7 @@ function loadConfig() {
       for (const item of items) {
         const val = typeof item === 'string' ? item.trim() : '';
         if (!val || !isValidConfiguredModel(val)) continue;
-        const norm = val.toLowerCase() === 'inherit' ? 'inherit' : val;
+        const norm = stripSameAgentPrefix(val).toLowerCase() === 'inherit' ? 'inherit' : val;
         const key = norm.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -481,7 +504,7 @@ function configRequiresCliReview(config) {
     return v === 'acp' || v === 'orca';
   })) return true;
   const list = Array.isArray(config?.models) && config.models.length > 0 ? config.models : (config?.model ? [config.model] : []);
-  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(String(m || '').trim()));
+  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefix(m)));
 }
 
 const RATE_LIMIT_429_RE = /(?:\b(?:[a-z0-9_]*error|http(?:\/[\d.]+)?(?:[ \t_-]?(?:status|code))?|(?:http[ \t_-]?)?status(?:[ \t_-]?code)?|(?:err(?:or)?[ \t_-]?)?code|err|returned|response|failed(?:[ \t]+with)?)\b(?:\\?["'])?[ \t]*(?:[:=#][ \t]*)?(?:[\(\[][ \t]*)?(?:\\?["'])?429\b|\b429[\]\)]?[ \t]*(?:[:\-][ \t]*)?(?:[\(\[][ \t]*)?(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|error)\b|(?:^|[\r\n])[ \t]*\[?429\]?(?:[ \t]*(?:$|[\r\n])|[ \t]*[:\-][ \t]*(?!\d)|[ \t]*\{)|\\?["']429[ \t]*\{|\b429\b[^\r\n]{0,80}\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b|\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|insufficient[ \t_-]?quota|quota[ \t_-]?exceeded|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b[^\r\n]{0,40}(?:\([ \t]*429[ \t]*\)|\[[ \t]*429[ \t]*\])|\btoo many requests\b)/i;
@@ -675,14 +698,21 @@ function clearOpenCodeModelCooldown(model) {
   writeOpenCodeCooldownsAtomic(state);
 }
 
+function canonicalOpenCodeModelForConfig(rawModel, cfg) {
+  const raw = String(rawModel || '').trim();
+  if (!raw) return '';
+  if (stripSameAgentPrefix(raw).toLowerCase() === 'inherit') return 'inherit';
+  const configured = getConfigModels(cfg);
+  const targetKey = normalizeModelKey(raw, 'opencode');
+  const match = configured.find((m) => normalizeModelKey(m, 'opencode') === targetKey);
+  return match || raw;
+}
+
 function resolveOpenCodeTaskModel(input, cfg) {
   const raw = typeof input?.model === 'string' ? input.model.trim() : '';
   if (!raw) return 'inherit';
-  const lower = raw.toLowerCase();
-  if (lower === 'inherit') return 'inherit';
-  const configured = getConfigModels(cfg);
-  const match = configured.find((m) => m.toLowerCase() === lower);
-  return match || raw;
+  if (stripSameAgentPrefix(raw).toLowerCase() === 'inherit') return 'inherit';
+  return canonicalOpenCodeModelForConfig(raw, cfg);
 }
 
 function selectActiveOpenCodeModels(models, failedInBatch) {
@@ -915,7 +945,7 @@ export default Plugin.define({
             }
           }
           const recSeq = recorded ? recorded.seq : 0;
-          const recModel = recorded?.model || resolveOpenCodeTaskModel(event.input, cfg);
+          const recModel = canonicalOpenCodeModelForConfig(recorded?.model || resolveOpenCodeTaskModel(event.input, cfg), cfg);
           const recIsCli = recorded ? Boolean(recorded.isCli) : isCliReview;
           const recIsExplicit = recorded ? Boolean(recorded.isExplicit) : (isCliReview || isExplicitReviewSubagent(event.input, Boolean(st && (st.files.size > 0 || st.unknownEdit))));
           const hasSiblingPending = Boolean(st && (
@@ -968,8 +998,9 @@ export default Plugin.define({
           const shouldToast = recIsCli || recIsExplicit || isExplicitReviewSubagent(event.input, hasPendingEdits);
           const modelStillAllowed = recIsCli || isSubagentReview || (() => {
             const configured = getConfigModels(cfg);
-            if (configured.some((m) => m.toLowerCase() === 'inherit')) return true;
-            return configured.some((m) => m.toLowerCase() === String(recModel || '').toLowerCase());
+            if (configured.some((m) => stripSameAgentPrefix(m).toLowerCase() === 'inherit')) return true;
+            const recKey = normalizeModelKey(recModel || '', 'opencode');
+            return configured.some((m) => normalizeModelKey(m, 'opencode') === recKey);
           })();
           const rawOut = extractReviewOutputText(event.output)
             || extractReviewOutputText(event.result)
@@ -1086,7 +1117,7 @@ export default Plugin.define({
       const fallbackNote = orderedModels.length > 1
         ? ` (fallback: ${orderedModels.slice(1).map((m) => `\`${m}\``).join(' → ')})`
         : '';
-      const modelHint = activePrimary === 'inherit'
+      const modelHint = stripSameAgentPrefix(activePrimary).toLowerCase() === 'inherit'
         ? `model mặc định (\`inherit\`)${fallbackNote}`
         : `model \`${activePrimary}\`${fallbackNote}`;
       const requireCliOnly = configRequiresCliReview(config);

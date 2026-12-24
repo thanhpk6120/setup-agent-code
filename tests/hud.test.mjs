@@ -469,6 +469,12 @@ test('claude hud: renders Tier 1-3 fields (cost, lines, rate_limits, cache%, Tod
     assert.match(suffixOut.split('\n')[2], /RG:opus-5-high/);
     assert.doesNotMatch(suffixOut.split('\n')[2], /RG:opus-5:high/);
 
+    // Unified prefixed syntax keeps the same compact badge label.
+    fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify({ enabled: true, models: ['claude:claude-opus-5:high', 'inherit'] }));
+    const prefixedOut = runHud(CLAUDE_HUD, payload, tmpHome);
+    assert.match(prefixedOut.split('\n')[2], /RG:opus-5-high/);
+    assert.doesNotMatch(prefixedOut.split('\n')[2], /RG:claude:/);
+
     // Long model name: effort suffix must survive HUD truncation.
     fs.writeFileSync(path.join(claudeDir, 'review-gate.json'), JSON.stringify({ enabled: true, models: ['claude-haiku-4-5-20251001-high', 'inherit'] }));
     const longSuffixOut = runHud(CLAUDE_HUD, payload, tmpHome);
@@ -1546,7 +1552,8 @@ test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refr
     assert.match(ompConfigTpl, /statusLine:\s*\r?\n\s*preset:\s*custom/);
     assert.match(ompConfigTpl, /-\s*context_pct/);
     assert.match(ompConfigTpl, /-\s*hostname/);
-    assert.doesNotMatch(ompConfigTpl, /-\s*token_rate/);
+    assert.match(ompConfigTpl, /-\s*token_rate/);
+    assert.match(ompConfigTpl, /-\s*time_spent/);
     assert.doesNotMatch(ompConfigTpl, /snapcompact:/);
 
     const codexConfigTpl = fs.readFileSync(path.join(ROOT, 'templates', 'codex', 'config.toml'), 'utf8');
@@ -2118,6 +2125,14 @@ test('antigravity & claude hud: renders exact Review Gate method tags ([ACP]/[Or
       enabled: true, backends: ['acp', 'cli'], models: ['inherit']
     }));
     assert.match(runHud(AGY_HUD, agyPayload, tmpHome), /RG:inherit\[ACP\]/);
+
+    // 2b. Antigravity: unified prefixed syntax renders the compact native-style badge label.
+    fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify({
+      enabled: true, backends: ['acp', 'cli'], models: ['antigravity:gemini-helium:high', 'inherit']
+    }));
+    const agyPrefixed = runHud(AGY_HUD, agyPayload, tmpHome);
+    assert.match(agyPrefixed, /RG:gemini-helium-high\[ACP\]/);
+    assert.doesNotMatch(agyPrefixed, /RG:antigravity:/);
 
     // 3. Antigravity: cross-agent with ['cli', 'acp'] skips cli and displays [ACP]
     fs.writeFileSync(path.join(agyDir, 'review-gate.json'), JSON.stringify({

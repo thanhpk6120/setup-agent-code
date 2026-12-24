@@ -256,6 +256,132 @@ test('dsh memorix-gate ignores failed compaction and refreshes cwd after directo
   });
 });
 
+test('dsh memorix-gate accumulates assistant notes across pre-step payloads and checkpoints them', async () => {
+  const repo = fs.mkdtempSync(path.join(TMP_ROOT, 'repo-'));
+  const dataDir = await makeDataDir(repo);
+  await withEnv({
+    MEMORIX_DATA_DIR: dataDir,
+    MEMORIX_AUTO_RECALL: undefined,
+    MEMORIX_GATE_ENABLED: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined
+  }, async () => {
+    const harness = makeHarness(repo);
+    const { agent } = makeAgent(`dsh-notes-${Date.now()}`, repo);
+    const assistantText = 'Implemented rotating RS256 keys and updated the auth flow tests carefully.';
+    const assistantMessages = [
+      { id: 'u-1', role: 'user', content: [{ type: 'text', text: 'update auth flow and rotate keys' }], source: { kind: 'user' } },
+      { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: assistantText }] }
+    ];
+    for (const handler of harness.handlers.get('agent/pre-step') || []) {
+      await handler(
+        { agent, messages: assistantMessages, turn: 1, step: 1 },
+        async () => ({ kind: 'enter', messages: assistantMessages })
+      );
+    }
+    // A following pre-step containing only the user message must not wipe the captured note.
+    await preStep(harness, agent, 'run the checks now', { step: 2 });
+
+    for (const handler of harness.handlers.get('session/event') || []) {
+      await handler(agent.session, { type: 'compaction/start', compactionId: 'c-notes', turn: 1 });
+    }
+    const cpDir = path.join(dataDir, '.compaction-checkpoints');
+    const hasCheckpoint = await waitFor(() => {
+      try {
+        return fs.readdirSync(cpDir).some((f) => f.endsWith('.json'));
+      } catch {
+        return false;
+      }
+    });
+    assert.equal(hasCheckpoint, true, 'compaction checkpoint must be written');
+    const cpFile = fs.readdirSync(cpDir).filter((f) => f.endsWith('.json')).sort().pop();
+    const rec = JSON.parse(fs.readFileSync(path.join(cpDir, cpFile), 'utf8'));
+    assert.ok(Array.isArray(rec.assistantNotes), 'assistantNotes must be an array');
+    assert.ok(rec.assistantNotes.some((note) => note.includes(assistantText)), 'assistant note must be captured and retained');
+  });
+});
+
+test('dsh memorix-gate resets epoch notes on first real task after compaction', async () => {
+  const repo = fs.mkdtempSync(path.join(TMP_ROOT, 'repo-'));
+  const dataDir = await makeDataDir(repo);
+  await withEnv({
+    MEMORIX_DATA_DIR: dataDir,
+    MEMORIX_AUTO_RECALL: undefined,
+    MEMORIX_GATE_ENABLED: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined
+  }, async () => {
+    const harness = makeHarness(repo);
+    const { agent } = makeAgent(`dsh-epoch-${Date.now()}`, repo);
+    const noteA = 'Task A assistant note that must not leak into the next epoch.';
+    const noteB = 'Task B assistant note captured after the epoch reset.';
+    const dispatchPre = async (messages, turn = 1, step = 1) => {
+      for (const handler of harness.handlers.get('agent/pre-step') || []) {
+        await handler(
+          { agent, messages, turn, step },
+          async () => ({ kind: 'enter', messages })
+        );
+      }
+    };
+    const dispatchTool = async (filePath) => {
+      for (const handler of harness.handlers.get('tools/result') || []) {
+        await handler(
+          { agent, name: 'write', arguments: { file_path: filePath } },
+          { isError: false, content: [{ type: 'text', text: 'written' }] }
+        );
+      }
+    };
+    const cpDir = path.join(dataDir, '.compaction-checkpoints');
+    const readLatestCp = () => {
+      try {
+        const files = fs.readdirSync(cpDir).filter((f) => f.endsWith('.json')).sort();
+        return files.length ? JSON.parse(fs.readFileSync(path.join(cpDir, files[files.length - 1]), 'utf8')) : null;
+      } catch {
+        return null;
+      }
+    };
+
+    await dispatchPre([
+      { id: 'u-a', role: 'user', content: [{ type: 'text', text: 'Task A goal request' }], source: { kind: 'user' } },
+      { id: 'a-a', role: 'assistant', content: [{ type: 'text', text: noteA }] }
+    ], 1, 1);
+    for (const handler of harness.handlers.get('session/event') || []) {
+      await handler(agent.session, { type: 'compaction/start', compactionId: 'c-epoch', turn: 1 });
+    }
+    await dispatchPre([
+      { id: 'a-a', role: 'assistant', content: [{ type: 'text', text: noteA }] },
+      { id: 'u-b', role: 'user', content: [{ type: 'text', text: 'Task B concrete request' }], source: { kind: 'user' } }
+    ], 2, 1);
+    await dispatchTool('src/epoch-b1.js');
+    const resetWritten = await waitFor(() => {
+      const rec = readLatestCp();
+      return Boolean(rec && rec.task === 'Task B concrete request' && Array.isArray(rec.assistantNotes)
+        && !rec.assistantNotes.some((note) => String(note).includes(noteA)));
+    }, 1500);
+    assert.equal(resetWritten, true, 'first real task after compact must clear old epoch assistant notes');
+    const afterReset = readLatestCp();
+    assert.equal(afterReset.task, 'Task B concrete request');
+    assert.ok(!(afterReset.assistantNotes || []).some((note) => String(note).includes(noteA)));
+
+    await dispatchPre([
+      { id: 'a-a', role: 'assistant', content: [{ type: 'text', text: noteA }] },
+      { id: 'u-b', role: 'user', content: [{ type: 'text', text: 'Task B concrete request' }], source: { kind: 'user' } },
+      { id: 'a-b', role: 'assistant', content: [{ type: 'text', text: noteB }] }
+    ], 2, 2);
+    await dispatchTool('src/epoch-b2.js');
+    const noteBWritten = await waitFor(() => {
+      const rec = readLatestCp();
+      return Boolean(rec && Array.isArray(rec.assistantNotes) && rec.assistantNotes.some((note) => String(note).includes(noteB)));
+    }, 1500);
+    assert.equal(noteBWritten, true, 'new epoch must capture assistant notes after the reset floor');
+    const finalCp = readLatestCp();
+    assert.ok(finalCp.assistantNotes.some((note) => String(note).includes(noteB)));
+    assert.ok(!finalCp.assistantNotes.some((note) => String(note).includes(noteA)), 'old epoch note must stay gone');
+  });
+});
+
 test('dsh memorix-gate normalizes DSH Memorix tool names', () => {
   assert.equal(__testing.normalizeMemorixToolName('memorix__memorix_store'), 'store');
   assert.equal(__testing.normalizeMemorixToolName('memorix_project_context'), 'project_context');

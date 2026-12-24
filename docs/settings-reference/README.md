@@ -10,7 +10,7 @@ Bộ tài liệu này tổng hợp và giải thích **các nhóm setting/config
 | --- | --- | --- | --- |
 | `antigravity-cli` (`agy`) | `1.6.1` | `/config`, `/settings`, `--settings` | [antigravity-cli.md](./antigravity-cli.md) |
 | `claude-code` (`claude`) | `2.1.332` | `/config`, JSON schema `claude-code-settings.json` | [claude-code.md](./claude-code.md) |
-| `omp` (`omp`) | `omp/19.8.6` | `omp config list --json` / `get` / `set` / `reset` | [omp.md](./omp.md) |
+| `omp` (`omp`) | `omp/19.8.12` | `omp config list --json` / `get` / `set` / `reset` | [omp.md](./omp.md) |
 | `codex-cli` (`codex`) | `0.172.0` | `codex features list`, `codex -c key=value` | [codex-cli.md](./codex-cli.md) |
 | `dsh` (`dsh`) | `0.3.0-rc.1` | `dsh --profile web --dump-config`, `dsh --profile web --dump-config-schema` | [dsh.md](./dsh.md) |
 | `opencode` | V2 | `opencode.json` + `cli.json` (TUI) | [opencode.md](./opencode.md) |
