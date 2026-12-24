@@ -891,6 +891,15 @@ const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|cod
 function stripSameAgentPrefix(rawModel) {
   return String(rawModel || '').trim().replace(/^(?:codex(?:-cli)?):/i, '');
 }
+function splitConfiguredModelEffort(rawModel) {
+  const raw = stripSameAgentPrefix(rawModel);
+  const m = raw.match(/^(.*?)(?:[:\#])(low|medium|high|xhigh|max)$/i);
+  return m ? { model: m[1], effort: m[2].toLowerCase() } : { model: raw, effort: '' };
+}
+function isInheritWithEffort(rawModel) {
+  const spec = splitConfiguredModelEffort(rawModel);
+  return spec.model.toLowerCase() === 'inherit' && Boolean(spec.effort);
+}
 function hasExplicitNonCliBackends(config) {
   if (!Array.isArray(config?.backends)) return false;
   return config.backends.some((b) => {
@@ -901,7 +910,7 @@ function hasExplicitNonCliBackends(config) {
 function configRequiresCliReview(models, config = null) {
   if (hasExplicitNonCliBackends(config)) return true;
   const list = Array.isArray(models) ? models : [];
-  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefix(m)));
+  return list.some((m) => isInheritWithEffort(m) || CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefix(m)));
 }
 
 function analyzeTurn(steps, config = DEFAULT_CONFIG) {

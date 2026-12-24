@@ -66,6 +66,10 @@ function getConfigPath() {
   return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'review-gate.json');
 }
 
+function isInheritWithEffortOpenCode(rawModel) {
+  const val = String(rawModel || '').trim().replace(/^opencode:/i, '');
+  return /^inherit[:\#](?:low|medium|high|xhigh|max)$/i.test(val);
+}
 function isValidConfiguredModel(rawModel) {
   const val = String(rawModel || '').trim();
   if (!val) return false;
@@ -2035,6 +2039,14 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         continue;
       }
 
+      if (isInheritWithEffortOpenCode(rawCandidateModel)) {
+        const detail = `Model "${activeModel}": effort is not supported for inherit on OpenCode CLI`;
+        res = { status: 1, stdout: '', stderr: detail, parsedText: '', parsedError: detail, error: null, timedOut: false, stalled: false };
+        failed = true;
+        emptyOutput = true;
+        if (!quiet) process.stderr.write(`[Review Gate] ${detail}\n`);
+        continue;
+      }
       if (spec.isCrossAgent) {
         res = { status: 1, stdout: '', stderr: '', parsedText: '', parsedError: `Cross-agent model ${activeModel} cannot run via CLI backend`, error: null, timedOut: false, stalled: false };
         failed = true;

@@ -334,6 +334,30 @@ test('codex review-gate blocks unreviewed apply_patch, respects stop_hook_active
 
   fs.appendFileSync(transcript, `\n${JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', arguments: JSON.stringify({ agent_type: 'explorer' }) } })}`);
   assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: transcript }, missingCfg, CODEX_HOOK), {});
+
+  const inheritHighCfg = path.join(dir, 'codex-inherit-high.json');
+  fs.writeFileSync(inheritHighCfg, JSON.stringify({ enabled: true, models: ['codex:inherit:high'] }));
+  const inheritHighSubagent = path.join(dir, 'codex-inherit-high-subagent.jsonl');
+  fs.writeFileSync(inheritHighSubagent, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/eff.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'spawn_agent', arguments: JSON.stringify({ agent_type: 'explorer', model: 'inherit' }) } })
+  ].join('\n'));
+  assert.equal(runHook({ stop_hook_active: false, transcript_path: inheritHighSubagent }, inheritHighCfg, CODEX_HOOK).decision, 'block', 'codex:inherit:high must require CLI, not accept a plain inherit subagent');
+  const inheritHighCli = path.join(dir, 'codex-inherit-high-cli.jsonl');
+  fs.writeFileSync(inheritHighCli, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/eff.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['node', 'C:/mock/review-gate.mjs', '--run', '--model', 'codex:inherit:high'] }) } })
+  ].join('\n'));
+  assert.deepEqual(runHook({ stop_hook_active: false, transcript_path: inheritHighCli }, inheritHighCfg, CODEX_HOOK), {});
+  const inheritHighWrongCli = path.join(dir, 'codex-inherit-high-wrong-cli.jsonl');
+  fs.writeFileSync(inheritHighWrongCli, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/eff.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', name: 'shell', arguments: JSON.stringify({ command: ['node', 'C:/mock/review-gate.mjs', '--run', '--model', 'claude-opus-5'] }) } })
+  ].join('\n'));
+  assert.equal(runHook({ stop_hook_active: false, transcript_path: inheritHighWrongCli }, inheritHighCfg, CODEX_HOOK).decision, 'block', 'codex:inherit:high must not accept an unrelated CLI model');
 });
 
 test('opencode review-gate plugin triggers synthetic review on idle after unreviewed edits', async () => {
@@ -1882,6 +1906,35 @@ test('omp review-gate routes explicit ACP/Orca backends through the CLI runner a
   }
 });
 
+test('omp review-gate routes inherit+effort through CLI runner', async () => {
+  const dir = makeTempDir();
+  const cfgPath = path.join(dir, 'omp-inherit-high.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['omp:inherit:high'] }));
+  const prevCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+  const prevPkt = process.env.REVIEW_GATE_PACKET_DIR;
+  process.env.OMP_REVIEW_GATE_CONFIG = cfgPath;
+  process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'packets');
+  try {
+    const { default: register } = await import(`${pathToFileURL(OMP_HOOK).href}?t=${Date.now()}-inherit-high`);
+    const handlers = {};
+    const followUps = [];
+    register({
+      on: (ev, fn) => { handlers[ev] = fn; },
+      sendUserMessage: (content, opts) => { followUps.push({ content, opts }); }
+    });
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/inherit-high.js' } }, { agent: { name: 'default' } });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+    assert.ok(followUps[0].content.includes('review-gate-run.mjs'), followUps[0].content);
+    assert.ok(followUps[0].content.includes('--run'), followUps[0].content);
+  } finally {
+    if (prevCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+    else process.env.OMP_REVIEW_GATE_CONFIG = prevCfg;
+    if (prevPkt === undefined) delete process.env.REVIEW_GATE_PACKET_DIR;
+    else process.env.REVIEW_GATE_PACKET_DIR = prevPkt;
+  }
+});
+
 test('omp review-gate CLI verification accepts prefixed canonical model config', async () => {
   const dir = makeTempDir();
   const cfgPath = path.join(dir, 'omp-prefixed.json');
@@ -2849,6 +2902,15 @@ test('opencode plugin & runner handle object agent, model match, CLI clear, erro
     await toolHooks['execute.after']({ status: 'completed', tool: 'bash', sessionID: 'scli-prefixed-bad', input: { command: 'node ~/.config/opencode/hooks/review-gate-run.mjs --run --model other/model#high' } });
     await sessionHooks['experimental.idle']({ sessionID: 'scli-prefixed-bad', background: [] });
     assert.equal(syntheticCalls.length, 8);
+    fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['opencode:inherit:high'] }));
+    await toolHooks['execute.after']({ status: 'completed', tool: 'edit', sessionID: 's-inherit-high', input: { filePath: 'a.js' } });
+    await sessionHooks['experimental.idle']({ sessionID: 's-inherit-high', background: [] });
+    assert.equal(syntheticCalls.length, 9);
+    assert.ok(syntheticCalls[8].text.includes('review-gate-run.mjs'), syntheticCalls[8].text);
+    await toolHooks['execute.after']({ status: 'completed', tool: 'edit', sessionID: 's-inherit-high-wrong', input: { filePath: 'a.js' } });
+    await toolHooks['execute.after']({ status: 'completed', tool: 'bash', sessionID: 's-inherit-high-wrong', input: { command: 'node ~/.config/opencode/hooks/review-gate-run.mjs --run --model anthropic/claude-sonnet-4' } });
+    await sessionHooks['experimental.idle']({ sessionID: 's-inherit-high-wrong', background: [] });
+    assert.equal(syntheticCalls.length, 10);
     fs.writeFileSync(cfgPath, originalCfg);
   } finally {
     if (prevCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
@@ -2908,6 +2970,21 @@ test('opencode plugin & runner handle object agent, model match, CLI clear, erro
   assert.equal(errRes.status, 1);
   assert.equal(errRes.stdout.trim(), '');
   assert.ok(errRes.stderr.includes('stream error payload'));
+
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['opencode:inherit:high'] }));
+  const unsupportedRes = spawnSync(process.execPath, [OPENCODE_RUNNER, '--run', '--cwd', repoDir, '--files', 'oc.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { OPENCODE_REVIEW_GATE_CONFIG: cfgPath, REVIEW_GATE_OPENCODE_BIN: shim })
+  });
+  assert.equal(unsupportedRes.status, 1);
+  assert.match(unsupportedRes.stderr, /effort is not supported for inherit on OpenCode CLI/);
+
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['opencode:inherit:high'], backends: ['acp'] }));
+  const unsupportedAcpDry = spawnSync(process.execPath, [OPENCODE_RUNNER, '--run', '--dry-run', '--cwd', repoDir, '--files', 'oc.js'], {
+    encoding: 'utf8',
+    env: isolatedRunEnv(dir, { OPENCODE_REVIEW_GATE_CONFIG: cfgPath, REVIEW_GATE_OPENCODE_BIN: shim })
+  });
+  assert.equal(unsupportedAcpDry.status, 0, unsupportedAcpDry.stderr);
 });
 
 test('Hướng A+C: review-prompt.md, multi-turn extractUserContext, --packet lifecycle, --task-file, and Poka-Yoke guards across all 4 CLI hooks', async () => {
@@ -5545,6 +5622,14 @@ test('review-gate CLI runners pass native model/effort arguments for canonical a
   assert.notEqual(agyLegacyModelIdx, -1, JSON.stringify(agyLegacyArgs));
   assert.equal(agyLegacyArgs[agyLegacyModelIdx + 1], 'gemini-4-neon-high');
 
+  const agyInheritArgs = runRunner('agy-inherit-args', HOOK, { enabled: true, models: ['antigravity:inherit-high'] }, 'REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_AGY_BIN: shim, MOCK_KIND: 'agy'
+  });
+  assert.equal(agyInheritArgs.includes('--model'), false, `antigravity:inherit-high must not pass --model: ${JSON.stringify(agyInheritArgs)}`);
+  const agyInheritEffortIdx = agyInheritArgs.indexOf('--effort');
+  assert.notEqual(agyInheritEffortIdx, -1, `antigravity:inherit-high must pass --effort: ${JSON.stringify(agyInheritArgs)}`);
+  assert.equal(agyInheritArgs[agyInheritEffortIdx + 1], 'high');
+
   const ompWorkerArgs = runRunner('omp-worker-args', OMP_RUNNER, { enabled: true, models: ['omp:custom/claude-opus-5:high'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
     REVIEW_GATE_WORKER: '1', REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
   });
@@ -5568,6 +5653,12 @@ test('review-gate CLI runners pass native model/effort arguments for canonical a
     REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
   }, ['--model', 'omp:inherit']);
   assert.equal(ompInheritExplicitArgs.includes('--model'), false, `explicit omp:inherit must not pass --model: ${JSON.stringify(ompInheritExplicitArgs)}`);
+
+  const ompInheritHighArgs = runRunner('omp-inherit-high-args', OMP_RUNNER, { enabled: true, models: ['omp:inherit:high'], backends: ['cli'] }, 'OMP_REVIEW_GATE_CONFIG', {
+    REVIEW_GATE_OMP_BIN: shim, MOCK_KIND: 'omp'
+  });
+  assert.equal(ompInheritHighArgs.includes('--model'), false, `omp:inherit:high must not pass --model: ${JSON.stringify(ompInheritHighArgs)}`);
+  assert.ok(ompInheritHighArgs.includes('--thinking=high'), `omp:inherit:high must pass --thinking=high: ${JSON.stringify(ompInheritHighArgs)}`);
 
   const agyWorkerArgs = runRunner('agy-worker-args', HOOK, { enabled: true, models: ['antigravity:gemini-helium:high'] }, 'REVIEW_GATE_CONFIG', {
     REVIEW_GATE_WORKER: '1', REVIEW_GATE_AGY_BIN: shim, MOCK_KIND: 'agy'

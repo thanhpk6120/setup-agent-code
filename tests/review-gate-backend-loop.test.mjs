@@ -135,6 +135,29 @@ test('all embedded hooks/runners try every model per backend before any backend 
   }
 });
 
+test('OpenCode inherit+effort is not rejected before non-CLI backend routing', () => {
+  const repo = makeRepo();
+  const c = { agent: 'opencode', runner: path.join(ROOT, 'templates', 'hooks', 'opencode', 'review-gate-run.mjs') };
+  const dir = fs.mkdtempSync(path.join(TMP_ROOT, `${c.agent}-inherit-effort-`));
+  const runner = prepareHookHarness(c.agent, c.runner);
+  fs.writeFileSync(path.join(dir, 'review-gate.json'), JSON.stringify({
+    enabled: true,
+    models: ['opencode:inherit:high'],
+    backends: ['acp'],
+    allowUnenforcedOrca: true,
+    sessionReuse: { enabled: true, maxRounds: 20, idleTimeoutMinutes: 20 }
+  }), 'utf8');
+  const env = baseEnv(dir, repo, {
+    OPENCODE_REVIEW_GATE_CONFIG: path.join(dir, 'review-gate.json'),
+    BACKEND_BEHAVIOR: '{}'
+  });
+  const res = spawnSync(process.execPath, [runner, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {
+    encoding: 'utf8', timeout: 30_000, env
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /OK — no issues/);
+});
+
 test('backend launch/method failure falls back to the next backend and restarts from model 0', () => {
   const repo = makeRepo();
   const cases = [

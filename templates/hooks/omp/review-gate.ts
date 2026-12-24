@@ -620,12 +620,17 @@ function getConfigModelsOmp(config: ReviewGateConfig): string[] {
   return config.model ? [config.model] : [DEFAULT_CONFIG.model];
 }
 
+function isInheritWithEffortOmp(rawModel: string): boolean {
+  const raw = stripSameAgentPrefixOmp(rawModel);
+  const { model, effort } = splitModelEffort(raw, { allowDash: false, allowHash: true });
+  return model.toLowerCase() === 'inherit' && Boolean(effort);
+}
 function configRequiresCliReview(config: ReviewGateConfig): boolean {
   if (Array.isArray(config.backends) && config.backends.some((b) => {
     const v = String(b || '').trim().toLowerCase();
     return v === 'acp' || v === 'orca';
   })) return true;
-  return getConfigModelsOmp(config).some((m) => CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefixOmp(m)));
+  return getConfigModelsOmp(config).some((m) => isInheritWithEffortOmp(m) || CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefixOmp(m)));
 }
 
 function getCliRunnerPath(): string {

@@ -78,6 +78,7 @@ test('backend failure classifier separates backend launch/method errors from mod
   assert.equal(backends.classifyBackendFailure({ timeoutReason: 'ACP request timeout after 30000ms: session/new' }).level, 'backend');
   assert.equal(backends.classifyBackendFailure({ attempts: [{ backend: 'orca', reason: 'Orca runtime is not ready' }] }).level, 'backend');
   assert.equal(backends.classifyBackendFailure({ attempts: [{ backend: 'orca', reason: 'Failed to write spec file: EPERM' }] }).level, 'backend');
+  assert.equal(backends.classifyBackendFailure({ attempts: [{ backend: 'orca', reason: 'Orca cannot apply effort for target opencode without an explicit model' }] }).level, 'backend');
 
   assert.equal(backends.classifyBackendFailure({ rateLimited: true, rateLimitReason: 'HTTP 429 RESOURCE_EXHAUSTED' }).level, 'model');
   assert.equal(backends.classifyBackendFailure({ stalled: true, timeoutReason: 'ACP stalled (no activity for 60000ms)' }).level, 'model');

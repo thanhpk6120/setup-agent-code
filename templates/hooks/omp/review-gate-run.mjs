@@ -1629,8 +1629,7 @@ async function runCliReview(opts) {
         if (!quiet) process.stderr.write(`[Review Gate] Model ${activeModel} skipped on CLI backend (cross-agent)\n`);
         continue;
       }
-      const sameAgentModel = stripSameAgentPrefixOmpRunner(activeModel);
-      const cliModel = spec.isCrossAgent ? '' : String(spec.model || (sameAgentModel.toLowerCase() === 'inherit' ? '' : sameAgentModel)).trim();
+      const cliModel = spec.isCrossAgent ? '' : String(spec.model || '').trim();
       const ompArgs = [
         '-p', '--mode', 'json',
         '--no-tools', '--tools', 'read,grep,glob',
@@ -1640,6 +1639,8 @@ async function runCliReview(opts) {
       if (effSessionPersistence === 'none' && !warmReuseEnabled) ompArgs.push('--no-session');
       ompArgs.push('--cwd', effectiveCwd);
       if (cliModel && cliModel.toLowerCase() !== 'inherit') ompArgs.push('--model', cliModel);
+      // Verified against `omp --help`: --thinking=<value> accepts off/minimal/low/medium/high/xhigh/max/persistent/auto.
+      else if (!cliModel && spec.effort) ompArgs.push(`--thinking=${spec.effort}`);
       const warmKey = accel.buildWarmSessionKey({ cwd: effectiveCwd, parentSessionId, model: activeModel, effort: spec.effort || '', agentName: agentName || 'advisor-readonly' });
       const warmEntry = warmReuseEnabled ? accel.getWarmSession('omp', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
       const warmResumeId = String(warmEntry?.sessionId || '');

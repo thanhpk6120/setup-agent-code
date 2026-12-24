@@ -3792,9 +3792,11 @@ async function runCliReview(opts) {
           for (const d of addDirs) agyArgs.push('--add-dir', d);
           if (agentName) agyArgs.push('--agent', agentName);
           if (convId) agyArgs.push('--conversation', convId);
-          const cliModel = stripSameAgentPrefix(spec.model || activeModel);
+          const cliModel = spec.model ? stripSameAgentPrefix(spec.model) : '';
           if (cliModel && cliModel.toLowerCase() !== 'inherit' && !SUBAGENT_TIERS.has(cliModel.toLowerCase())) {
             agyArgs.push('--model', cliModel);
+          } else if (!cliModel && spec.effort) {
+            agyArgs.push('--effort', spec.effort);
           }
           agyArgs.push(
             '--disable-slash-commands',

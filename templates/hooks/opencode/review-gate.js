@@ -97,7 +97,9 @@ function getConfigModels(config) {
 function stripSameAgentPrefix(rawModel) {
   return String(rawModel || '').trim().replace(/^opencode:/i, '');
 }
-
+function isInheritWithEffortOpenCode(rawModel) {
+  return /^inherit[:\#](?:low|medium|high|xhigh|max)$/i.test(stripSameAgentPrefix(rawModel));
+}
 function getAllowedModelKeys(config) {
   const list = getConfigModels(config);
   if (list.some((m) => stripSameAgentPrefix(m).toLowerCase() === 'inherit')) return null;
@@ -504,7 +506,7 @@ function configRequiresCliReview(config) {
     return v === 'acp' || v === 'orca';
   })) return true;
   const list = Array.isArray(config?.models) && config.models.length > 0 ? config.models : (config?.model ? [config.model] : []);
-  return list.some((m) => CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefix(m)));
+  return list.some((m) => isInheritWithEffortOpenCode(m) || CROSS_AGENT_PREFIX_RE.test(stripSameAgentPrefix(m)));
 }
 
 const RATE_LIMIT_429_RE = /(?:\b(?:[a-z0-9_]*error|http(?:\/[\d.]+)?(?:[ \t_-]?(?:status|code))?|(?:http[ \t_-]?)?status(?:[ \t_-]?code)?|(?:err(?:or)?[ \t_-]?)?code|err|returned|response|failed(?:[ \t]+with)?)\b(?:\\?["'])?[ \t]*(?:[:=#][ \t]*)?(?:[\(\[][ \t]*)?(?:\\?["'])?429\b|\b429[\]\)]?[ \t]*(?:[:\-][ \t]*)?(?:[\(\[][ \t]*)?(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|error)\b|(?:^|[\r\n])[ \t]*\[?429\]?(?:[ \t]*(?:$|[\r\n])|[ \t]*[:\-][ \t]*(?!\d)|[ \t]*\{)|\\?["']429[ \t]*\{|\b429\b[^\r\n]{0,80}\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|(?:insufficient[ \t_-]?)?quota(?:[a-z0-9_-]*)|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b|\b(?:too many requests|resource[ \t_-]?exhausted|rate[ \t_-]?limit(?:[a-z0-9_-]*)|insufficient[ \t_-]?quota|quota[ \t_-]?exceeded|exceeded\b[^\r\n]{0,40}\b(?:quota|rate[ \t_-]?limit))\b[^\r\n]{0,40}(?:\([ \t]*429[ \t]*\)|\[[ \t]*429[ \t]*\])|\btoo many requests\b)/i;

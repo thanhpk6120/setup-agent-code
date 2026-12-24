@@ -242,6 +242,34 @@ test('parseAgentModelSpec parses same-agent, cross-agent, aliases, and efforts',
   assert.equal(inh.model, '');
   assert.equal(inh.effort, '');
 
+  const inhHigh = parseAgentModelSpec('inherit-high', 'claude');
+  assert.equal(inhHigh.targetAgent, 'claude');
+  assert.equal(inhHigh.model, '');
+  assert.equal(inhHigh.baseModel, '');
+  assert.equal(inhHigh.effort, 'high');
+  assert.equal(inhHigh.isCrossAgent, false);
+
+  const crossInhHigh = parseAgentModelSpec('claude:inherit:high', 'omp');
+  assert.equal(crossInhHigh.targetAgent, 'claude');
+  assert.equal(crossInhHigh.model, '');
+  assert.equal(crossInhHigh.baseModel, '');
+  assert.equal(crossInhHigh.effort, 'high');
+  assert.equal(crossInhHigh.isCrossAgent, true);
+
+  const ocInhHigh = parseAgentModelSpec('opencode:inherit:high', 'opencode');
+  assert.equal(ocInhHigh.targetAgent, 'opencode');
+  assert.equal(ocInhHigh.model, '');
+  assert.equal(ocInhHigh.baseModel, '');
+  assert.equal(ocInhHigh.effort, 'high');
+  assert.equal(ocInhHigh.isCrossAgent, false);
+
+  const ocInhHash = parseAgentModelSpec('inherit#high', 'opencode');
+  assert.equal(ocInhHash.targetAgent, 'opencode');
+  assert.equal(ocInhHash.model, '');
+  assert.equal(ocInhHash.baseModel, '');
+  assert.equal(ocInhHash.effort, 'high');
+  assert.equal(ocInhHash.isCrossAgent, false);
+
   const codex = parseAgentModelSpec('codex:claude-opus-5-high', 'codex');
   assert.equal(codex.targetAgent, 'codex');
   assert.equal(codex.isCrossAgent, false);
@@ -830,6 +858,41 @@ test('claude and antigravity review-gate --run succeed via ACP broker without Re
     assert.equal(JSON.parse(codexStop.stdout.trim()).decision, 'block');
   } finally {
     await broker.stop();
+  }
+});
+
+test('runViaOrca rejects inherit effort for targets without Orca effort support and forwards supported effort', async () => {
+  const tmpDir = mkTestDir('rg-orca-effort-');
+  const prevSessions = process.env.REVIEW_GATE_ORCA_SESSIONS;
+  process.env.REVIEW_GATE_ORCA_SESSIONS = path.join(tmpDir, 'orca-sessions.json');
+  const calls = [];
+  const execOrcaFn = (args) => {
+    calls.push(args);
+    if (args[1] === 'worker-start') return { status: 1, stdout: '', stderr: 'worker-start-stub' };
+    return { status: 1, stdout: '', stderr: 'unexpected' };
+  };
+  try {
+    const blocked = await runViaOrca({
+      targetAgent: 'opencode', model: '', effort: 'high', cwd: tmpDir, parentSessionId: 'orca-eff-blocked',
+      prompt: 'review', checkReady: false, allowUnenforcedOrca: true, execOrcaFn, timeoutMs: 5_000
+    });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.fallbackReason, /cannot apply effort.*opencode/i);
+    assert.equal(calls.length, 0, 'unsupported Orca effort must fail before worker-start');
+
+    const supported = await runViaOrca({
+      targetAgent: 'claude', model: '', effort: 'high', cwd: tmpDir, parentSessionId: 'orca-eff-claude',
+      prompt: 'review', checkReady: false, allowUnenforcedOrca: true, execOrcaFn, timeoutMs: 5_000
+    });
+    assert.equal(supported.ok, false);
+    const start = calls.find((a) => a[1] === 'worker-start');
+    assert.ok(start, JSON.stringify(calls));
+    const effIdx = start.indexOf('--effort');
+    assert.notEqual(effIdx, -1, JSON.stringify(start));
+    assert.equal(start[effIdx + 1], 'high');
+  } finally {
+    if (prevSessions === undefined) delete process.env.REVIEW_GATE_ORCA_SESSIONS;
+    else process.env.REVIEW_GATE_ORCA_SESSIONS = prevSessions;
   }
 });
 

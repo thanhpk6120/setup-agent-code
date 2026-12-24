@@ -130,7 +130,7 @@ export function parseAgentModelSpec(rawSpec, defaultAgent = 'claude') {
       targetAgent,
       model: '',
       baseModel: '',
-      effort: '',
+      effort,
       isCrossAgent
     };
   }
@@ -910,6 +910,9 @@ export async function runViaOrca(opts) {
   if (effort && !EFFORT_SUFFIXES.has(effort.toLowerCase())) {
     return { ok: false, backend: 'orca', fallbackReason: `Invalid effort value rejected for Orca: "${effort.slice(0, 32)}"` };
   }
+  if (effort && !model && !['claude', 'codex', 'omp', 'antigravity'].includes(targetAgent)) {
+    return { ok: false, backend: 'orca', fallbackReason: `Orca cannot apply effort for target ${targetAgent} without an explicit model` };
+  }
   const reuseCfg = opts.sessionReuse || DEFAULT_SESSION_REUSE;
   const effectiveReuse = Boolean(reuseCfg.enabled !== false);
   const effectiveParent = resolveWarmParentId(opts.parentSessionId, cwd);
@@ -1297,7 +1300,7 @@ function isRateLimitQuotaError(reason) {
 
 const ACP_TIMEOUT_OR_STALL_RE = /ACP stalled|ACP request timeout[^:]*:\s*session\/prompt|Broker HTTP timeout|ACP timeout budget exhausted/i;
 
-const BACKEND_LEVEL_FAILURE_RE = /(?:No ACP binary found|Failed to start local ACP broker|ACP broker unavailable|Failed to start .*broker|ACP process exited|method not found|Method not found|not allowed in read-only review broker|unsupported (?:Orca )?target agent|Orca runtime is not ready|Failed to write spec file|Orca worker-start (?:failed|did not return dispatchId)|Invalid effort value rejected|ACP request timeout[^:]*:\s*(?:initialize|session\/new)|ENOENT|EACCES|not installed|cannot launch|could not launch|spawn .*failed)/i;
+const BACKEND_LEVEL_FAILURE_RE = /(?:No ACP binary found|Failed to start local ACP broker|ACP broker unavailable|Failed to start .*broker|ACP process exited|method not found|Method not found|not allowed in read-only review broker|unsupported (?:Orca )?target agent|Orca runtime is not ready|Failed to write spec file|Orca worker-start (?:failed|did not return dispatchId)|Orca cannot apply effort|Invalid effort value rejected|ACP request timeout[^:]*:\s*(?:initialize|session\/new)|ENOENT|EACCES|not installed|cannot launch|could not launch|spawn .*failed)/i;
 
 export function classifyBackendFailure(outcomeOrReason) {
   const outcome = outcomeOrReason && typeof outcomeOrReason === 'object' ? outcomeOrReason : { fallbackReason: outcomeOrReason };

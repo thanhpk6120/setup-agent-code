@@ -55,7 +55,7 @@ Cấu hình mặc định:
 | Trường | Kiểu | Mặc định | Ý nghĩa |
 |---|---|---|---|
 | `enabled` | `boolean` | `true` | Bật/tắt toàn bộ Stop-hook `review-gate`. |
-| `models` | `string[]` | `["inherit"]` | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Cú pháp chung cho **mọi agent**: `inherit` hoặc `<agent>:<model>[:<effort>]` với `effort` ∈ `low/medium/high/xhigh/max`; bỏ prefix `<agent>:` thì mặc định dùng agent hiện tại. `parseAgentModelSpec` (`review-gate-backends.mjs`) chuẩn hóa sang dạng native của agent đích: Claude `--model <model> --effort <effort>`, OMP `<provider>/<model>:<effort>`, Antigravity `<model>-<effort>`, OpenCode `<provider>/<model>#<effort>`, Codex `--model <model> -c model_reasoning_effort="<effort>"`. Vẫn nhận dạng cũ (`claude-opus-5-high`, `gemini-4-neon-high`, `anthropic/claude-sonnet-4#high`). Khi model đầu gặp lỗi HTTP `429` (rate-limit/quota), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp (các lỗi khác vẫn fallback trong lượt chạy hiện tại nhưng không khóa cooldown). |
+| `models` | `string[]` | `["inherit"]` | Danh sách model ưu tiên theo thứ tự. Tương thích ngược với `model` cũ. Cú pháp chung cho **mọi agent**: `inherit` hoặc `<agent>:<model>[:<effort>]` với `effort` ∈ `low/medium/high/xhigh/max`; bỏ prefix `<agent>:` thì mặc định dùng agent hiện tại. `parseAgentModelSpec` (`review-gate-backends.mjs`) chuẩn hóa sang dạng native của agent đích: Claude `--model <model> --effort <effort>`, OMP `<provider>/<model>:<effort>`, Antigravity `<model>-<effort>`, OpenCode `<provider>/<model>#<effort>`, Codex `--model <model> -c model_reasoning_effort="<effort>"`. Effort cho `inherit` được thực thi trên CLI có tham số effort: Claude (`inherit:high` / `inherit-high` → `--effort`), Antigravity (`inherit:high` / `inherit-high` → `--effort`), OMP (`inherit:high` → `--thinking=high`), Codex (`codex:inherit:high` → `-c model_reasoning_effort`); OpenCode/DSH CLI chỉ hỗ trợ `inherit` không kèm effort; ACP nhận effort qua trường riêng, còn Orca nhận effort cho Claude/Codex/OMP/Antigravity và fail-closed (fallback CLI) với OpenCode/DSH khi không có model tường minh. Dạng `inherit-<effort>` chỉ được nhận cho Claude/Antigravity; các agent khác dùng `inherit` hoặc `inherit:<effort>` nếu CLI tương ứng hỗ trợ. Vẫn nhận dạng cũ (`claude-opus-5-high`, `gemini-4-neon-high`, `anthropic/claude-sonnet-4#high`). Khi model đầu gặp lỗi HTTP `429` (rate-limit/quota), nó bị khóa `cooldownMinutes` và tự fallback sang model kế tiếp (các lỗi khác vẫn fallback trong lượt chạy hiện tại nhưng không khóa cooldown). |
 | `cooldownMinutes` | `number` | `30` | Thời gian khóa model khi gặp lỗi `429` (phút). Đặt `0` để tắt cooldown. |
 | `mcp.mode` | `"readonly" \| "off"` | `"readonly"` | Cho phép gọi MCP tool chỉ đọc (`gitnexus`, `context7`, `memorix` search/detail, Atlassian get/search...) trong chế độ `advisor-readonly`, đồng thời chặn cứng MCP ghi/sửa/xóa. |
 | `mcp.allowServers` | `string[]` | `[]` | Danh sách trắng tên MCP server được phép (rỗng = mọi server trừ `denyServers`). |
@@ -156,7 +156,7 @@ Review Gate hỗ trợ định tuyến chéo agent (vd **Claude Code** gọi **A
   3. **`cli` (fallback cuối):** Quay về CLI runner gốc của chính host agent (bỏ qua nếu model là cross-agent `<otherAgent>:...`).
 
 ### Cú pháp model chung (`<agent>:<model>[:<effort>]`)
-Trong trường `models` của `review-gate.json` (mọi agent), dùng cùng một dạng: `inherit` hoặc `<agent>:<model>[:<effort>]`. Prefix agent có thể bỏ qua (mặc định là agent hiện tại); dùng prefix khi muốn review chéo agent:
+Trong trường `models` của `review-gate.json` (mọi agent), dùng cùng một dạng: `inherit` hoặc `<agent>:<model>[:<effort>]`. Prefix agent có thể bỏ qua (mặc định là agent hiện tại); dùng prefix khi muốn review chéo agent. Lưu ý: `inherit` kèm effort được hỗ trợ trên Claude, Antigravity, OMP, Codex CLI (và ACP/Orca cho các target tương ứng); OpenCode/DSH CLI chỉ hỗ trợ `inherit` không kèm effort, còn `inherit-<effort>` chỉ dành cho Claude/Antigravity:
 - `claude:claude-opus-5:high`
 - `antigravity:gemini-helium:high`
 - `antigravity:byom/claude-opus-5:high`
@@ -167,6 +167,7 @@ Trong trường `models` của `review-gate.json` (mọi agent), dùng cùng m�
 Cùng-agent có thể bỏ prefix: `custom/claude-opus-5:high` (OMP), `claude-opus-5:high` (Claude). Dạng native cũ `claude-opus-5-high`, `gemini-4-neon-high`, `anthropic/claude-sonnet-4#high` vẫn được chấp nhận.
 
 > Các model cross-agent dùng `SAFE_MODEL_RE` hỗ trợ đầy đủ ký tự `.`, `_`, `:`, `/`, `[`, `]`, `#`, `-`.
+> OMP CLI dùng `--thinking=<level>` (đã đối chiếu `omp --help`: `off/minimal/low/medium/high/xhigh/max/persistent/auto`) cho `inherit:<effort>`.
 
 ### Trường cấu hình mới trong `review-gate.json`
 
