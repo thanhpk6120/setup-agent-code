@@ -46,17 +46,21 @@ test('watchdog kills a stalled review, writes diagnostics, and resets on activit
       pid: 4321,
       model: 'm1',
       backend: 'cli',
-      stallTimeoutMs: 60,
-      timeoutMs: 5000,
+      // Generous windows: timers drift under parallel full-suite load
+      stallTimeoutMs: 500,
+      timeoutMs: 6000,
       quiet: true,
       kill: () => { killed += 1; }
     });
-    await new Promise((r) => setTimeout(r, 25));
-    wd.touch('progress');
-    await new Promise((r) => setTimeout(r, 35));
-    assert.equal(killed, 0, 'activity must reset the watchdog timer');
-    await new Promise((r) => setTimeout(r, 60));
-    assert.equal(killed, 1);
+    // Touch at 400ms, check at 650ms (past original 500ms deadline, before reset deadline 900ms),
+    // then check at 1150ms (past reset deadline). Sample inside timer callbacks so a starved
+    // event loop cannot let the watchdog run before an awaited assertion continuation.
+    await new Promise((r) => setTimeout(() => { wd.touch('progress'); r(); }, 400));
+    let killedAtCheck = -1;
+    await new Promise((r) => setTimeout(() => { killedAtCheck = killed; r(); }, 250));
+    assert.equal(killedAtCheck, 0, 'activity must reset the watchdog timer');
+    await new Promise((r) => setTimeout(() => { killedAtCheck = killed; r(); }, 500));
+    assert.equal(killedAtCheck, 1);
     assert.equal(wd.fired, true);
     const diag = JSON.parse(fs.readFileSync(file, 'utf8'));
     const evt = diag.events.at(-1);
