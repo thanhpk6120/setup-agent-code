@@ -964,7 +964,7 @@ test('Convergence/practicality rules and stall timeout detection work across all
     // 2. resolveStallTimeoutMs semantics
     delete process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
     assert.equal(resolveStallTimeoutMs(1_810_000), DEFAULT_STALL_TIMEOUT_MS);
-    assert.equal(resolveStallTimeoutMs(2000), 0, 'Short hard timeout must not race default stall timeout');
+    assert.equal(resolveStallTimeoutMs(2000), 1000, 'Short hard timeout must still keep a stall watchdog firing before the hard timeout');
     process.env.REVIEW_GATE_STALL_TIMEOUT_MS = '0';
     assert.equal(resolveStallTimeoutMs(1_810_000), 0);
     process.env.REVIEW_GATE_STALL_TIMEOUT_MS = '450';
@@ -3646,9 +3646,9 @@ test('Security and edge-case regressions for read-only MCP and ephemeral session
       assert.ok(m, `${path.basename(filePath)} must declare UNSAFE_CLI_ENV_NAMES string literal`);
       return new Set(m[1].split('|').filter(Boolean));
     };
-    for (const hookFile of [AGY_HOOK, CLAUDE_HOOK, CODEX_HOOK, OPENCODE_PLUGIN]) {
+    for (const hookFile of [AGY_HOOK, CLAUDE_HOOK, CODEX_HOOK, OPENCODE_PLUGIN, path.join(ROOT, 'templates', 'hooks', 'omp', 'review-gate.ts')]) {
       const unsafeSet = parseUnsafeEnvSet(hookFile);
-      for (const envName of ['REVIEW_GATE_MCP', 'REVIEW_GATE_SESSION_PERSISTENCE', 'REVIEW_GATE_ARCHIVE_SESSIONS', 'REVIEW_GATE_KEEP_SESSIONS']) {
+      for (const envName of ['REVIEW_GATE_MCP', 'REVIEW_GATE_SESSION_PERSISTENCE', 'REVIEW_GATE_ARCHIVE_SESSIONS', 'REVIEW_GATE_KEEP_SESSIONS', 'REVIEW_GATE_PROGRESS_STALL_MS', 'REVIEW_GATE_WARNING_THRESHOLD_PCT', 'REVIEW_GATE_SHARD_ATTEMPT_TIMEOUT_MS']) {
         assert.ok(unsafeSet.has(envName), `${path.basename(hookFile)} UNSAFE_CLI_ENV_NAMES must block ${envName}`);
       }
     }

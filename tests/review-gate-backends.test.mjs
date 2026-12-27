@@ -1626,6 +1626,7 @@ test('AcpStdioClient preserves quota/stderr detail on failure and enforces stall
 import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+let activePrompt = '';
 rl.on('line', (line) => {
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {
@@ -1636,8 +1637,28 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's-qs' } });
     return;
   }
+  if (msg.method === '$/ping') {
+    if (activePrompt === 'ALIVE_THINKING_THEN_OK') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+    }
+    return;
+  }
   if (msg.method === 'session/prompt') {
     const t = msg.params?.prompt?.[0]?.text || '';
+    activePrompt = t;
+    if (t === 'ALIVE_THINKING_THEN_OK') {
+      const timer = setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }, 700);
+      timer.unref?.();
+      return;
+    }
+    if (t === 'CHECK_ENV') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: process.env.CLAUDE_CODE_THINKING_DISPLAY || 'unset' } } } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     if (t === 'QUOTA_TEXT') {
       send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Error: RESOURCE_EXHAUSTED (code 429): quota exceeded' } } } });
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
@@ -1743,6 +1764,34 @@ rl.on('line', (line) => {
     c5.close();
   }
 
+  // 4b. Silent but responsive adapter (model thinking) is not killed; only an unresponsive adapter stalls.
+  const c7 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r = await c7.prompt({ text: 'ALIVE_THINKING_THEN_OK', cwd: tmpDir, timeoutMs: 5_000, stallTimeoutMs: 200 });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, 'OK — no issues');
+  } finally {
+    c7.close();
+  }
+
+  // 4c. ACP child receives thinking summaries so long thinking emits real progress events.
+  const savedThinkingDisplay = [];
+  for (const key of Object.keys(process.env)) {
+    if (key.toLowerCase() === 'claude_code_thinking_display') {
+      savedThinkingDisplay.push([key, process.env[key]]);
+      delete process.env[key];
+    }
+  }
+  const c8 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r = await c8.prompt({ text: 'CHECK_ENV', cwd: tmpDir, timeoutMs: 5_000 });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, 'summarized');
+  } finally {
+    c8.close();
+    for (const [key, value] of savedThinkingDisplay) process.env[key] = value;
+  }
+
   // 6. JSON-RPC error preserves msg.error.data and stderrTail
   const c6 = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
   try {
@@ -1755,7 +1804,7 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion 5, pre-messageStream, and pre-mcpExecuteReadonly brokers as outdated and current brokers as healthy', async () => {
+test('probeBrokerStatus marks protocolVersion < 8, pre-messageStream, pre-mcpExecuteReadonly, and pre-progressTrackerConfig brokers as outdated and current brokers as healthy', async () => {
   let payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1766,14 +1815,178 @@ test('probeBrokerStatus marks protocolVersion 5, pre-messageStream, and pre-mcpE
   try {
     const state = { port, token: 't' };
     assert.equal(await probeBrokerStatus(state), 'outdated');
-    payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
-    assert.equal(await probeBrokerStatus(state), 'outdated');
-    payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
-    assert.equal(await probeBrokerStatus(state), 'outdated');
     payload = { ok: true, protocolVersion: 6, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 8, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 8, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 8, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 7, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 8, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('runViaAcp forwards tracker budget config from opts.budgetCfg to broker /prompt body', async () => {
+  const tmpDir = mkTestDir('rg-acp-forward-');
+  const mockScript = path.join(tmpDir, 'noop.mjs');
+  fs.writeFileSync(mockScript, '// noop\n', 'utf8');
+  let captured = null;
+  const server = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (c) => { b += c; });
+    req.on('end', () => {
+      try { captured = JSON.parse(b); } catch { captured = null; }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, text: 'OK — no issues' }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const r = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      prompt: 'review',
+      customCommand: [process.execPath, mockScript],
+      brokerState: { port: server.address().port, token: 'tok' },
+      timeoutMs: 5_000,
+      stallTimeoutMs: 180_000,
+      budgetCfg: { ttftTimeoutMs: 30_000, toolGraceMs: 60_000, toolLoopRepeat: 3, toolLoopWindowMs: 45_000 }
+    });
+    assert.equal(r.ok, true);
+    assert.equal(captured.stallTimeoutMs, 180_000);
+    assert.equal(captured.progressStallMs, 180_000);
+    assert.equal(captured.ttftTimeoutMs, 30_000);
+    assert.equal(captured.toolGraceMs, 60_000);
+    assert.equal(captured.toolLoopRepeat, 3);
+    assert.equal(captured.toolLoopWindowMs, 45_000);
+
+    const prevGrace = process.env.REVIEW_GATE_TOOL_GRACE_MS;
+    const prevWindow = process.env.REVIEW_GATE_TOOL_LOOP_WINDOW_MS;
+    try {
+      process.env.REVIEW_GATE_TOOL_GRACE_MS = '12345';
+      process.env.REVIEW_GATE_TOOL_LOOP_WINDOW_MS = '23456';
+      captured = null;
+      const fromEnv = await runViaAcp({
+        targetAgent: 'antigravity',
+        cwd: tmpDir,
+        prompt: 'review',
+        customCommand: [process.execPath, mockScript],
+        brokerState: { port: server.address().port, token: 'tok' },
+        timeoutMs: 5_000,
+        stallTimeoutMs: 180_000
+      });
+      assert.equal(fromEnv.ok, true);
+      assert.equal(captured.toolGraceMs, 12_345);
+      assert.equal(captured.toolLoopWindowMs, 23_456);
+    } finally {
+      if (prevGrace === undefined) delete process.env.REVIEW_GATE_TOOL_GRACE_MS;
+      else process.env.REVIEW_GATE_TOOL_GRACE_MS = prevGrace;
+      if (prevWindow === undefined) delete process.env.REVIEW_GATE_TOOL_LOOP_WINDOW_MS;
+      else process.env.REVIEW_GATE_TOOL_LOOP_WINDOW_MS = prevWindow;
+    }
+
+    captured = null;
+    const disabled = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      prompt: 'review',
+      customCommand: [process.execPath, mockScript],
+      brokerState: { port: server.address().port, token: 'tok' },
+      timeoutMs: 5_000,
+      stallTimeoutMs: 180_000,
+      budgetCfg: { toolLoopRepeat: 0 }
+    });
+    assert.equal(disabled.ok, true);
+    assert.equal(captured.toolLoopDisabled, true);
+    assert.equal('toolLoopRepeat' in captured, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('ACP broker advertises protocol 8 + progressTrackerConfig and honors per-prompt tracker settings', async () => {
+  const tmpDir = mkTestDir('rg-acp-tracker-');
+  const statePath = path.join(tmpDir, 'broker.json');
+  const mockScript = path.join(tmpDir, 'mock-acp-tracker.mjs');
+  fs.writeFileSync(mockScript, `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') { send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } }); return; }
+  if (msg.method === 'session/new') { send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'tracker-s1' } }); return; }
+  if (msg.method === 'session/prompt') {
+    const t = msg.params?.prompt?.[0]?.text || '';
+    if (t === 'GRACE_STALL') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'tracker-s1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-g', title: 'read_file big.mjs', kind: 'read', rawInput: { file_path: 'big.mjs' } } } });
+      const timer = setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'tracker-s1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }, 1200);
+      timer.unref?.();
+      return;
+    }
+    if (t === 'LOOP_TEST') {
+      for (let i = 0; i < 2; i++) {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'tracker-s1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-' + i, title: 'read_file a.mjs', kind: 'read', rawInput: { file_path: 'a.mjs' } } } });
+      }
+      const timer = setTimeout(() => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'tracker-s1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK — no issues' } } } });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }, 1500);
+      timer.unref?.();
+      return;
+    }
+    if (t === 'TTFT_TEST') return;
+  }
+});
+`, 'utf8');
+  const broker = await startBrokerServer({ statePath, idleTimeoutMinutes: 5, port: 0, token: 'tracker-tok', forceReadOnly: true, allowCustomCommand: true });
+  try {
+    const health = await fetch(`http://127.0.0.1:${broker.state.port}/health`, { headers: { 'X-Broker-Token': broker.state.token } });
+    const healthData = await health.json();
+    assert.equal(healthData.protocolVersion, 8);
+    assert.equal(healthData.capabilities.progressTrackerConfig, true);
+
+    const base = {
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'tracker-sess',
+      customCommand: [process.execPath, mockScript],
+      brokerState: broker.state,
+      timeoutMs: 8_000,
+      sessionReuse: { enabled: false, maxRounds: 20, idleTimeoutMinutes: 5 }
+    };
+
+    const t0 = Date.now();
+    const graceRes = await runViaAcp({ ...base, prompt: 'GRACE_STALL', stallTimeoutMs: 1500, toolGraceMs: 100 });
+    assert.equal(graceRes.ok, false);
+    assert.match(graceRes.fallbackReason || '', /ACP stalled/i);
+    assert.ok(Date.now() - t0 < 2000, `toolGraceMs was not applied (elapsed ${Date.now() - t0}ms)`);
+
+    const t1 = Date.now();
+    const loopRes = await runViaAcp({ ...base, prompt: 'LOOP_TEST', stallTimeoutMs: 3_000, toolLoopRepeat: 2, toolLoopWindowMs: 60_000 });
+    assert.equal(loopRes.ok, false);
+    assert.match(loopRes.fallbackReason || '', /repeated_tool_loop/i);
+    assert.ok(Date.now() - t1 < 2500, `toolLoopRepeat was not applied (elapsed ${Date.now() - t1}ms)`);
+
+    const loopDisabledRes = await runViaAcp({ ...base, prompt: 'LOOP_TEST', stallTimeoutMs: 3_000, toolLoopRepeat: 0, toolLoopWindowMs: 60_000 });
+    assert.equal(loopDisabledRes.ok, true, 'toolLoopRepeat=0 must disable repeated_tool_loop');
+
+    const t2 = Date.now();
+    const ttftRes = await runViaAcp({ ...base, prompt: 'TTFT_TEST', stallTimeoutMs: 3_000, ttftTimeoutMs: 200 });
+    assert.equal(ttftRes.ok, false);
+    assert.match(ttftRes.fallbackReason || '', /no_first_progress/i);
+    assert.ok(Date.now() - t2 < 2500, `ttftTimeoutMs was not applied (elapsed ${Date.now() - t2}ms)`);
+  } finally {
+    await broker.stop();
   }
 });
 

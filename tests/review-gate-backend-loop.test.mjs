@@ -339,6 +339,7 @@ test('hard CLI timeouts write watchdog diagnostics for all 5 runners', () => {
       OPENCODE_REVIEW_GATE_CONFIG: cfgPath,
       [c.binEnv]: shim,
       REVIEW_GATE_TIMEOUT_MS: '700',
+      REVIEW_GATE_STALL_TIMEOUT_MS: '0',
       REVIEW_GATE_WATCHDOG_FILE: watchdogFile
     });
     const res = spawnSync(process.execPath, [runner, '--run', '--no-cache', '--cwd', repo, '--files', 'a.js'], {

@@ -12,7 +12,7 @@ Tài liệu này tổng hợp kinh nghiệm cấu hình từ cộng đồng (Red
 | `codex-cli` (`codex`) | OpenAI | Có | `0.172.0` | `~/.codex/config.toml` | `~/.codex/AGENTS.md` | [codex-cli.md](./codex-cli.md) |
 | `dsh` (`dsh`) | DeepSeek | Có | `0.3.0-rc.1` | `~/.dsh/profiles/web/cordis.patch.yml` | `~/.dsh/AGENTS.md` | [dsh.md](./dsh.md) |
 | `opencode` | Anomaly | Có | `v2.6.6` | `~/.config/opencode/opencode.json` | `~/.config/opencode/AGENTS.md` | [opencode.md](./opencode.md) |
-| `goose` | Block / AAIF | Có | `1.64.0` | `%APPDATA%/Block/goose/config/config.yaml` | `.goosehints` | [goose.md](./goose.md) |
+| `goose` | Block / AAIF | Không (doctor hiện báo thiếu binary/config) | — (lịch sử: `1.64.0`) | `%APPDATA%/Block/goose/config/config.yaml` | `.goosehints` | [goose.md](./goose.md) |
 | `roo-code` | Roo Code Inc | Chưa | — | VS Code globalStorage / `.roo/` | `.roorules` / `AGENTS.md` | [roo-code.md](./roo-code.md) |
 
 ## 2. Các nguyên tắc tinh chỉnh chung (Best Practices 2026)
@@ -48,7 +48,7 @@ Tài liệu này tổng hợp kinh nghiệm cấu hình từ cộng đồng (Red
 
 - **Validate & Unit test repo (`setup-agent-code`):**
   - `npm run validate` → `OK: 8 agents, 6 MCP servers, 4 prerequisites, 8 prompts, 19 options`
-  - `npm test` (toàn bộ trước khi thêm 2 test mới) → `323 tests, 321 pass, 0 fail, 2 skipped` (`~3m56s`)
+  - `npm test` (toàn bộ hiện tại) → `501 tests, 499 pass, 0 fail, 2 skipped` (2 ca opt-in env `SAC_TEST_LAUNCHERS=1`, `SAC_TEST_REAL_CLI=1`).
   - Test có mục tiêu sau bản vá (`tests/merge-safety.test.mjs` + `tests/engine.test.mjs`) → `80 tests, 78 pass, 0 fail, 2 skipped`; test tích hợp idempotent 2 lượt (`--test-name-pattern="unionArrayKeys and preserveDefaultKeys"`) → `1/1 pass` (`1.2s`).
 
 | Agent | Lệnh kiểm thử | Exit code | Kết quả |
@@ -59,7 +59,7 @@ Tài liệu này tổng hợp kinh nghiệm cấu hình từ cộng đồng (Red
 | `codex-cli` (`0.172.0`) | `codex --version` | `0` | Hoạt động bình thường |
 | `dsh` (`0.3.0-rc.1`) | `dsh --profile web --dump-config` | `0` | Merge Cordis sạch, không lỗi schema |
 | `opencode` (`v2.6.6`) | `opencode models`; `opencode reload`; `opencode debug config` | `0` | Config load OK; warming decode `240000`/`3600000` millis |
-| `goose` (`1.64.0`) | `goose --version`; kiểm tra `GOOSE_CACHE_TTL: "1h"` trong config | `0` | Nhận key hợp lệ (`5m`/`1h`); chưa chạy smoke test session |
+| `goose` (`1.64.0`, lịch sử — hiện chưa cài) | `goose --version`; kiểm tra `GOOSE_CACHE_TTL: "1h"` trong config | `0` | Kết quả lịch sử lúc còn cài: nhận key hợp lệ (`5m`/`1h`); chưa chạy smoke test session. Doctor hiện báo thiếu binary/config |
 | `roo-code` | — | — | Chưa cài (VS Code extension), bỏ qua |
 
 ## 5. Giữ ấm prompt cache cho phiên đang mở

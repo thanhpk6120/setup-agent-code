@@ -23,7 +23,17 @@ const MAX_FILE_BYTES = 120_000;
 const MAX_USER_REQUEST_CHARS = 16_000;
 const MAX_PROMPT_TEMPLATE_CHARS = 32_000;
 const MAX_FEEDBACK_CHARS = 12_000;
-const DEFAULT_TIMEOUT_SEC = 300;
+const DEFAULT_TIMEOUT_SEC = 1800;
+// Older DSH template shipped timeoutSec: 300 with no budget keys; only that
+// exact legacy shape is remapped to the 30-minute default in memory.
+const LEGACY_TEMPLATE_TIMEOUT_SEC = 300;
+const LEGACY_BUDGET_KEYS = [
+  'attemptTimeoutSec', 'shardAttemptTimeoutSec', 'progressStallSec', 'ttftSec',
+  'toolGraceSec', 'toolLoopRepeat', 'toolLoopWindowMs', 'warningThresholdPct',
+  'fallbackReserveRatio', 'fallbackReserveFloorMs', 'maxBatchesPerRun',
+  'maxPartialStopBlocks', 'partialCoverage'
+];
+let _legacyTimeoutWarned = false;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const MODULE_CANDIDATE_DIRS = [
   path.join(PLUGIN_DIR, '..', 'hooks'),
@@ -129,13 +139,23 @@ function loadConfig(accel) {
   cfg.backends = rawBackends.length > 0 ? rawBackends : ['acp'];
   const attempts = Number(raw?.maxAttempts);
   cfg.maxAttempts = Number.isInteger(attempts) && attempts >= 1 ? Math.min(10, attempts) : DEFAULT_MAX_ATTEMPTS;
-  const timeoutSec = Number(raw?.timeoutSec);
-  const envTimeoutMs = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
-  cfg.timeoutMs = Number.isFinite(envTimeoutMs) && envTimeoutMs >= 5_000
-    ? Math.floor(envTimeoutMs)
-    : Number.isFinite(timeoutSec) && timeoutSec >= 5
-      ? Math.floor(timeoutSec * 1000)
-      : DEFAULT_TIMEOUT_SEC * 1000;
+  const timeoutRaw = Number(raw?.timeoutSec);
+  const legacyTimeoutMigrated = Boolean(
+    raw && timeoutRaw === LEGACY_TEMPLATE_TIMEOUT_SEC
+    && !LEGACY_BUDGET_KEYS.some((key) => raw[key] !== undefined)
+  );
+  const budgetCfg = legacyTimeoutMigrated
+    ? { ...raw, timeoutSec: DEFAULT_TIMEOUT_SEC }
+    : (raw || {});
+  const budget = accel.resolveRunnerBudgetConfig({ cfg: budgetCfg, defaultTimeoutMs: DEFAULT_TIMEOUT_SEC * 1000 });
+  cfg.timeoutMs = budget.totalTimeoutMs;
+  cfg.budget = budget;
+  cfg.maxPartialStopBlocks = budget.maxPartialStopBlocks;
+  cfg.maxPartialStopBlocksExplicit = Boolean(
+    (raw && raw.maxPartialStopBlocks !== undefined && raw.maxPartialStopBlocks !== null && String(raw.maxPartialStopBlocks).trim() !== '')
+    || (process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS !== undefined && String(process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS).trim() !== '')
+  );
+  cfg.legacyTimeoutMigrated = legacyTimeoutMigrated;
   return cfg;
 }
 
@@ -255,6 +275,12 @@ function getState(agent) {
       shellRan: false,
       userRequest: '',
       attempts: 0,
+      partialRounds: 0,
+      deferredFiles: [],
+      reviewedFiles: [],
+      reviewedParts: new Set(),
+      reviewedPartFiles: new Map(),
+      incompleteNoticeSent: false,
       reviewed: false,
       reviewing: false
     };
@@ -272,6 +298,12 @@ function prepareTurn(ctx, payload, state) {
     state.tracked = new Set();
     state.shellRan = false;
     state.attempts = 0;
+    state.partialRounds = 0;
+    state.deferredFiles = [];
+    state.reviewedFiles = [];
+    state.reviewedParts = new Set();
+    state.reviewedPartFiles = new Map();
+    state.incompleteNoticeSent = false;
     state.reviewed = false;
     state.userRequest = extractUserRequest(payload.messages);
   } else if (!state.userRequest) {
@@ -279,20 +311,84 @@ function prepareTurn(ctx, payload, state) {
   }
 }
 
+function reviewedPartFile(key) {
+  const s = String(key || '');
+  const decode = (raw) => {
+    try { return decodeURIComponent(raw); } catch { return raw; }
+  };
+  if (s.startsWith('file:')) return decode(s.slice(5));
+  const idx = s.indexOf('#');
+  return idx >= 0 ? decode(s.slice(0, idx)) : '';
+}
+
+function normalizeRelKey(relPath) {
+  const s = String(relPath || '').split('\\').join('/');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+function invalidateReviewedPartKeys(state, relFiles) {
+  if (!(state.reviewedParts instanceof Set) || state.reviewedParts.size === 0) return;
+  const files = new Set((relFiles || []).map((f) => normalizeRelKey(f)));
+  for (const key of [...state.reviewedParts]) {
+    if (files.has(normalizeRelKey(reviewedPartFile(key)))) state.reviewedParts.delete(key);
+  }
+}
+
+function fileFingerprintSafe(absPath) {
+  if (!absPath) return '';
+  try {
+    const st = fs.statSync(absPath);
+    return `${st.size}:${st.mtimeMs}`;
+  } catch {
+    return '';
+  }
+}
+
+function surfaceIncompleteNotice({ ctx, agent, state, message }) {
+  logWarn(ctx, message);
+  state.reviewed = true;
+  if (state.incompleteNoticeSent || typeof agent?.steer !== 'function') return;
+  state.incompleteNoticeSent = true;
+  try {
+    agent.steer(makeSteerMessage(`${message}\nKhông sửa thêm file; hãy báo rõ cho người dùng các file chưa được review rồi kết thúc.`));
+  } catch {}
+}
+
 function recordToolResult(ctx, exec, result) {
   const agent = exec?.agent;
-  if (!agent || result?.isError) return;
+  if (!agent) return;
   const toolName = String(exec?.name || '');
   if (SHELL_TOOLS.has(toolName)) {
-    getState(agent).shellRan = true;
+    const state = getState(agent);
+    state.shellRan = true;
+    if (state.reviewedParts instanceof Set && state.reviewedParts.size > 0 && state.reviewedPartFiles instanceof Map) {
+      const changed = [];
+      for (const [rel, info] of state.reviewedPartFiles) {
+        if (fileFingerprintSafe(info?.abs) !== info?.fp) changed.push(rel);
+      }
+      if (changed.length > 0) {
+        invalidateReviewedPartKeys(state, changed);
+        for (const rel of changed) state.reviewedPartFiles.delete(rel);
+      }
+    }
     return;
   }
   const paths = extractToolPaths(exec);
   if (paths.length === 0) return;
   const state = getState(agent);
   const cwd = getWorkingDirectory(ctx, agent);
+  const baseDir = findGitRoot(cwd) || cwd;
+  const rels = [];
   for (const rawPath of paths) {
-    state.tracked.add(path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath));
+    const absPath = path.isAbsolute(rawPath) ? path.resolve(rawPath) : path.resolve(cwd, rawPath);
+    state.tracked.add(absPath);
+    rels.push(toDisplayRel(baseDir, absPath));
+  }
+  if (state.reviewedParts instanceof Set && state.reviewedParts.size > 0) {
+    invalidateReviewedPartKeys(state, rels);
+    if (state.reviewedPartFiles instanceof Map) {
+      for (const rel of rels) state.reviewedPartFiles.delete(normalizeRelKey(rel));
+    }
   }
 }
 
@@ -374,6 +470,56 @@ function toDisplayRel(baseDir, absPath) {
   return rel.split(path.sep).join('/');
 }
 
+// Per-file weights from the actual combined diff so a huge diff is not
+// under-weighted by the uniform average. Sections are delimited by git's
+// `diff --git` headers and the `=== FILE: ... ===` inline blocks.
+function computeFileWeightsFromChangesText(changesText, relFiles, { fileDiffs = null } = {}) {
+  const text = String(changesText || '');
+  const relSet = new Set(relFiles);
+  const weights = {};
+  if (fileDiffs && typeof fileDiffs === 'object') {
+    const mapKeys = Object.keys(fileDiffs);
+    for (const rel of relFiles) {
+      const direct = fileDiffs[rel] ?? fileDiffs[rel.replace(/\\/g, '/')];
+      if (typeof direct === 'string' && direct.length > 0) {
+        weights[rel] = direct.length;
+        continue;
+      }
+      const matchKey = mapKeys.find((k) => k === rel || k.endsWith(`/${rel}`) || rel.endsWith(`/${k}`));
+      if (matchKey && typeof fileDiffs[matchKey] === 'string') weights[rel] = fileDiffs[matchKey].length;
+    }
+  }
+  let currentRel = '';
+  let sectionStart = 0;
+  let offset = 0;
+  const closeSection = (end) => {
+    if (!currentRel || !relSet.has(currentRel)) return;
+    if (weights[currentRel] > 0) return;
+    weights[currentRel] = Math.max(1, end - sectionStart);
+  };
+  for (const line of text.split('\n')) {
+    let rel = '';
+    if (line.startsWith('diff --git ')) {
+      const sep = line.lastIndexOf(' b/');
+      if (sep >= 0) rel = line.slice(sep + 3).trim();
+    } else {
+      const m = line.match(/^=== (?:FILE|BINARY FILE SKIPPED): (.+?) ===\r?$/);
+      if (m) rel = m[1].trim();
+    }
+    if (rel) {
+      closeSection(offset);
+      currentRel = rel;
+      sectionStart = offset;
+    }
+    offset += line.length + 1;
+  }
+  closeSection(text.length);
+  const avgWeight = relFiles.length > 0 ? Math.max(1, Math.round(text.length / relFiles.length)) : 1;
+  const out = {};
+  for (const rel of relFiles) out[rel] = weights[rel] || avgWeight;
+  return out;
+}
+
 function buildChanges({ cwd, gitRoot, files }) {
   const baseDir = gitRoot || cwd;
   const rels = files.map((absPath) => toDisplayRel(baseDir, absPath));
@@ -430,6 +576,7 @@ function buildChanges({ cwd, gitRoot, files }) {
   }
   return {
     text,
+    rawText: raw,
     truncated,
     patchPath,
     partial,
@@ -444,6 +591,7 @@ function buildChanges({ cwd, gitRoot, files }) {
 function isReviewOk(text) {
   const trimmed = String(text || '').trim();
   if (!trimmed) return false;
+  if (/\bPARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(trimmed)) return false;
   if (/\[(?:Critical|High|Medium)\]/i.test(trimmed)) return false;
   for (const rawLine of trimmed.split(/\r?\n/)) {
     const line = rawLine.replace(/[*_`]/g, '').trim();
@@ -466,10 +614,14 @@ function makeSteerMessage(text) {
   };
 }
 
-function formatFeedback({ text, files, result, attempts, maxAttempts, baseDir }) {
+function formatFeedback({ text, files, result, attempts, maxAttempts, baseDir, coverage = null }) {
   const fileList = files.map((absPath) => toDisplayRel(baseDir, absPath)).join(', ');
+  const partialLine = coverage?.partial
+    ? `Partial coverage: reviewed ${coverage.reviewedFiles.length}/${coverage.totalFiles} files; deferred: ${coverage.deferredFiles.join(', ')}.`
+    : '';
   return [
-    `[Review Gate] An independent read-only reviewer found issues in this turn's changes (${fileList || 'unknown files'}) on round ${attempts}/${maxAttempts}.`,
+    `[Review Gate] An independent read-only reviewer returned ${coverage?.partial ? 'partial review feedback' : 'issues'} in this turn's changes (${fileList || 'unknown files'}) on round ${attempts}/${maxAttempts}.`,
+    ...(partialLine ? [partialLine] : []),
     `Reviewer: model=${result.model || 'inherit'} backend=${result.backend || 'acp'}.`,
     'Fix EVERY valid finding now, verify the fixes, and finish your work. Do not ask the user for confirmation; the stop boundary will automatically run another read-only review after your changes.',
     'If a finding is invalid, briefly explain why in your reply and keep going.',
@@ -480,22 +632,74 @@ function formatFeedback({ text, files, result, attempts, maxAttempts, baseDir })
   ].join('\n');
 }
 
-async function runReview({ cfg, cwd, sessionId, prompt, accel, backends, overrideRunChain }) {
+async function runReview({ cfg, cwd, sessionId, prompt, accel, backends, overrideRunChain, shardMode = false, coverageMeta = null }) {
   const plan = accel.planModelCandidates(cfg.models, 'dsh');
   const candidates = plan.candidates.length > 0 ? plan.candidates : cfg.models.slice(0, 1);
   if (candidates.length === 0) candidates.push('dsh:inherit');
   const runChain = overrideRunChain || backends.runBackendChain;
   const routeBackends = Array.isArray(cfg.backends) && cfg.backends.length > 0 ? cfg.backends : ['acp'];
+  const budget = cfg.budget || accel.resolveRunnerBudgetConfig({ cfg, defaultTimeoutMs: cfg.timeoutMs || DEFAULT_TIMEOUT_SEC * 1000 });
+  const totalBudgetMs = Number(budget.totalTimeoutMs) || Number(cfg.timeoutMs) || DEFAULT_TIMEOUT_SEC * 1000;
+  const attemptCapMs = shardMode
+    ? Math.min(budget.attemptTimeoutMs || totalBudgetMs, budget.shardAttemptTimeoutMs || totalBudgetMs)
+    : (budget.attemptTimeoutMs || totalBudgetMs);
+  const minAttemptMs = Math.min(5000, Math.max(1000, Math.floor(totalBudgetMs / 4)));
+  const overallDeadline = Date.now() + Math.max(1000, Number(budget.executionDeadlineMs) || totalBudgetMs);
   let lastReason = '';
-  for (const routeBackend of routeBackends) {
+  let attemptsStarted = 0;
+  for (let backendIdx = 0; backendIdx < routeBackends.length; backendIdx++) {
+    if (attemptsStarted > 0 && overallDeadline - Date.now() <= minAttemptMs) {
+      lastReason = 'timeout budget exhausted';
+      break;
+    }
+    const routeBackend = routeBackends[backendIdx];
     if (routeBackend === 'cli' && !overrideRunChain) {
       lastReason = 'cli runner unavailable for dsh';
       continue;
     }
+    const hasRunnableRouteBackend = (startIdx, candidateSpec) => {
+      for (let j = startIdx; j < routeBackends.length; j++) {
+        const backend = String(routeBackends[j] || '').trim().toLowerCase();
+        if (!backend) continue;
+        if (backend === 'cli' && !overrideRunChain) continue;
+        if (typeof accel.hasRunnableBackendAfter === 'function') {
+          if (accel.hasRunnableBackendAfter([backend], -1, {
+            candidateSpec,
+            allowUnenforcedOrca: cfg.allowUnenforcedOrca === true
+          })) return true;
+          continue;
+        }
+        if (backend === 'orca' && cfg.allowUnenforcedOrca !== true) continue;
+        if (backend === 'cli' && candidateSpec?.isCrossAgent) continue;
+        return true;
+      }
+      return false;
+    };
     let backendUnavailable = false;
-    for (const rawModel of candidates) {
+    for (let candIdx = 0; candIdx < candidates.length; candIdx++) {
+      const rawModel = candidates[candIdx];
       const spec = backends.parseAgentModelSpec(rawModel, 'dsh');
       if (!spec || !spec.targetAgent) continue;
+      const nextRouteBackendAvailable = hasRunnableRouteBackend(backendIdx + 1, spec);
+      const remainingBeforeAttempt = overallDeadline - Date.now();
+      if (attemptsStarted > 0 && remainingBeforeAttempt <= minAttemptMs) {
+        lastReason = 'timeout budget exhausted';
+        break;
+      }
+      const hasFallback = candIdx + 1 < candidates.length || nextRouteBackendAvailable;
+      const reserveMs = accel.computeFallbackReserveMs(Math.max(0, remainingBeforeAttempt), {
+        hasFallback,
+        reserveRatio: budget.reserveRatio,
+        reserveFloorMs: budget.reserveFloorMs,
+        reserveCapRatio: budget.reserveCapRatio
+      });
+      const attemptTimeoutMs = accel.computeAttemptTimeoutMs({
+        remainingMs: Math.max(1, remainingBeforeAttempt),
+        attemptCapMs,
+        reserveMs,
+        minMs: minAttemptMs
+      });
+      attemptsStarted += 1;
       let result;
       try {
         result = await runChain({
@@ -507,8 +711,14 @@ async function runReview({ cfg, cwd, sessionId, prompt, accel, backends, overrid
           cwd,
           parentSessionId: sessionId || 'default',
           prompt,
-          timeoutMs: cfg.timeoutMs,
-          stallTimeoutMs: typeof accel.resolveStallTimeoutMs === 'function' ? accel.resolveStallTimeoutMs(cfg.timeoutMs) : 0,
+          timeoutMs: attemptTimeoutMs,
+          stallTimeoutMs: budget.stallTimeoutMs > 0 ? Math.min(budget.stallTimeoutMs, attemptTimeoutMs) : 0,
+          ttftTimeoutMs: budget.ttftTimeoutMs,
+          toolLoopRepeat: budget.toolLoopRepeat,
+          toolGraceMs: budget.toolGraceMs,
+          toolLoopWindowMs: budget.toolLoopWindowMs,
+          ...(coverageMeta || {}),
+          runner: 'dsh',
           quiet: true,
           allowUnenforcedOrca: cfg.allowUnenforcedOrca === true,
           mcpPolicy: cfg.mcp
@@ -565,6 +775,10 @@ async function enforceBeforeStop({ ctx, agent, signal, overrides }) {
   }
   const { accel, backends } = modules;
   const cfg = loadConfig(accel);
+  if (cfg.legacyTimeoutMigrated && !_legacyTimeoutWarned) {
+    _legacyTimeoutWarned = true;
+    logWarn(ctx, `config contains legacy template timeoutSec=${LEGACY_TEMPLATE_TIMEOUT_SEC} without budget keys; using ${DEFAULT_TIMEOUT_SEC}s in memory (config file unchanged)`);
+  }
   if (!cfg.enabled) return;
 
   const cwd = getWorkingDirectory(ctx, agent);
@@ -579,22 +793,120 @@ async function enforceBeforeStop({ ctx, agent, signal, overrides }) {
 
   state.reviewing = true;
   let changes = null;
+  let reviewPatchPath = '';
+  let selectedPartKeys = [];
+  let selectedPartFileInfo = [];
   try {
     const baseDir = gitRoot || cwd;
     const reviewCwd = gitRoot || cwd;
     changes = buildChanges({ cwd, gitRoot, files });
     const promptTemplate = loadPromptTemplate();
+    let reviewChanges = changes;
+    let coverage = null;
+    const budgetCfg = cfg.budget || accel.resolveRunnerBudgetConfig({ cfg, defaultTimeoutMs: cfg.timeoutMs || DEFAULT_TIMEOUT_SEC * 1000 });
+    const fixedOverheadChars = (promptTemplate?.text?.length || 0) + 4000;
+    const diffCharBudget = accel.computeAdaptiveDiffCharBudget({
+      attemptBudgetMs: Math.min(budgetCfg.attemptTimeoutMs || cfg.timeoutMs, cfg.timeoutMs),
+      shardAttemptTimeoutMs: budgetCfg.shardAttemptTimeoutMs,
+      fixedOverheadChars
+    });
+    const rawChangesText = String(changes.rawText || changes.text || '');
+    if (cfg.partialCoverage !== false && rawChangesText.length > diffCharBudget) {
+      const relFiles = files.map((f) => toDisplayRel(baseDir, f));
+      const fileDiffs = typeof accel.extractFileDiffMap === 'function'
+        ? accel.extractFileDiffMap(rawChangesText)
+        : null;
+      const fileWeights = computeFileWeightsFromChangesText(rawChangesText, relFiles, { fileDiffs });
+      const ranked = accel.rankChangedFilesByPriority({
+        changedFiles: relFiles,
+        fileWeights,
+        userRequest: state.userRequest,
+        priorityFiles: Array.isArray(state.deferredFiles) ? state.deferredFiles : []
+      });
+      const shards = accel.packFilesByAdaptiveBudget({
+        rankedFiles: ranked,
+        diffCharBudget,
+        maxWorkers: 2,
+        fileDiffs,
+        maxParts: 4
+      });
+      if (shards.length > 1 || shards[0]?.filePart || (shards[0]?.hunkRanges || []).length > 0) {
+        const stateParts = state.reviewedParts instanceof Set ? state.reviewedParts : new Set();
+        const partKeyFor = (s, file) => (s.filePart
+          ? `${encodeURIComponent(file)}#${s.filePart.part}/${s.filePart.total}:${JSON.stringify(s.hunkRanges || [])}`
+          : `file:${encodeURIComponent(file)}`);
+        const pendingShards = shards.filter((s) => !(s.files || []).every((f) => stateParts.has(partKeyFor(s, f))));
+        const selectedShard = pendingShards[0] || shards[0];
+        const selectedRel = [...new Set(selectedShard.files || [])];
+        const selectedSet = new Set(selectedRel);
+        const absByRel = new Map(files.map((f) => [toDisplayRel(baseDir, f), f]));
+        const selectedAbs = selectedRel.map((rel) => absByRel.get(rel)).filter(Boolean);
+        const keysByFile = new Map();
+        for (const s of shards) {
+          for (const f of new Set(s.files || [])) {
+            if (!keysByFile.has(f)) keysByFile.set(f, new Set());
+            keysByFile.get(f).add(partKeyFor(s, f));
+          }
+        }
+        const selectedKeys = new Set(selectedRel.map((f) => partKeyFor(selectedShard, f)));
+        selectedPartKeys = [...selectedKeys];
+        selectedPartFileInfo = selectedRel.map((rel) => {
+          const abs = absByRel.get(rel) || '';
+          return { rel, abs, fp: fileFingerprintSafe(abs) };
+        });
+        const reviewedSoFar = new Set([...stateParts, ...selectedKeys]);
+        const fullyReviewed = selectedRel.filter((f) => {
+          const keys = keysByFile.get(f);
+          return Boolean(keys && keys.size > 0 && [...keys].every((k) => reviewedSoFar.has(k)));
+        });
+        const reviewedFiles = relFiles.filter((f) => {
+          const keys = keysByFile.get(f);
+          return Boolean(keys && keys.size > 0 && [...keys].every((k) => reviewedSoFar.has(k)));
+        });
+        const notSelected = relFiles.filter((f) => !selectedSet.has(f));
+        const inProgress = selectedRel.filter((f) => !fullyReviewed.includes(f));
+        const deferredFiles = relFiles.filter((f) => !reviewedFiles.includes(f));
+        const priorityHintFiles = notSelected.length > 0 ? notSelected : inProgress;
+        const isSplitShard = Boolean(selectedShard.filePart || (selectedShard.hunkRanges || []).length > 0);
+        const builtChanges = buildChanges({ cwd, gitRoot, files: selectedAbs });
+        reviewPatchPath = builtChanges.patchPath || '';
+        if (isSplitShard && typeof accel.restrictChangesToShard === 'function') {
+          const changedFileMap = Object.fromEntries(
+            selectedRel.map((rel) => [rel, { abs: absByRel.get(rel), rel, gitRoot: gitRoot || null }])
+          );
+          reviewChanges = accel.restrictChangesToShard(
+            { ...builtChanges, rawDiffText: builtChanges.rawText || '', changedFileMap },
+            selectedShard
+          );
+          if (reviewChanges.incompleteRange) {
+            surfaceIncompleteNotice({ ctx, agent, state, message: `[Review Gate] INCOMPLETE — missing shard content: ${selectedRel.join(', ')}` });
+            return;
+          }
+        } else {
+          reviewChanges = builtChanges;
+        }
+        coverage = {
+          partial: deferredFiles.length > 0,
+          reviewedFiles,
+          deferredFiles,
+          totalFiles: relFiles.length
+        };
+        state.reviewedFiles = coverage.reviewedFiles;
+        state.deferredFiles = priorityHintFiles;
+      }
+    }
     const prechecks = accel.runLocalStaticPrechecks({
       cwd,
       gitRoot: gitRoot || null,
       files,
       diffText: changes.text
     });
-    const prompt = accel.buildDeterministicReviewPrompt(changes, {
+    const prompt = accel.buildDeterministicReviewPrompt(reviewChanges, {
       userRequest: state.userRequest,
       promptTemplate,
       prechecks,
-      mcpMode: cfg.mcp?.mode === 'off' ? 'off' : 'readonly'
+      mcpMode: cfg.mcp?.mode === 'off' ? 'off' : 'readonly',
+      coverage
     });
     logInfo(ctx, `running read-only reviewer on ${files.length} changed file(s)`);
     const sessionId = String(agent?.session?.id || 'default');
@@ -605,18 +917,79 @@ async function enforceBeforeStop({ ctx, agent, signal, overrides }) {
       prompt,
       accel,
       backends,
-      overrideRunChain: overrides?.runBackendChain
+      overrideRunChain: overrides?.runBackendChain,
+      shardMode: selectedPartKeys.length > 0,
+      coverageMeta: coverage ? {
+        coverageReviewed: Array.isArray(coverage.reviewedFiles) ? coverage.reviewedFiles.length : 0,
+        coverageTotal: Number(coverage.totalFiles) || 0,
+        deferredCount: Array.isArray(coverage.deferredFiles) ? coverage.deferredFiles.length : 0
+      } : null
     });
     if (!result.ok) {
       logWarn(ctx, `reviewer unavailable, allowing stop (fail-open): ${result.error}`);
       return;
     }
+    if (coverage) {
+      result.text = accel.applyCoverageToVerdict(result.text, coverage).text;
+    }
+    const partialCov = (typeof accel.parsePartialCoverage === 'function' ? accel.parsePartialCoverage(result.text) : null)
+      || (coverage && coverage.partial && Array.isArray(coverage.deferredFiles) && coverage.deferredFiles.length > 0
+        ? {
+            reviewed: Array.isArray(coverage.reviewedFiles) ? coverage.reviewedFiles.length : 0,
+            total: Number(coverage.totalFiles) || 0,
+            deferred: coverage.deferredFiles
+          }
+        : null);
     state.attempts += 1;
     if (isReviewOk(result.text)) {
       state.reviewed = true;
       state.tracked.clear();
+      state.deferredFiles = [];
+      state.reviewedFiles = [];
+      state.reviewedParts = new Set();
+      state.reviewedPartFiles = new Map();
+      state.incompleteNoticeSent = false;
       logInfo(ctx, `OK — no issues (${result.model} via ${result.backend})`);
       return;
+    }
+    const hasConcreteFindings = /\[(?:Critical|High|Medium)\]/i.test(result.text);
+    if (partialCov && !hasConcreteFindings) {
+      if (selectedPartKeys.length > 0) {
+        if (!(state.reviewedParts instanceof Set)) state.reviewedParts = new Set();
+        for (const key of selectedPartKeys) state.reviewedParts.add(key);
+        if (!(state.reviewedPartFiles instanceof Map)) state.reviewedPartFiles = new Map();
+        for (const info of selectedPartFileInfo) {
+          state.reviewedPartFiles.set(normalizeRelKey(info.rel), { abs: info.abs, fp: info.fp });
+        }
+      }
+      state.partialRounds = (state.partialRounds || 0) + 1;
+      const maxAttempts = Math.max(1, Math.min(10, Number(cfg.maxAttempts) || 1));
+      const partialRoundLimit = cfg.maxPartialStopBlocksExplicit
+        ? Math.max(0, Math.min(Number(cfg.maxPartialStopBlocks) || 0, maxAttempts - 1))
+        : Math.max(0, maxAttempts - 1);
+      if (state.partialRounds > partialRoundLimit) {
+        surfaceIncompleteNotice({
+          ctx,
+          agent,
+          state,
+          message: `[Review Gate] INCOMPLETE — reviewed ${partialCov.reviewed}/${partialCov.total} files; deferred: ${partialCov.deferred.join(', ') || 'unknown'} (${result.model} via ${result.backend}); allowing stop`
+        });
+        return;
+      }
+      if (state.attempts < cfg.maxAttempts) {
+        const partialLine = partialCov.line || `PARTIAL — reviewed ${partialCov.reviewed}/${partialCov.total}; deferred: ${partialCov.deferred.join(', ') || 'unknown'}`;
+        const guidance = typeof accel.buildPartialStopGuidance === 'function'
+          ? accel.buildPartialStopGuidance(partialCov)
+          : `[Review Gate] Review chưa phủ hết file thay đổi (${partialLine}). Không sửa file; chạy review bổ sung cho deferred.`;
+        const rest = String(result.text || '')
+          .split(/\r?\n/)
+          .filter((line) => !/^\s*`?PARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(line))
+          .join('\n')
+          .trim();
+        agent.steer(makeSteerMessage([partialLine, rest, guidance].filter(Boolean).join('\n')));
+        logInfo(ctx, `partial coverage without findings (${result.model} via ${result.backend}); steering for deferred review (round ${state.attempts}/${cfg.maxAttempts})`);
+        return;
+      }
     }
     if (state.attempts < cfg.maxAttempts) {
       const feedback = formatFeedback({
@@ -625,20 +998,31 @@ async function enforceBeforeStop({ ctx, agent, signal, overrides }) {
         result,
         attempts: state.attempts,
         maxAttempts: cfg.maxAttempts,
-        baseDir
+        baseDir,
+        coverage
       });
       agent.steer(makeSteerMessage(feedback));
       logInfo(ctx, `findings returned (${result.model} via ${result.backend}); steering agent to fix (round ${state.attempts}/${cfg.maxAttempts})`);
       return;
     }
-    logWarn(ctx, `findings remain after ${state.attempts}/${cfg.maxAttempts} rounds; allowing stop`);
+    if (partialCov) {
+      surfaceIncompleteNotice({
+        ctx,
+        agent,
+        state,
+        message: `[Review Gate] INCOMPLETE — reviewed ${partialCov.reviewed}/${partialCov.total} files; deferred: ${partialCov.deferred.join(', ') || 'unknown'}; allowing stop after ${state.attempts}/${cfg.maxAttempts} rounds`
+      });
+    } else {
+      logWarn(ctx, `findings remain after ${state.attempts}/${cfg.maxAttempts} rounds; allowing stop`);
+    }
   } catch (err) {
     logWarn(ctx, `review failed, allowing stop (fail-open): ${err?.message || err}`);
   } finally {
-    if (changes?.patchPath) {
+    const patchPaths = [...new Set([changes?.patchPath, reviewPatchPath].filter(Boolean))];
+    for (const p of patchPaths) {
       try {
         const trash = await loadTrashHelper();
-        if (trash) trash(changes.patchPath);
+        if (trash) trash(p);
       } catch {}
     }
     state.reviewing = false;
@@ -676,6 +1060,7 @@ export const __testing = {
   isReviewOk,
   isIgnoredChangedFile,
   collectChangedFiles,
+  computeFileWeightsFromChangesText,
   buildChanges,
   formatFeedback
 };

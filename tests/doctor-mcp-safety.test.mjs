@@ -31,7 +31,7 @@ function sandbox(text, adapter = 'generic') {
   const noOp = () => {};
   const V = {
     ...verify,
-    verifyFiles: () => [], verifyBinary: () => [],
+    verifyFiles: () => [], verifyBinary: () => [], verifyAcpAdapter: () => [],
     formatTable: () => '', summarize: () => ({ PASS: 0, WARN: 0, FAIL: 0, SKIP: 0 })
   };
   const context = vm.createContext({

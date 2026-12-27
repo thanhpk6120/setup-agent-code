@@ -209,6 +209,142 @@ async function runPhases(agentCtx, { verifyOnly, previewOnly }) {
   }
 }
 
+async function ensureAgentBinary(c, binary) {
+  const check = () => D.assessCommand(binary.command, binary.versionArgs || ['--version'], {
+    version: binary.version,
+    minVersion: binary.minVersion
+  });
+  const ensureBinInPath = async () => {
+    const rawDir = binary.binDir?.[U.osKey];
+    if (!rawDir) return;
+    const dir = U.expand(rawDir);
+    const candidates = U.isWin
+      ? ['.exe', '.cmd', '.bat', ''].map((ext) => path.join(dir, `${binary.command}${ext}`))
+      : [path.join(dir, binary.command)];
+    if (!candidates.some((p) => D.fileExists(p))) return;
+    await D.ensurePathRequirements(ctx, [{
+      id: `${c.agent.id}-bin`,
+      label: `${binary.command} bin`,
+      path: dir,
+      why: `chua ${binary.command}`
+    }]);
+  };
+
+  let assess = check();
+  if (assess.state === 'missing' && ctx.mode === 'install' && !ctx.opts['skip-install']) {
+    await ensureBinInPath();
+    assess = check();
+  }
+
+  // Check first: only ask for (re)install when the current state is not acceptable.
+  if (assess.state === 'ok') {
+    U.log.skip(`${binary.command} da cai dung: ${assess.detail}`);
+    c.rows.push(V.result(`binary:${binary.command}`, 'PASS', assess.detail));
+    return;
+  }
+  U.log.warn(`${binary.command}: ${assess.detail} [${assess.state}]`);
+
+  const guidance = () => {
+    if (!binary.installGuidance?.length) return;
+    U.log.info('    Huong xu ly:');
+    for (const step of binary.installGuidance) U.log.info(`      - ${step}`);
+    ctx.guidance.push({ scope: `agent:${c.agent.id}`, steps: binary.installGuidance });
+  };
+
+  if (ctx.opts['skip-install']) {
+    U.log.skip('skip-install: khong cai lai binary agent');
+    c.rows.push(V.result(`binary:${binary.command}`, binary.optional ? 'WARN' : 'SKIP', assess.detail));
+    return;
+  }
+
+  const question = assess.state === 'missing'
+    ? `[?] Cai ${binary.command}? [Y/n]: `
+    : `[?] ${binary.command} hien khong phu hop (${assess.state}). Cai lai/cap nhat? [Y/n]: `;
+  const consent = await D.askConsent(ctx, question, true);
+  if (!consent) {
+    const status = binary.optional ? 'WARN' : 'FAIL';
+    U.log.warn(`Khong cai lai ${binary.command}.`);
+    c.rows.push(V.result(`binary:${binary.command}`, status, `nguoi dung tu choi (${assess.detail})`));
+    guidance();
+    return;
+  }
+
+  for (const action of binary.install?.[U.osKey] || []) {
+    if (action.type === 'note') { U.log.warn(action.message); continue; }
+    executeInstallAction(action, binary);
+    D.refreshPath();
+    await ensureBinInPath();
+    if (check().state === 'ok') break;
+  }
+  assess = check();
+  if (assess.state === 'ok') {
+    U.log.ok(`${binary.command} san sang: ${assess.detail}`);
+    c.rows.push(V.result(`binary:${binary.command}`, 'PASS', assess.detail));
+  } else {
+    const status = binary.optional ? 'WARN' : 'FAIL';
+    if (status === 'FAIL') U.log.error(`${binary.command} van khong dung: ${assess.detail}`);
+    else U.log.warn(`${binary.command} van khong dung: ${assess.detail}`);
+    c.rows.push(V.result(`binary:${binary.command}`, status, assess.detail));
+    guidance();
+  }
+}
+
+// ACP adapter (e.g. claude-agent-acp, codex-acp) is auxiliary: missing/failed only WARNs
+// because Review Gate still falls back to the next backend (orca/cli).
+async function ensureAcpAdapter(c, adapter) {
+  const check = () => D.assessCommand(adapter.command, adapter.versionArgs || ['--version'], {
+    version: adapter.version,
+    minVersion: adapter.minVersion
+  });
+  let assess = check();
+  if (assess.state === 'ok') {
+    U.log.skip(`${adapter.command} da cai dung: ${assess.detail}`);
+    c.rows.push(V.result(`acp:${adapter.command}`, 'PASS', assess.detail));
+    return;
+  }
+  U.log.warn(`${adapter.command}: ${assess.detail} [${assess.state}]`);
+
+  const guidance = () => {
+    if (!adapter.installGuidance?.length) return;
+    U.log.info('    Huong xu ly:');
+    for (const step of adapter.installGuidance) U.log.info(`      - ${step}`);
+    ctx.guidance.push({ scope: `acp:${c.agent.id}`, steps: adapter.installGuidance });
+  };
+
+  if (ctx.opts['skip-install']) {
+    U.log.skip('skip-install: khong cai ACP adapter');
+    c.rows.push(V.result(`acp:${adapter.command}`, 'SKIP', assess.detail));
+    return;
+  }
+
+  const question = assess.state === 'missing'
+    ? `[?] Cai ACP adapter ${adapter.command}? [Y/n]: `
+    : `[?] ACP adapter ${adapter.command} hien khong phu hop (${assess.state}). Cai lai/cap nhat? [Y/n]: `;
+  const consent = await D.askConsent(ctx, question, true);
+  if (!consent) {
+    U.log.warn(`Khong cai ACP adapter ${adapter.command}.`);
+    c.rows.push(V.result(`acp:${adapter.command}`, 'WARN', `nguoi dung tu choi (${assess.detail})`));
+    guidance();
+    return;
+  }
+
+  for (const action of adapter.install?.[U.osKey] || []) {
+    if (action.type === 'note') { U.log.warn(action.message); continue; }
+    executeInstallAction(action, adapter);
+    D.refreshPath();
+    if (check().state === 'ok') break;
+  }
+  assess = check();
+  if (assess.state === 'ok') {
+    U.log.ok(`${adapter.command} san sang: ${assess.detail}`);
+    c.rows.push(V.result(`acp:${adapter.command}`, 'PASS', assess.detail));
+  } else {
+    U.log.warn(`${adapter.command} van khong dung: ${assess.detail}`);
+    c.rows.push(V.result(`acp:${adapter.command}`, 'WARN', assess.detail));
+    guidance();
+  }
+}
+
 const PHASE_IMPL = {
   P0: async (c) => {
     U.log.info(`  OS: ${process.platform}/${process.arch} | Node: ${process.version} | Shell: ${process.env.SHELL || process.env.ComSpec || 'n/a'}`);
@@ -331,85 +467,8 @@ const PHASE_IMPL = {
   },
 
   P5: async (c) => {
-    const binary = c.agent.binary;
-    if (!binary) return;
-    const check = () => D.assessCommand(binary.command, binary.versionArgs || ['--version'], {
-      version: binary.version,
-      minVersion: binary.minVersion
-    });
-    const ensureBinInPath = async () => {
-      const rawDir = binary.binDir?.[U.osKey];
-      if (!rawDir) return;
-      const dir = U.expand(rawDir);
-      const candidates = U.isWin
-        ? ['.exe', '.cmd', '.bat', ''].map((ext) => path.join(dir, `${binary.command}${ext}`))
-        : [path.join(dir, binary.command)];
-      if (!candidates.some((p) => D.fileExists(p))) return;
-      await D.ensurePathRequirements(ctx, [{
-        id: `${c.agent.id}-bin`,
-        label: `${binary.command} bin`,
-        path: dir,
-        why: `chua ${binary.command}`
-      }]);
-    };
-
-    let assess = check();
-    if (assess.state === 'missing' && ctx.mode === 'install' && !ctx.opts['skip-install']) {
-      await ensureBinInPath();
-      assess = check();
-    }
-
-    // Check first: only ask for (re)install when the current state is not acceptable.
-    if (assess.state === 'ok') {
-      U.log.skip(`${binary.command} da cai dung: ${assess.detail}`);
-      c.rows.push(V.result(`binary:${binary.command}`, 'PASS', assess.detail));
-      return;
-    }
-    U.log.warn(`${binary.command}: ${assess.detail} [${assess.state}]`);
-
-    const guidance = () => {
-      if (!binary.installGuidance?.length) return;
-      U.log.info('    Huong xu ly:');
-      for (const step of binary.installGuidance) U.log.info(`      - ${step}`);
-      ctx.guidance.push({ scope: `agent:${c.agent.id}`, steps: binary.installGuidance });
-    };
-
-    if (ctx.opts['skip-install']) {
-      U.log.skip('skip-install: khong cai lai binary agent');
-      c.rows.push(V.result(`binary:${binary.command}`, binary.optional ? 'WARN' : 'SKIP', assess.detail));
-      return;
-    }
-
-    const question = assess.state === 'missing'
-      ? `[?] Cai ${binary.command}? [Y/n]: `
-      : `[?] ${binary.command} hien khong phu hop (${assess.state}). Cai lai/cap nhat? [Y/n]: `;
-    const consent = await D.askConsent(ctx, question, true);
-    if (!consent) {
-      const status = binary.optional ? 'WARN' : 'FAIL';
-      U.log.warn(`Khong cai lai ${binary.command}.`);
-      c.rows.push(V.result(`binary:${binary.command}`, status, `nguoi dung tu choi (${assess.detail})`));
-      guidance();
-      return;
-    }
-
-    for (const action of binary.install?.[U.osKey] || []) {
-      if (action.type === 'note') { U.log.warn(action.message); continue; }
-      executeInstallAction(action, binary);
-      D.refreshPath();
-      await ensureBinInPath();
-      if (check().state === 'ok') break;
-    }
-    assess = check();
-    if (assess.state === 'ok') {
-      U.log.ok(`${binary.command} san sang: ${assess.detail}`);
-      c.rows.push(V.result(`binary:${binary.command}`, 'PASS', assess.detail));
-    } else {
-      const status = binary.optional ? 'WARN' : 'FAIL';
-      if (status === 'FAIL') U.log.error(`${binary.command} van khong dung: ${assess.detail}`);
-      else U.log.warn(`${binary.command} van khong dung: ${assess.detail}`);
-      c.rows.push(V.result(`binary:${binary.command}`, status, assess.detail));
-      guidance();
-    }
+    if (c.agent.binary) await ensureAgentBinary(c, c.agent.binary);
+    if (c.agent.acpAdapter) await ensureAcpAdapter(c, c.agent.acpAdapter);
   },
 
   P6: async (c) => {
@@ -559,6 +618,10 @@ const PHASE_IMPL = {
             const liveVal = R.getByPath(existing, dotted);
             if ((typeof liveVal === 'string' && liveVal !== '') || (Array.isArray(liveVal) && liveVal.length > 0)) {
               R.setByPath(obj, dotted, Array.isArray(liveVal) ? [...liveVal] : liveVal);
+            } else if (dotted === 'models' && typeof existing.model === 'string' && existing.model.trim()) {
+              // Legacy single-key config ({ "model": "..." }): keep the user's model instead of template defaults.
+              R.setByPath(obj, dotted, [existing.model.trim()]);
+              R.deleteByPath(obj, 'model');
             }
           }
         }
@@ -854,6 +917,7 @@ const PHASE_IMPL = {
     }
     rows.push(...V.verifyFiles(c.agent, c.tokens));
     rows.push(...V.verifyBinary(c.agent, { skipInstall: Boolean(ctx.opts["skip-install"]), mode: ctx.mode }));
+    rows.push(...V.verifyAcpAdapter(c.agent, { skipInstall: Boolean(ctx.opts["skip-install"]) }));
     rows.push(...V.verifyConfigEntries(c.agent, c.tokens, activeMcp));
     if (isDoctor) {
       for (const plugin of c.agent.plugins || []) rows.push(verifyPlugin(c, plugin));
@@ -1108,6 +1172,13 @@ function buildVars(c) {
     PROCESS_TOOL_SCRIPT: processTool ? processTool.spec.args[0] : '',
     JOB_MONITOR_SCRIPT: processTool ? processTool.spec.args[0] : '',
     OMP_EXT_DIR: c.paths.extra.ompExt || '',
+    // memorix-gate.ts is installed only when the Memorix MCP is selected (whenMcp: memorix),
+    // so its extensions: entry must be conditional too or OMP tries to load a missing file.
+    OMP_MEMORIX_GATE_EXT: ctx.selectedMcp.has('memorix') && !ctx.blockedMcp.has('memorix')
+      ? '  - ~/.omp/extensions/memorix-gate.ts'
+      : '',
+    // Git Bash is Windows-only; on Unix the line would point at a nonexistent path.
+    OMP_SHELL_PATH: isWindows() ? 'shellPath: C:\\Program Files\\Git\\bin\\bash.exe' : '',
     CLAUDE_DIR: c.paths.dir,
     CLAUDE_HUD_PATH: path.join(c.paths.dir, 'hud', 'hud.mjs').split(path.sep).join('/'),
     // Do not quote AGY_HUD_PATH: agy's statusline_runner splits on whitespace without unquoting.

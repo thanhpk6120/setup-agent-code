@@ -55,7 +55,7 @@ const READONLY_MCP_VERB_RE = /^(?:get|list|read|search|find|query|inspect|contex
 const READONLY_MCP_SUFFIX_RE = /(?:^|_)(?:get|list|read|search|find|query|inspect|context|impact|outline|slice|status|detail|timeline)$/i;
 const GITNEXUS_READONLY_TOOLS = new Set(['check', 'cypher', 'detect_changes', 'route_map', 'shape_check', 'tool_map', 'api_impact', 'pdg_query', 'context', 'impact', 'query', 'trace', 'explain', 'list_repos']);
 
-const ACP_BROKER_PROTOCOL_VERSION = 6;
+const ACP_BROKER_PROTOCOL_VERSION = 8;
 const STDERR_QUOTA_FAILFAST_RE = /\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s-]+limit(?:ed|[_\s-]+(?:exceeded|error|reached|hit))|too many requests|HTTP(?:\/[\d.]+)?\s+\[?429\]?)\b|\(\s*code\s+429\s*\)|"(?:code|status|statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]\s*429\b/i;
 
 export function isQuotaErrorResponse(text) {
@@ -599,20 +599,186 @@ export class AcpStdioClient {
     this.inFlight = 0;
     this._queue = Promise.resolve();
     this._stallState = null;
+    this._progress = null;
   }
 
   _touchActivity() {
     this.lastUsedAt = Date.now();
-    this.lastActivityAt = Date.now();
+  }
+
+  _resetProgress(graceMs = 0, { ttftTimeoutMs = 0, toolLoopRepeat = 4, toolLoopWindowMs = 120_000 } = {}) {
+    const rawLoopRepeat = Number(toolLoopRepeat);
+    this._progress = {
+      activeTools: new Map(),
+      signatureTimes: new Map(),
+      signatureTotals: new Map(),
+      thinkingChars: 0,
+      outputChars: 0,
+      firstProgressAt: 0,
+      lastProgressAt: Date.now(),
+      graceMs: Math.max(0, Number(graceMs) || 0),
+      ttftTimeoutMs: Number(ttftTimeoutMs) > 0 ? Math.floor(Number(ttftTimeoutMs)) : 0,
+      loopWindowMs: Number(toolLoopWindowMs) > 0 ? Math.floor(Number(toolLoopWindowMs)) : 120_000,
+      loopRepeat: rawLoopRepeat === 0 ? 0 : (rawLoopRepeat >= 2 ? Math.floor(rawLoopRepeat) : 4)
+    };
+  }
+
+  _probeAdapterAlive(timeoutMs = 5000) {
+    if (this.closed || !this.proc) return Promise.resolve(false);
+    const waitMs = Math.max(200, Math.min(5000, Math.floor(Number(timeoutMs) || 5000)));
+    return new Promise((resolve) => {
+      let ping;
+      try {
+        ping = this.request('$/ping', {}, waitMs);
+      } catch {
+        resolve(false);
+        return;
+      }
+      ping.then(
+        () => resolve(true),
+        (err) => resolve(/^ACP RPC error\b/i.test(String(err?.message || '')))
+      );
+    });
+  }
+
+  _armStall(delayOverride = 0) {
     const st = this._stallState;
     if (!st || st.done) return;
     if (st.timer) clearTimeout(st.timer);
+    st.timer = null;
+    const prog = this._progress;
+    const delay = Number(delayOverride) > 0
+      ? Number(delayOverride)
+      : (prog && prog.activeTools.size > 0 && prog.graceMs > 0 ? prog.graceMs : st.timeoutMs);
+    st.generation = (st.generation || 0) + 1;
+    const gen = st.generation;
     st.timer = setTimeout(() => {
-      if (st.done) return;
-      st.done = true;
-      st.onStall();
-    }, st.timeoutMs);
+      st.timer = null;
+      if (st.done || st.generation !== gen) return;
+      if (st.forceReason) {
+        st.done = true;
+        st.onStall(st.forceReason);
+        return;
+      }
+      const reason = !prog || !prog.firstProgressAt ? 'no_first_progress' : 'no_meaningful_progress';
+      const probeBase = Math.min(st.timeoutMs, delay || st.timeoutMs);
+      const probeBudget = Math.min(5000, Math.max(200, Math.floor(probeBase / 2)));
+      this._probeAdapterAlive(probeBudget).then((alive) => {
+        if (st.done || st.generation !== gen) return;
+        if (!alive) {
+          st.done = true;
+          st.onStall(reason);
+          return;
+        }
+        st.aliveExtensions = (st.aliveExtensions || 0) + 1;
+        this._armStall(0);
+      });
+    }, delay);
     st.timer.unref?.();
+  }
+
+  _markProgress(reason = 'progress') {
+    const now = Date.now();
+    this.lastUsedAt = now;
+    this.lastActivityAt = now;
+    const prog = this._progress;
+    if (prog) {
+      if (!prog.firstProgressAt) prog.firstProgressAt = now;
+      prog.lastProgressAt = now;
+      this._armStall(prog.activeTools.size > 0 ? prog.graceMs : 0);
+    }
+  }
+
+  _noteToolSignature(signature) {
+    const prog = this._progress;
+    if (!prog) return;
+    const now = Date.now();
+    const sig = String(signature || '').slice(0, 300);
+    const total = (prog.signatureTotals.get(sig) || 0) + 1;
+    prog.signatureTotals.set(sig, total);
+    const arr = (prog.signatureTimes.get(sig) || []).filter((ts) => now - ts <= prog.loopWindowMs);
+    arr.push(now);
+    prog.signatureTimes.set(sig, arr);
+    if (prog.loopRepeat > 0 && arr.length >= prog.loopRepeat) {
+      this._lastLoopSig = sig;
+      const st = this._stallState;
+      if (st && !st.done) {
+        st.forceReason = 'repeated_tool_loop';
+        st.done = true;
+        if (st.timer) clearTimeout(st.timer);
+        st.timer = null;
+        st.onStall('repeated_tool_loop');
+      }
+      return;
+    }
+    if (total === 1) this._markProgress('tool_start');
+    else this._armStall(prog.activeTools.size > 0 ? prog.graceMs : 0);
+  }
+
+  _handleSessionUpdate(update) {
+    const prog = this._progress;
+    if (!prog) return;
+    const updType = String(update?.sessionUpdate || update?.type || '').toLowerCase();
+    const contentText = (() => {
+      const content = update?.content;
+      if (typeof content === 'string') return content;
+      if (Array.isArray(content)) return content.map((c) => (c?.type === 'text' && typeof c.text === 'string' ? c.text : '')).join('');
+      if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+      if (typeof update?.delta === 'string') return update.delta;
+      return typeof update?.text === 'string' ? update.text : '';
+    })();
+    if (updType === 'tool_call' || updType === 'tool_call_update') {
+      const key = String(update?.toolCallId || update?.id || update?.title || update?.kind || '').trim();
+      const status = String(update?.status || '').toLowerCase();
+      if (status === 'completed' || status === 'failed' || status === 'error') {
+        if (key) prog.activeTools.delete(key);
+        this._armStall(prog.activeTools.size > 0 ? prog.graceMs : 0);
+        return;
+      }
+      if (key) {
+        const rawInput = update?.rawInput || update?.input || {};
+        const sigParts = [];
+        for (const k of ['file_path', 'filePath', 'path', 'pattern', 'query', 'command', 'offset', 'start_line', 'startLine', 'line', 'limit']) {
+          if (rawInput && rawInput[k] !== undefined && rawInput[k] !== null && rawInput[k] !== '') sigParts.push(String(rawInput[k]).replace(/\s+/g, ' ').trim());
+        }
+        let inputFingerprint = sigParts.join('|');
+        if (!inputFingerprint && rawInput && typeof rawInput === 'object' && Object.keys(rawInput).length > 0) {
+          try { inputFingerprint = JSON.stringify(rawInput).slice(0, 300); } catch {}
+        }
+        const toolTitle = String(update?.title || update?.name || update?.tool || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+        if (!inputFingerprint && !toolTitle) return;
+        const sig = `tool:${update?.kind || ''}:${toolTitle}:${inputFingerprint}`;
+        const prev = prog.activeTools.get(key);
+        if (prev === sig) return;
+        prog.activeTools.set(key, sig);
+        if (inputFingerprint) {
+          this._noteToolSignature(sig);
+        } else {
+          const total = (prog.signatureTotals.get(sig) || 0) + 1;
+          prog.signatureTotals.set(sig, total);
+          if (total === 1) this._markProgress('tool_start');
+          else this._armStall(prog.activeTools.size > 0 ? prog.graceMs : 0);
+        }
+      }
+      return;
+    }
+    if (updType.includes('thought') || updType.includes('thinking') || updType.includes('reasoning')) {
+      if (contentText) {
+        prog.thinkingChars += contentText.length;
+        this._markProgress('thinking');
+      }
+      return;
+    }
+    if (updType.includes('message') || updType.includes('text') || updType.includes('delta')) {
+      if (contentText) {
+        prog.outputChars += contentText.length;
+        this._markProgress('text');
+      }
+      return;
+    }
+    if (updType.includes('plan') || updType.includes('step') || updType.includes('mode') || updType.includes('config')) {
+      this._markProgress('step');
+    }
   }
 
   _clearStallTimer() {
@@ -622,6 +788,7 @@ export class AcpStdioClient {
     if (st.timer) clearTimeout(st.timer);
     st.timer = null;
     this._stallState = null;
+    this._progress = null;
   }
 
   async start(deadline = null) {
@@ -655,6 +822,9 @@ export class AcpStdioClient {
       REVIEW_GATE_MCP: String(this.mcpPolicy?.mode || 'readonly').trim().toLowerCase(),
       REVIEW_GATE_KEEP_MCP: this.mcpPolicy?.keepAllServers ? '1' : '0'
     });
+    if (!Object.keys(childEnv).some((k) => k.toLowerCase() === 'claude_code_thinking_display')) {
+      childEnv.CLAUDE_CODE_THINKING_DISPLAY = 'summarized';
+    }
     if (this.readOnly) {
       childEnv.REVIEW_GATE_READONLY = '1';
     } else {
@@ -699,7 +869,7 @@ export class AcpStdioClient {
         this._stderrLineBuf = '';
         return;
       }
-      this._touchActivity();
+      this.lastUsedAt = Date.now();
     });
 
     this.proc.on('close', (code, signal) => {
@@ -782,8 +952,8 @@ export class AcpStdioClient {
 
     if (msg.method && !hasId) {
       if (msg.method === 'session/update' && this.activeTextChunks) {
-        this._touchActivity();
         const updType = String(msg.params?.update?.sessionUpdate || msg.params?.update?.type || msg.params?.sessionUpdate || '');
+        this._handleSessionUpdate(msg.params?.update || msg.params);
         const text = extractTextFromUpdate(msg.params);
         if (text) {
           if (updType === 'agent_message' || updType === 'assistant_message') {
@@ -801,7 +971,7 @@ export class AcpStdioClient {
 
     if (msg.method && hasId) {
       if (msg.method === 'session/request_permission') {
-        this._touchActivity();
+        this._markProgress('permission');
         if (this.permissionPolicy) {
           Promise.resolve()
             .then(() => this.permissionPolicy(msg))
@@ -926,7 +1096,7 @@ export class AcpStdioClient {
     return next;
   }
 
-  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, stallTimeoutMs = 0, nudgeTimeoutMs = 0, onUpdate = null }) {
+  async _runPrompt({ text, cwd, mcpServers = [], mcpPolicy, model = '', effort = '', timeoutMs = DEFAULT_PROMPT_TIMEOUT_MS, stallTimeoutMs = 0, nudgeTimeoutMs = 0, ttftTimeoutMs = 0, toolGraceMs = undefined, toolLoopRepeat = 4, toolLoopWindowMs = 0, onUpdate = null }) {
     if (mcpPolicy !== undefined) this.mcpPolicy = mcpPolicy;
     this.activeTextChunks = [];
     this.activeFullMessage = '';
@@ -934,6 +1104,7 @@ export class AcpStdioClient {
     this.deniedTools = [];
     this.stderrChunks = [];
     this._stderrLineBuf = '';
+    this._lastLoopSig = '';
     this.lastUsedAt = Date.now();
     const deadline = Date.now() + Math.max(1_000, timeoutMs);
     try {
@@ -942,6 +1113,13 @@ export class AcpStdioClient {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) throw new Error(`ACP request timeout after ${timeoutMs}ms: ensureSession`);
       const effectiveStallMs = Number(stallTimeoutMs) > 0 ? Math.max(200, Math.floor(Number(stallTimeoutMs))) : 0;
+      const effectiveTtftMs = Number(ttftTimeoutMs) > 0 ? Math.max(200, Math.floor(Number(ttftTimeoutMs))) : 0;
+      const effectiveToolGraceMs = (toolGraceMs !== undefined && toolGraceMs !== null && Number.isFinite(Number(toolGraceMs)) && Number(toolGraceMs) >= 0)
+        ? Math.floor(Number(toolGraceMs))
+        : undefined;
+      const rawLoopRepeat = Number(toolLoopRepeat);
+      const effectiveLoopRepeat = rawLoopRepeat === 0 ? 0 : (rawLoopRepeat >= 2 ? Math.floor(rawLoopRepeat) : 4);
+      const effectiveLoopWindowMs = Number(toolLoopWindowMs) > 0 ? Math.floor(Number(toolLoopWindowMs)) : 120_000;
       const promptStartedAt = Date.now();
       const sendPromptOnce = async (promptText, reqTimeoutMs) => {
         const useStall = effectiveStallMs > 0 && effectiveStallMs < reqTimeoutMs;
@@ -958,8 +1136,10 @@ export class AcpStdioClient {
             timeoutMs: effectiveStallMs,
             done: false,
             timer: null,
-            onStall: () => {
-              const err = new Error(`ACP stalled (no activity for ${effectiveStallMs}ms)${this.stderrTail()}`);
+            forceReason: '',
+            onStall: (stallReason = 'no_activity') => {
+              const loopDetail = stallReason === 'repeated_tool_loop' && this._lastLoopSig ? ` sig=${this._lastLoopSig}` : '';
+              const err = new Error(`ACP stalled (${stallReason}${loopDetail} after ${effectiveStallMs}ms)${this.stderrTail()}`);
               try {
                 recordAcpWatchdogDiagnostic({
                   reason: 'stalled_no_progress',
@@ -968,7 +1148,7 @@ export class AcpStdioClient {
                   stalledAfterMs: effectiveStallMs,
                   timeoutMs: reqTimeoutMs,
                   elapsedMs: Date.now() - promptStartedAt,
-                  lastActivity: this.lastActivityAt ? new Date(this.lastActivityAt).toISOString() : '',
+                  lastActivity: `${stallReason}${this.lastActivityAt ? ` @ ${new Date(this.lastActivityAt).toISOString()}` : ''}`,
                   stderrTail: this.stderrTail().replace(/^:\s*/, '')
                 }, { quiet: process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true' });
               } catch { /* diagnostics are best-effort */ }
@@ -976,7 +1156,13 @@ export class AcpStdioClient {
               this.close();
             }
           };
-          this._touchActivity();
+          const trackerGraceMs = effectiveToolGraceMs !== undefined ? effectiveToolGraceMs : effectiveStallMs * 2;
+          this._resetProgress(trackerGraceMs, {
+            ttftTimeoutMs: effectiveTtftMs,
+            toolLoopRepeat: effectiveLoopRepeat,
+            toolLoopWindowMs: effectiveLoopWindowMs
+          });
+          this._armStall(effectiveTtftMs > 0 ? effectiveTtftMs : effectiveStallMs);
           try {
             return await Promise.race([promptPromise, stallPromise]);
           } finally {
@@ -1403,6 +1589,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             && data?.capabilities?.quotaStderrFailFast === true
             && data?.capabilities?.messageStream === true
             && data?.capabilities?.mcpExecuteReadonly === true
+            && data?.capabilities?.progressTrackerConfig === true
           );
         } catch {
           done(false);
@@ -1518,7 +1705,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true },
+          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,
@@ -1562,7 +1749,20 @@ export async function startBrokerServer({
         const cwd = rawCwd || process.cwd();
         const maxRounds = Math.max(1, Number(body.maxRounds) || DEFAULT_MAX_ROUNDS);
         const timeoutMs = Math.max(5_000, Number(body.timeoutMs) || DEFAULT_PROMPT_TIMEOUT_MS);
-        const stallTimeoutMs = Number(body.stallTimeoutMs) > 0 ? Math.max(200, Number(body.stallTimeoutMs)) : 0;
+        const stallTimeoutMs = Number(body.stallTimeoutMs) > 0
+          ? Math.max(200, Number(body.stallTimeoutMs))
+          : (Number(body.progressStallMs) > 0 ? Math.max(200, Number(body.progressStallMs)) : 0);
+        const ttftTimeoutMs = Number(body.ttftTimeoutMs) > 0 ? Math.floor(Number(body.ttftTimeoutMs)) : 0;
+        const toolGraceMs = (body.toolGraceMs !== undefined && body.toolGraceMs !== null && body.toolGraceMs !== ''
+          && Number.isFinite(Number(body.toolGraceMs)) && Number(body.toolGraceMs) >= 0)
+          ? Math.floor(Number(body.toolGraceMs))
+          : undefined;
+        const toolLoopDisabled = body.toolLoopDisabled === true;
+        const rawLoopRepeat = Number(body.toolLoopRepeat);
+        const toolLoopRepeat = toolLoopDisabled
+          ? 0
+          : (Number.isInteger(rawLoopRepeat) && rawLoopRepeat >= 2 ? rawLoopRepeat : 4);
+        const toolLoopWindowMs = Number(body.toolLoopWindowMs) > 0 ? Math.floor(Number(body.toolLoopWindowMs)) : 0;
         const reuse = body.reuse !== false;
         const SAFE_ARG_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]#-]{0,127}$/;
         const rawModel = String(body.model || '').trim();
@@ -1746,6 +1946,10 @@ export async function startBrokerServer({
             effort,
             timeoutMs,
             stallTimeoutMs,
+            ttftTimeoutMs,
+            toolGraceMs,
+            toolLoopRepeat,
+            toolLoopWindowMs,
             nudgeTimeoutMs: Number.isFinite(Number(body.nudgeTimeoutMs)) ? Number(body.nudgeTimeoutMs) : 0,
             onUpdate
           });

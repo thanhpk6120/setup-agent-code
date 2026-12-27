@@ -89,14 +89,12 @@
         {
           "template": "omp/config.yml",
           "dest": "<dir>/config.yml",
-          "kind": "yaml-plain",
-          "preserve": true
+          "kind": "yaml-plain"
         },
         {
           "template": "omp/models.yml",
           "dest": "<dir>/models.yml",
-          "kind": "yaml-plain",
-          "preserve": true
+          "kind": "yaml-plain"
         },
         {
           "template": "omp/review-gate.json",
@@ -105,7 +103,20 @@
           "preserveFromExisting": {
             "models": "REVIEW_GATE_MODELS"
           },
-          "preserve": true
+          "preserveDefaultKeys": [
+            "enabled",
+            "cooldownMinutes",
+            "parallel",
+            "mcp",
+            "maxAttempts",
+            "timeoutSec",
+            "backends",
+            "allowUnenforcedOrca",
+            "sessionPersistence",
+            "sessionReuse.enabled",
+            "sessionReuse.maxRounds",
+            "sessionReuse.idleTimeoutMinutes"
+          ]
         },
         {
           "template": "omp/agents/advisor-readonly.md",
@@ -252,6 +263,29 @@
           "hoac: curl -fsSL https://claude.ai/install.sh | bash"
         ]
       },
+      "acpAdapter": {
+        "command": "claude-agent-acp",
+        "versionArgs": [
+          "--version"
+        ],
+        "install": {
+          "win": [
+            {
+              "type": "npm",
+              "package": "@agentclientprotocol/claude-agent-acp"
+            }
+          ],
+          "unix": [
+            {
+              "type": "npm",
+              "package": "@agentclientprotocol/claude-agent-acp"
+            }
+          ]
+        },
+        "installGuidance": [
+          "npm install -g @agentclientprotocol/claude-agent-acp"
+        ]
+      },
       "dir": {
         "win": "%USERPROFILE%\\.claude",
         "unix": "~/.claude"
@@ -308,7 +342,13 @@
           ],
           "preserveDefaultKeys": [
             "prefersReducedMotion",
-            "env.BASH_MAX_OUTPUT_LENGTH"
+            "env.BASH_MAX_OUTPUT_LENGTH",
+            "autoCompactEnabled",
+            "theme",
+            "model",
+            "promptCacheTtl",
+            "subagentPromptCacheTtl",
+            "enableWorkflows"
           ],
           "stripKeysUnix": [
             "env.CLAUDE_CODE_USE_POWERSHELL_TOOL"
@@ -322,7 +362,20 @@
           "preserveFromExisting": {
             "models": "REVIEW_GATE_MODELS"
           },
-          "preserve": true
+          "preserveDefaultKeys": [
+            "enabled",
+            "cooldownMinutes",
+            "parallel",
+            "mcp",
+            "maxAttempts",
+            "timeoutSec",
+            "backends",
+            "allowUnenforcedOrca",
+            "sessionPersistence",
+            "sessionReuse.enabled",
+            "sessionReuse.maxRounds",
+            "sessionReuse.idleTimeoutMinutes"
+          ]
         },
         {
           "template": "claude/agents/advisor-readonly.md",
@@ -677,7 +730,20 @@
           "preserveFromExisting": {
             "models": "REVIEW_GATE_MODELS"
           },
-          "preserve": true
+          "preserveDefaultKeys": [
+            "enabled",
+            "cooldownMinutes",
+            "parallel",
+            "mcp",
+            "maxAttempts",
+            "timeoutSec",
+            "backends",
+            "allowUnenforcedOrca",
+            "sessionPersistence",
+            "sessionReuse.enabled",
+            "sessionReuse.maxRounds",
+            "sessionReuse.idleTimeoutMinutes"
+          ]
         },
         {
           "template": "opencode/agents/advisor-readonly.md",
@@ -738,6 +804,14 @@
           "dest": "<dir>/plugins/workspace-snapshot.js"
         },
         {
+          "template": "hooks/opencode/hud-activity/tui.tsx",
+          "dest": "<dir>/plugins/hud-activity/tui.tsx"
+        },
+        {
+          "template": "hooks/opencode/hud-activity/live-core.mjs",
+          "dest": "<dir>/plugins/hud-activity/live-core.mjs"
+        },
+        {
           "template": "hooks/common/workspace-snapshot.mjs",
           "dest": "<dir>/hooks/workspace-snapshot-core.mjs"
         },
@@ -770,6 +844,8 @@
           "<dir>/hooks/review-gate-acp-broker.mjs",
           "<dir>/hooks/review-gate-backends.mjs",
           "<dir>/plugins/workspace-snapshot.js",
+          "<dir>/plugins/hud-activity/tui.tsx",
+          "<dir>/plugins/hud-activity/live-core.mjs",
           "<dir>/hooks/workspace-snapshot-core.mjs",
           "<dir>/skills/advisor/SKILL.md"
         ],
@@ -810,6 +886,29 @@
         },
         "installGuidance": [
           "npm install -g @openai/codex"
+        ]
+      },
+      "acpAdapter": {
+        "command": "codex-acp",
+        "versionArgs": [
+          "--version"
+        ],
+        "install": {
+          "win": [
+            {
+              "type": "npm",
+              "package": "@agentclientprotocol/codex-acp"
+            }
+          ],
+          "unix": [
+            {
+              "type": "npm",
+              "package": "@agentclientprotocol/codex-acp"
+            }
+          ]
+        },
+        "installGuidance": [
+          "npm install -g @agentclientprotocol/codex-acp"
         ]
       },
       "dir": {
@@ -860,7 +959,20 @@
           "preserveFromExisting": {
             "models": "REVIEW_GATE_MODELS"
           },
-          "preserve": true
+          "preserveDefaultKeys": [
+            "enabled",
+            "cooldownMinutes",
+            "parallel",
+            "mcp",
+            "maxAttempts",
+            "timeoutSec",
+            "backends",
+            "allowUnenforcedOrca",
+            "sessionPersistence",
+            "sessionReuse.enabled",
+            "sessionReuse.maxRounds",
+            "sessionReuse.idleTimeoutMinutes"
+          ]
         },
         {
           "template": "codex/agents/advisor-readonly.toml",
@@ -1209,7 +1321,20 @@
           "preserveFromExisting": {
             "models": "REVIEW_GATE_MODELS"
           },
-          "preserve": true
+          "preserveDefaultKeys": [
+            "enabled",
+            "cooldownMinutes",
+            "parallel",
+            "mcp",
+            "maxAttempts",
+            "timeoutSec",
+            "backends",
+            "allowUnenforcedOrca",
+            "sessionPersistence",
+            "sessionReuse.enabled",
+            "sessionReuse.maxRounds",
+            "sessionReuse.idleTimeoutMinutes"
+          ]
         },
         {
           "template": "dsh/acp-patch.yml",
@@ -1441,7 +1566,20 @@
           "preserveFromExisting": {
             "models": "REVIEW_GATE_MODELS"
           },
-          "preserve": true
+          "preserveDefaultKeys": [
+            "enabled",
+            "cooldownMinutes",
+            "parallel",
+            "mcp",
+            "maxAttempts",
+            "timeoutSec",
+            "backends",
+            "allowUnenforcedOrca",
+            "sessionPersistence",
+            "sessionReuse.enabled",
+            "sessionReuse.maxRounds",
+            "sessionReuse.idleTimeoutMinutes"
+          ]
         },
         {
           "template": "antigravity/agents/advisor-readonly/agent.md",

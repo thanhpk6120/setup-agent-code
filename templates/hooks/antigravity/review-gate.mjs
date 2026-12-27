@@ -270,7 +270,12 @@ function loadConfig() {
     const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
     const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' ? parsed.sessionReuse : null;
     const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
+    const rawPartialBlocks = parsed.maxPartialStopBlocks;
+    const partialNum = rawPartialBlocks === null || rawPartialBlocks === undefined || (typeof rawPartialBlocks === 'string' && rawPartialBlocks.trim() === '')
+      ? NaN
+      : Number(rawPartialBlocks);
+    const maxPartialStopBlocks = Number.isInteger(partialNum) && partialNum >= 0 ? partialNum : 1;
+    return { ...parsed, enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca, maxPartialStopBlocks };
   } catch {
     return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
   }
@@ -852,7 +857,7 @@ function parseReviewGateCliArgs(argv) {
   return out;
 }
 
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|ANTIGRAVITY_CONVERSATION_ID|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS|REVIEW_GATE_ORPHAN_LEDGER|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|ANTIGRAVITY_CONVERSATION_ID|REVIEW_GATE_AGY_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROGRESS_STALL_MS|REVIEW_GATE_TTFT_TIMEOUT_MS|REVIEW_GATE_TOOL_GRACE_MS|REVIEW_GATE_TOOL_LOOP_REPEAT|REVIEW_GATE_TOOL_LOOP_WINDOW_MS|REVIEW_GATE_WARNING_THRESHOLD_PCT|REVIEW_GATE_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_SHARD_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_FALLBACK_RESERVE_RATIO|REVIEW_GATE_FALLBACK_RESERVE_FLOOR_MS|REVIEW_GATE_MAX_BATCHES_PER_RUN|REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS|REVIEW_GATE_SHARD_MAX_CHARS|REVIEW_GATE_OBSERVED_TOK_PER_SEC|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_CLEAN_SESSIONS|REVIEW_GATE_ORPHAN_LEDGER|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -1680,7 +1685,7 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS, accel =
       if (expanded.partial) hasPartialContent = true;
       if (expanded.diffFlags) diffFlagsUsed = expanded.diffFlags;
       if (diffText && diffText.trim()) {
-        rawDiffChunks.push(diffText.trim());
+        rawDiffChunks.push(multiRepo ? `=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}` : diffText.trim());
         sections.push(`=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}`);
         if (isWholeRepo) {
           const nameOut = hasHead
@@ -2097,6 +2102,21 @@ function summarizeToolTarget(params) {
   const base = str.includes('/') || str.includes('\\') ? path.basename(str) : '';
   if (base && base.length <= 64) return `.../${base}`;
   return `${str.slice(0, 69)}...`;
+}
+
+function toolTargetSignature(params) {
+  if (!params || typeof params !== 'object') return '';
+  const parts = [];
+  for (const key of Object.keys(params).sort()) {
+    if (/^(?:content|text|body|patch|raw)$/i.test(key)) continue;
+    const value = params[key];
+    if (value === undefined || value === null || value === '') continue;
+    const str = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : JSON.stringify(value);
+    if (!str) continue;
+    parts.push(`${key}=${str.slice(0, 120)}`);
+    if (parts.join(';').length > 280) break;
+  }
+  return parts.join(';').slice(0, 300);
 }
 
 function resolveHeartbeatMs() {
@@ -2693,13 +2713,16 @@ async function runReportHook() {
 function summarizeReviewVerdict(parsedText) {
   const trimmed = String(parsedText || '').trim();
   if (!trimmed) return 'Empty output';
-  const countTag = (tag) => (trimmed.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
+  const proseForCounts = trimmed.replace(/`[^`\n]*`/g, ' ');
+  const countTag = (tag) => (proseForCounts.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
   const critical = countTag('Critical');
   const high = countTag('High');
   const medium = countTag('Medium');
   if (critical + high + medium > 0) {
     return `Issues found (Critical: ${critical}, High: ${high}, Medium: ${medium})`;
   }
+  const partialLine = trimmed.split(/\r?\n/).find((line) => /^\s*`?PARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(line));
+  if (partialLine) return partialLine.trim().slice(0, 240);
   if (/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(trimmed)) return 'OK — no issues';
   return 'Review feedback returned';
 }
@@ -2716,7 +2739,7 @@ function buildIsolatedAgyChildEnv(extra = {}) {
   return env;
 }
 
-function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model = '', agentName = '', heartbeatMs = resolveHeartbeatMs(), quiet = false, liveTracker = null, resumeConvId = '', initialTranscriptOffset = 0, onConversationId = null, accel }) {
+function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model = '', agentName = '', heartbeatMs = resolveHeartbeatMs(), quiet = false, liveTracker = null, resumeConvId = '', initialTranscriptOffset = 0, onConversationId = null, accel, budget = null, coverageReviewed = undefined, coverageTotal = undefined, deferredCount = undefined }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -2732,7 +2755,6 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
     let stderr = '';
     let lineBuf = '';
     let hardTimer = null;
-    let stallTimer = null;
     let resultKillTimer = null;
     let heartbeatTimer = null;
     let liveTickTimer = null;
@@ -2742,6 +2764,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
     const maxFallbackBytes = 256 * 1024;
     const startTime = Date.now();
     let readCount = 0;
+    const activeToolSigs = new Map();
     let totalThinkingTokens = 0;
     let totalTranscriptThinkingChars = 0;
     let totalOutputTokens = 0;
@@ -2825,7 +2848,6 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
           decoded += childTranscriptDecoder.write(buf.subarray(0, bytesRead));
         }
         if (!decoded) return;
-        bumpProgress();
         childTranscriptLineBuf += decoded;
         let nlIdx;
         while ((nlIdx = childTranscriptLineBuf.indexOf('\n')) !== -1) {
@@ -2846,6 +2868,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
             seenTranscriptThinkSteps.add(dedupKey);
             totalTranscriptThinkingChars += entry.thinking.trim().length;
             lastActivity = 'thinking';
+            noteProgress({ kind: 'thinking', thinkingChars: totalTranscriptThinkingChars, lastActivity });
             emitThinkingExcerpt(entry.thinking, stepIdx != null ? `step #${stepIdx}` : '');
           } catch {}
         }
@@ -2918,29 +2941,37 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
       windowsHide: true
     });
 
-    const bumpProgress = () => {
-      if (settled || sawTerminalEvent || !(stallTimeoutMs > 0)) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (settled || sawTerminalEvent) return;
-        stalled = true;
-        timedOut = true;
-        accel?.recordWatchdogTimeout?.('antigravity', {
-          reason: 'stalled_no_progress',
-          pid: child.pid,
-          model,
-          backend: 'cli',
-          stalledAfterMs: stallTimeoutMs,
-          timeoutMs,
-          elapsedMs: Date.now() - startTime,
-          lastActivity
-        }, { quiet });
-        killProcessTree(child.pid);
-        finish(1);
-      }, stallTimeoutMs);
-      stallTimer.unref?.();
-    };
-    bumpProgress();
+    const progressTracker = accel?.createProgressTracker ? accel.createProgressTracker({
+      runner: 'antigravity',
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      timeoutMs,
+      stallTimeoutMs,
+      ttftTimeoutMs: budget?.ttftTimeoutMs ?? accel.resolveTtftTimeoutMs(),
+      toolGraceMs: budget?.toolGraceMs ?? accel.resolveToolGraceMs(stallTimeoutMs),
+      toolLoopRepeat: budget?.toolLoopRepeat ?? accel.resolveToolLoopRepeat(),
+      toolLoopWindowMs: budget?.toolLoopWindowMs ?? accel.resolveToolLoopWindowMs(),
+      kill: () => { stalled = true; timedOut = true; try { killProcessTree(child.pid); } catch {} },
+      onStall: () => { try { finish(1); } catch {} },
+      quiet,
+      waitForReady: true
+    }) : null;
+    const warningWatcher = accel?.createTimeoutWarningWatcher ? accel.createTimeoutWarningWatcher({
+      runner: 'antigravity',
+      timeoutMs,
+      thresholdPct: budget?.warningThresholdPct ?? accel.resolveWarningThresholdPct(),
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      phase: 'cli-pass',
+      coverageReviewed,
+      coverageTotal,
+      deferredCount,
+      quiet,
+      onWarning: () => { try { liveTracker?.update({ warning: 'approaching timeout' }); } catch {} }
+    }) : null;
+    const noteProgress = (event) => { try { progressTracker?.note(event); } catch {} };
 
     if (liveTracker) {
       liveTickTimer = setInterval(() => {
@@ -2970,8 +3001,9 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
       pollChildTranscriptThinking();
       settled = true;
       clearTimeout(hardTimer);
-      clearTimeout(stallTimer);
       clearTimeout(resultKillTimer);
+      try { progressTracker?.stop(); } catch {}
+      try { warningWatcher?.stop(); } catch {}
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (liveTickTimer) clearInterval(liveTickTimer);
       if (thinkPollTimer) clearInterval(thinkPollTimer);
@@ -3024,6 +3056,8 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
         if (obj.event === 'init') {
           attachChildConversation(obj.conversation_id || obj.init?.conversation_id);
           lastActivity = 'connected';
+          try { progressTracker?.markReady?.(); } catch {}
+          noteProgress({ kind: 'step', lastActivity });
           const resolvedModel = obj.init?.model || model || 'unknown';
           liveTracker?.update({ model: resolvedModel, lastActivity });
           if (!emittedInit) {
@@ -3057,7 +3091,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
             finalError = accel.appendStreamError(finalError, errText, { priority: true });
           }
           sawTerminalEvent = true;
-          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          try { progressTracker?.stop(); warningWatcher?.stop(); } catch {}
           if (!resultKillTimer) {
             resultKillTimer = setTimeout(() => {
               killProcessTree(child.pid);
@@ -3073,7 +3107,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
           });
           finalError = accel.appendStreamError(finalError, errText, { priority: true });
           sawTerminalEvent = true;
-          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          try { progressTracker?.stop(); warningWatcher?.stop(); } catch {}
           if (!resultKillTimer) {
             resultKillTimer = setTimeout(() => {
               killProcessTree(child.pid);
@@ -3087,6 +3121,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
           const idx = su.step_index;
           if (su.step_type === 'user_input' && su.state === 'DONE') {
             lastActivity = 'analyzing / thinking';
+            noteProgress({ kind: 'step', lastActivity });
             liveTracker?.update({ lastActivity });
             if (!emittedPromptSubmitted) {
               emittedPromptSubmitted = true;
@@ -3099,11 +3134,15 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
             const tName = su.tool_name || su.tool_info?.name || 'tool';
             const target = summarizeToolTarget(su.tool_info?.parameters);
             const dedupKey = su.tool_call_id ?? su.id ?? idx ?? `${tName}:${target}`;
-            if (!seenToolSteps.has(dedupKey)) {
+            const sig = `${tName}:${toolTargetSignature(su.tool_info?.parameters) || target || ''}`;
+            const startToolStep = () => {
+              if (seenToolSteps.has(dedupKey)) return;
               flushThinking(4);
               seenToolSteps.add(dedupKey);
               readCount += 1;
               lastActivity = target ? `${tName} ${target}` : tName;
+              activeToolSigs.set(dedupKey, sig);
+              try { progressTracker?.toolStart(sig, { reads: readCount, lastActivity }); } catch {}
               emitProgress(`[${formatElapsed(Date.now() - startTime)}] ${lastActivity}`);
               liveTracker?.update({
                 reads: readCount,
@@ -3112,6 +3151,14 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
                 thinkingChars: totalTranscriptThinkingChars,
                 outputTokens: totalOutputTokens
               });
+            };
+            if (!seenToolSteps.has(dedupKey)) startToolStep();
+            if (su.state === 'DONE') {
+              const activeSig = activeToolSigs.get(dedupKey);
+              if (activeSig) {
+                activeToolSigs.delete(dedupKey);
+                try { progressTracker?.toolEnd(activeSig); } catch {}
+              }
             }
           }
           const rawThink = (typeof su.thinking_delta === 'string' && su.thinking_delta)
@@ -3130,10 +3177,12 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
               } else {
                 if (rawThink.trim()) sawStreamThinkingSteps.add(idx);
                 totalTranscriptThinkingChars += rawThink.length;
+                noteProgress({ kind: 'thinking', thinkingChars: totalTranscriptThinkingChars, lastActivity: 'thinking' });
                 pushThinking(rawThink);
               }
             } else {
               totalTranscriptThinkingChars += rawThink.length;
+              noteProgress({ kind: 'thinking', thinkingChars: totalTranscriptThinkingChars, lastActivity: 'thinking' });
               pushThinking(rawThink);
             }
           }
@@ -3146,6 +3195,7 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
               totalOutputTokens += Number(su.usage.output_tokens) || 0;
             }
             lastActivity = `step #${idx ?? '?'} done`;
+            noteProgress({ kind: 'text', thinkingTokens: totalThinkingTokens, outputTokens: totalOutputTokens, lastActivity });
             liveTracker?.update({
               reads: readCount,
               thinkingTokens: totalThinkingTokens,
@@ -3167,13 +3217,9 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
               lastAgentStepIdx = idx;
             }
             currentStepDeltas.push(su.text_delta);
-            const wasWriting = lastActivity === 'writing review';
             lastActivity = 'writing review';
-            if (!wasWriting) {
-              liveTracker?.update({ lastActivity });
-            } else {
-              liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
-            }
+            noteProgress({ kind: 'text', outputTokens: totalOutputTokens, lastActivity });
+            liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
           }
         }
       } catch {
@@ -3185,7 +3231,6 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      if (chunk && chunk.length > 0) bumpProgress();
       lineBuf += chunk;
       let nlIdx;
       while ((nlIdx = lineBuf.indexOf('\n')) !== -1) {
@@ -3197,7 +3242,6 @@ function spawnAsyncReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, m
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
-      if (chunk && chunk.length > 0) bumpProgress();
       if (stderr.length < maxStderrBytes) {
         stderr += chunk.slice(0, maxStderrBytes - stderr.length);
       }
@@ -3262,6 +3306,15 @@ async function runCliReview(opts) {
     candidateModels = modelPlan.candidates;
   }
   const rawModel = candidateModels[0];
+  const modelSpecMod = await getBackends();
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
+  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+  const candidateSpecs = candidateModels.map((m) => modelSpecMod.parseAgentModelSpec(m, 'antigravity'));
+  const anyCrossAgent = candidateSpecs.some((s) => s.isCrossAgent);
+  const routeBackendsRaw = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+    ? backendCfg.backends
+    : ['cli'];
+  const routeBackends = routeBackendsRaw;
 
   let packetData = null;
   let resolvedPacketPath = null;
@@ -3333,8 +3386,20 @@ async function runCliReview(opts) {
   const userRequest = useSeparateTaskNotes
     ? transcriptUserRequest
     : (explicitNotes || transcriptUserRequest || '').trim();
-  const taskNotes = useSeparateTaskNotes ? explicitNotes : '';
+  let taskNotes = useSeparateTaskNotes ? explicitNotes : '';
   const promptTemplate = loadReviewPromptTemplate();
+  const effectiveCfg = opts.printTimeoutSec > 0 ? { ...cfg, timeoutSec: undefined } : cfg;
+  const antigravityDefaultTimeoutMs = opts.printTimeoutSec > 0 ? (opts.printTimeoutSec + 10) * 1000 : DEFAULT_TIMEOUT_MS;
+  const budgetCfg = accel.resolveRunnerBudgetConfig({ cfg: effectiveCfg, defaultTimeoutMs: antigravityDefaultTimeoutMs });
+  const fixedPromptOverheadChars = (promptTemplate?.text?.length || 0) + 4000;
+  const adaptiveReserveMs = accel.computeFallbackReserveMs(budgetCfg.totalTimeoutMs, {
+    hasFallback: candidateSpecs.slice(1).some((s) => routeBackends[0] !== 'cli' || !s.isCrossAgent) || accel.hasRunnableBackendAfter(routeBackends, 0, { candidateSpec: candidateSpecs[0], allowUnenforcedOrca: cfg.allowUnenforcedOrca === true }),
+    reserveRatio: budgetCfg.reserveRatio,
+    reserveFloorMs: budgetCfg.reserveFloorMs,
+    reserveCapRatio: budgetCfg.reserveCapRatio
+  });
+  const adaptiveAttemptBudgetMs = Math.max(30_000, Math.min(budgetCfg.shardAttemptTimeoutMs, budgetCfg.totalTimeoutMs - budgetCfg.safetyMarginMs - adaptiveReserveMs));
+  const adaptivePrepackBudget = accel.computeAdaptivePrepackBudget({ attemptBudgetMs: adaptiveAttemptBudgetMs, fixedOverheadChars: fixedPromptOverheadChars });
   const agentName = resolveReadOnlyAgentName(effectiveCwd, changes.gitRoot);
   const runPrechecks = !opts.noPrecheck && process.env.REVIEW_GATE_NO_PRECHECK !== '1' && process.env.REVIEW_GATE_NO_PRECHECK !== 'true';
   const prechecks = runPrechecks
@@ -3363,6 +3428,10 @@ async function runCliReview(opts) {
     useCache,
     resetCheckpoint: resetCkpt
   });
+  const priorPartialBlock = accel.buildPriorPartialFindingsBlock(priorCkpt);
+  if (priorPartialBlock) {
+    taskNotes = [taskNotes, priorPartialBlock].filter(Boolean).join('\n\n');
+  }
   const currentSnapshots = accel.buildFileSnapshots({
     cwd: effectiveCwd,
     gitRoot: changes.gitRoot,
@@ -3379,7 +3448,7 @@ async function runCliReview(opts) {
     model: rawModel,
     currentSnapshots,
     totalDiffLines,
-    forceFull,
+    forceFull: forceFull || (Array.isArray(priorCkpt?.coverage?.deferredFiles) && priorCkpt.coverage.deferredFiles.length > 0),
     resetCheckpoint: resetCkpt,
     multiRepo: Boolean(changes.multiRepo)
   });
@@ -3392,7 +3461,8 @@ async function runCliReview(opts) {
     changedFiles: prepackedTargets,
     fileMap: changes.changedFileMap,
     repoFilesList: changes.allRepoFiles,
-    skipRelSet: new Set(changes.inlineFullFiles || [])
+    skipRelSet: new Set(changes.inlineFullFiles || []),
+    maxBundleChars: adaptivePrepackBudget
   });
   const wantContinue = opts.cont || process.env.REVIEW_GATE_CONTINUE === '1' || process.env.REVIEW_GATE_CONTINUE === 'true';
   const prevSessionId = (wantContinue && incrementalPlan.mode === 'incremental' && priorCkpt?.sessionId && SAFE_CONVERSATION_ID_RE.test(String(priorCkpt.sessionId)))
@@ -3400,6 +3470,7 @@ async function runCliReview(opts) {
     : '';
   const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
   const effSessionPersistence = accel.resolveEffectiveSessionPersistence(cfg.sessionPersistence);
+  const fileDiffs = accel.extractFileDiffMap(changes.rawDiffText || '');
   const shardPlan = accel.planReviewShards({
     changedFiles: changes.changedFiles,
     diffLength: (changes.text || '').length,
@@ -3407,9 +3478,25 @@ async function runCliReview(opts) {
     forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
     isContinue: Boolean(prevSessionId),
     isIncremental: incrementalPlan.mode === 'incremental',
-    parallelConfig: cfg.parallel
+    parallelConfig: cfg.parallel,
+    shardAttemptTimeoutMs: budgetCfg.shardAttemptTimeoutMs,
+    fileDiffs,
+    adaptive: {
+      attemptBudgetMs: adaptiveAttemptBudgetMs,
+      fixedOverheadChars: fixedPromptOverheadChars,
+      prepackChars: (prepackedContext?.text || '').length,
+      snapshots: currentSnapshots,
+      userRequest,
+      taskNotes,
+      maxWorkers: cfg.parallel?.maxWorkers,
+      maxBatchesPerRun: budgetCfg.maxBatchesPerRun,
+      enabled: accel.adaptiveShardingEnabled({ cfg, routeBackends }),
+      priorDeferredFiles: Array.isArray(priorCkpt?.coverage?.deferredFiles) ? priorCkpt.coverage.deferredFiles : [],
+      priorReviewedFiles: accel.resolvePriorReviewedFiles(priorCkpt, currentSnapshots),
+      priorReviewedParts: accel.resolvePriorReviewedParts(priorCkpt, currentSnapshots)
+    }
   });
-  const prompt = accel.buildDeterministicReviewPrompt(changes, {
+  const baseShardCoverage = accel.snapshotShardPlanCoverage(shardPlan); const prompt = accel.buildDeterministicReviewPrompt(changes, {
     userRequest,
     taskNotes,
     promptTemplate,
@@ -3421,12 +3508,15 @@ async function runCliReview(opts) {
 
   const rawTimeout = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
   const hasEnvTimeout = Number.isInteger(rawTimeout) && rawTimeout > 0;
-  const effectiveTimeoutMsTop = hasEnvTimeout
-    ? rawTimeout
-    : (opts.printTimeoutSec > 0 ? (opts.printTimeoutSec + 10) * 1000 : DEFAULT_TIMEOUT_MS);
+  const effectiveTimeoutMsTop = budgetCfg.totalTimeoutMs;
+  const configuredTimeoutSec = Number(cfg.timeoutSec);
   const effectivePrintTimeoutSec = hasEnvTimeout
     ? Math.max(MIN_PRINT_TIMEOUT_SEC, Math.min(MAX_PRINT_TIMEOUT_SEC, Math.round(rawTimeout / 1000)))
-    : (opts.printTimeoutSec > 0 ? opts.printTimeoutSec : DEFAULT_PRINT_TIMEOUT_SEC);
+    : (opts.printTimeoutSec > 0
+      ? Math.max(MIN_PRINT_TIMEOUT_SEC, Math.min(MAX_PRINT_TIMEOUT_SEC, opts.printTimeoutSec))
+      : (Number.isFinite(configuredTimeoutSec) && configuredTimeoutSec >= 5
+        ? Math.max(MIN_PRINT_TIMEOUT_SEC, Math.min(MAX_PRINT_TIMEOUT_SEC, Math.ceil(configuredTimeoutSec)))
+        : DEFAULT_PRINT_TIMEOUT_SEC));
 
   if (opts.dryRun) {
     process.stdout.write(`${JSON.stringify({
@@ -3493,7 +3583,8 @@ async function runCliReview(opts) {
       return;
     }
     const timeoutMs = effectiveTimeoutMsTop;
-    const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
+    const effectiveBudgetCfg = accel.resolveRunnerBudgetConfig({ cfg: effectiveCfg, defaultTimeoutMs: timeoutMs });
+    const stallTimeoutMs = effectiveBudgetCfg.stallTimeoutMs > 0 ? Math.min(timeoutMs, effectiveBudgetCfg.stallTimeoutMs) : 0;
     const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
 
     if (!quiet && modelPlan.skipped.length > 0) {
@@ -3511,15 +3602,8 @@ async function runCliReview(opts) {
       !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || /\bAGY_ERROR:/m.test(r.stderr || '') || !r.parsedText || !r.parsedText.trim()
     );
 
-    const overallDeadline = runStartedAt + timeoutMs;
+    const overallDeadline = runStartedAt + effectiveBudgetCfg.executionDeadlineMs;
     const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-    const modelSpecMod = await getBackends();
-    const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
-    const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
-    const anyCrossAgent = candidateModels.some((m) => modelSpecMod.parseAgentModelSpec(m, 'antigravity').isCrossAgent);
-    const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
-      ? backendCfg.backends
-      : ['cli'];
     const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
     const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
     const createdChildConvIds = new Set();
@@ -3562,8 +3646,23 @@ async function runCliReview(opts) {
         process.stderr.write('[Review Gate] Overall timeout budget exhausted; skipping remaining fallback model(s)\n');
         break;
       }
-      let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
-      let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      const hasFallbackAttempt = candidateSpecs.slice(candIdx + 1).some((s) => routeBackend !== 'cli' || !s.isCrossAgent) || accel.hasRunnableBackendAfter(routeBackends, routeBackendIdx, { candidateSpec: candidateSpecs[candIdx], allowUnenforcedOrca: cfg.allowUnenforcedOrca === true });
+      const fallbackReserveMs = accel.computeFallbackReserveMs(Math.max(0, remainingMs), {
+        hasFallback: hasFallbackAttempt,
+        reserveRatio: effectiveBudgetCfg.reserveRatio,
+        reserveFloorMs: effectiveBudgetCfg.reserveFloorMs,
+        reserveCapRatio: effectiveBudgetCfg.reserveCapRatio
+      });
+      const attemptCapMs = (shardPlan.enabled && routeBackend === 'cli') ? effectiveBudgetCfg.shardAttemptTimeoutMs : effectiveBudgetCfg.attemptTimeoutMs;
+      let passTimeoutMs = accel.computeAttemptTimeoutMs({
+        remainingMs: overallDeadline - Date.now(),
+        attemptCapMs,
+        reserveMs: fallbackReserveMs,
+        minMs: minFallbackBudgetMs
+      });
+      let passStallTimeoutMs = effectiveBudgetCfg.stallTimeoutMs > 0 ? Math.min(effectiveBudgetCfg.stallTimeoutMs, passTimeoutMs) : 0;
+      const minShardBudgetMs = Math.min(5_000, Math.floor(passTimeoutMs / 2));
+      const attemptDeadline = Math.min(overallDeadline, Date.now() + passTimeoutMs);
       const rawCandidateModel = candidateModels[candIdx];
       const spec = modelSpecMod.parseAgentModelSpec(rawCandidateModel, 'antigravity');
       activeModel = rawCandidateModel;
@@ -3623,9 +3722,17 @@ async function runCliReview(opts) {
             prompt,
             timeoutMs: passTimeoutMs,
             stallTimeoutMs: passStallTimeoutMs,
+            ttftTimeoutMs: effectiveBudgetCfg?.ttftTimeoutMs ?? accel.resolveTtftTimeoutMs(),
+            toolLoopRepeat: effectiveBudgetCfg?.toolLoopRepeat ?? accel.resolveToolLoopRepeat(),
+            toolGraceMs: effectiveBudgetCfg?.toolGraceMs,
+            toolLoopWindowMs: effectiveBudgetCfg?.toolLoopWindowMs,
+            coverageReviewed: Array.isArray(shardPlan.reviewedFiles) ? shardPlan.reviewedFiles.length : changes.changedFiles.length,
+            coverageTotal: Number(shardPlan.totalFiles) || changes.changedFiles.length,
+            deferredCount: Array.isArray(shardPlan.deferredFiles) ? shardPlan.deferredFiles.length : 0,
             agentName: spec.isCrossAgent ? undefined : agentName,
             mcpPolicy: effMcp,
             quiet,
+            runner: 'antigravity',
             onBackendStart: (b) => {
               activeBackend = String(b || '').trim().toLowerCase() || activeBackend;
               lastProgress.reads = 0;
@@ -3782,8 +3889,8 @@ async function runCliReview(opts) {
       }
 
       const runSingleAgyPass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {
-        const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
-        const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
+        let effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+        let effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? (effectiveBudgetCfg.stallTimeoutMs > 0 ? Math.min(effectiveBudgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0) : passStallTimeoutMs;
         const execPass = async (convId) => {
           const agyArgs = [];
           const addDirs = new Set();
@@ -3835,7 +3942,11 @@ async function runCliReview(opts) {
               if (effSessionPersistence !== 'keep') recordPendingAgyConversation(cid);
             }
           },
-          accel
+          accel,
+          budget: effectiveBudgetCfg,
+          coverageReviewed: Array.isArray(shardPlan.reviewedFiles) ? shardPlan.reviewedFiles.length : changes.changedFiles.length,
+          coverageTotal: Number(shardPlan.totalFiles) || changes.changedFiles.length,
+          deferredCount: Array.isArray(shardPlan.deferredFiles) ? shardPlan.deferredFiles.length : 0
         });
       };
         const trackConv = (r, resumedFromId = '') => {
@@ -3849,12 +3960,17 @@ async function runCliReview(opts) {
         let passRes = trackConv(await execPass(resumeId), resumeId);
         if (resumeId && isAgyResultFailed(passRes)) {
           if (!quiet) process.stderr.write('[Review Gate] Session --continue failed; falling back to fresh review...\n');
-          passRes = trackConv(await execPass(''));
+          const retryRemainingMs = attemptDeadline - Date.now();
+          if (retryRemainingMs > minFallbackBudgetMs) {
+            effectiveTimeoutMs = Math.max(minFallbackBudgetMs, Math.min(effectiveTimeoutMs, retryRemainingMs));
+            effectiveStallTimeoutMs = effectiveBudgetCfg.stallTimeoutMs > 0 ? Math.min(effectiveBudgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0;
+            passRes = trackConv(await execPass(''));
+          }
         }
         return passRes;
     };
 
-    if (shardPlan.enabled) {
+    if (shardPlan.enabled) { accel.restoreShardPlanCoverage(shardPlan, baseShardCoverage);
       const shardQueue = [...shardPlan.shards];
       const shardOutputs = new Array(shardPlan.shards.length);
       const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
@@ -3873,6 +3989,7 @@ async function runCliReview(opts) {
           lastActivity: next.lastActivity || prev.lastActivity
         };
         if (next.lastThinking !== undefined) agg.lastThinking = next.lastThinking;
+        if (next.warning !== undefined) agg.warning = next.warning;
         if (next.thinkingStep !== undefined) agg.thinkingStep = next.thinkingStep;
         if (next.model !== undefined) agg.model = next.model;
         for (const st of passStats.values()) {
@@ -3899,6 +4016,19 @@ async function runCliReview(opts) {
           const shard = shardQueue.shift();
           if (!shard) break;
           const shardIdx = shardPlan.shards.indexOf(shard);
+          const remainingMs = attemptDeadline - Date.now();
+          if (remainingMs <= minShardBudgetMs) {
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: false, deferred: true, shard,
+              text: '',
+              error: 'Review budget exhausted',
+              raw: null
+            };
+            continue;
+          }
           const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
           let shardChanges = changes;
           let shardPrepacked = prepackedContext;
@@ -3912,13 +4042,15 @@ async function runCliReview(opts) {
               accel
             });
             if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+            shardChanges = accel.restrictChangesToShard(shardChanges, shard);
             shardPrepacked = accel.collectPrepackedContext({
               cwd: effectiveCwd,
               gitRoot: shardChanges.gitRoot,
               changedFiles: shardChanges.changedFiles,
               fileMap: shardChanges.changedFileMap,
               repoFilesList: shardChanges.allRepoFiles,
-              skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+              skipRelSet: new Set(shardChanges.inlineFullFiles || []),
+              maxBundleChars: adaptivePrepackBudget
             });
             shardPrechecks = runPrechecks
               ? accel.runLocalStaticPrechecks({
@@ -3930,7 +4062,7 @@ async function runCliReview(opts) {
                 })
               : null;
           }
-          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
+          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles, { deferredFiles: shardPlan.deferredFiles || [] });
           const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
             userRequest,
             taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
@@ -3938,12 +4070,35 @@ async function runCliReview(opts) {
             prechecks: shardPrechecks,
             incrementalPlan,
             prepackedContext: shardPrepacked,
-            mcpMode: effMcp.mode
+            mcpMode: effMcp.mode,
+            coverage: (shardPlan?.deferredFiles || []).length
+              ? { partial: true, reviewedFiles: shardPlan.reviewedFiles || shard.files, deferredFiles: shardPlan.deferredFiles, totalFiles: shardPlan.totalFiles || changes.changedFiles.length }
+              : null
+          });
+          if (shardChanges.incompleteRange || attemptDeadline - Date.now() <= minShardBudgetMs) {
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: false, deferred: true, shard,
+              text: '',
+              error: 'Review budget exhausted',
+              raw: null
+            };
+            continue;
+          }
+          const shardRemainingMs = attemptDeadline - Date.now();
+          const shardTimeoutMs = accel.computeAttemptTimeoutMs({
+            remainingMs: shardRemainingMs,
+            attemptCapMs: Math.min(effectiveBudgetCfg.shardAttemptTimeoutMs, passTimeoutMs),
+            reserveMs: 0,
+            minMs: minShardBudgetMs
           });
           const r = await runSingleAgyPass(shardPrompt, {
             passPatchPath: shardChanges.patchPath,
             passExtraReadDirs: shardChanges.extraReadDirs,
-            passTracker: createPassTracker(shard.id)
+            passTracker: createPassTracker(shard.id),
+            timeoutOverrideMs: shardTimeoutMs
           });
           shardOutputs[shardIdx] = {
             id: shard.id,
@@ -3958,11 +4113,17 @@ async function runCliReview(opts) {
       });
       await Promise.all(workers);
 
-      const okShards = shardOutputs.filter((s) => s && !s.failed);
+      const { deferredShards, completedOutputs } = accel.reconcileShardCoverage(shardPlan, shardOutputs); shardOutputs.splice(0, shardOutputs.length, ...completedOutputs); const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
-      if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthRemainingMs = overallDeadline - Date.now();
-        if (synthRemainingMs >= 5_000) {
+      if (deferredShards.length === 0 && shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
+        const synthRemainingMs = attemptDeadline - Date.now();
+        const synthTimeoutMs = accel.computeAttemptTimeoutMs({
+          remainingMs: synthRemainingMs,
+          attemptCapMs: Math.min(effectiveBudgetCfg.shardAttemptTimeoutMs, passTimeoutMs),
+          reserveMs: 0,
+          minMs: 1000
+        });
+        if (synthTimeoutMs >= 5_000) {
           const synthPrompt = accel.buildSynthesisPrompt({
             allChangedFiles: changes.changedFiles,
             shardReports: okShards,
@@ -3971,12 +4132,13 @@ async function runCliReview(opts) {
             prechecks,
             promptTemplate,
             strategy: shardPlan.strategy || 'shard',
-            mcpMode: effMcp.mode
+            mcpMode: effMcp.mode,
+            coverage: shardPlan.coverage || null
           });
           synthRes = await runSingleAgyPass(synthPrompt, {
             passPatchPath: null,
             passTracker: createPassTracker('synthesis'),
-            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+            timeoutOverrideMs: synthTimeoutMs
           });
         } else {
           if (!quiet) {
@@ -4090,6 +4252,9 @@ async function runCliReview(opts) {
       }
     }
 
+    if (!failed && !res?.stalled && !res?.timedOut && shardPlan?.deferredFiles?.length && res?.parsedText) {
+      try { res.parsedText = accel.applyCoverageToVerdict(res.parsedText, shardPlan).text; } catch {}
+    }
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -4121,7 +4286,18 @@ async function runCliReview(opts) {
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
         sessionId: (failed || (!wantContinue && effSessionPersistence !== 'keep' && !warmReuseEnabled)) ? '' : (res.conversationId || ''),
-        files: currentSnapshots
+        files: currentSnapshots,
+        ...(!failed && shardPlan?.deferredFiles?.length
+          ? {
+              coverage: {
+                reviewedFiles: shardPlan.reviewedFiles || [],
+                reviewedParts: shardPlan.reviewedParts || [],
+                deferredFiles: shardPlan.deferredFiles,
+                totalFiles: shardPlan.totalFiles || changes.changedFiles.length,
+                round: (Number(priorCkpt?.coverage?.round) || 0) + 1
+              }
+            }
+          : {})
       });
     }
     if (!failed && !shardPlan.enabled && res.conversationId && (warmConvIds.has(String(res.conversationId).trim()) || (wantContinue && useCache && !hasUnreadableSnapshot))) {
@@ -4582,6 +4758,13 @@ async function main() {
     await ensureBackendsForModelKeys();
     const analysis = analyzeTurn(steps, config);
     if (analysis.needsReview) {
+      try {
+        const clearAccel = await getAccel();
+        const clearConvId = String(
+          payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || deriveConversationIdFromTranscript(transcriptPath) || resolveEnvConversationId()
+        ).trim();
+        clearAccel.clearPartialStopState({ runner: 'antigravity', sessionKey: clearConvId || String(transcriptPath || payload.cwd || 'default') });
+      } catch {}
       const targetHint = analysis.files.length ? ` (${analysis.files.map((f) => path.basename(f)).join(', ')})` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
       const packetConvId = String(
@@ -4745,12 +4928,23 @@ async function main() {
       }
       // Check all reports after the last edit (and after any newer OK CLI report); only nudge on completed reports
       // with real findings, never on runner errors or empty output.
-      const unresolvedReports = allReports.filter((r) => {
-        if (!r || r.status !== 'done' || !r.id || nudgedSet.has(r.id)) return false;
+      const isPartialReport = (r) => {
+        const v = String(r?.verdict || '').trim();
+        const t = String(r?.text || '');
+        return /^PARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;/i.test(v)
+          || /\bPARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(t);
+      };
+      const eligibleReports = allReports.filter((r) => {
+        if (!r || r.status !== 'done' || !r.id) return false;
         if (!isSubagentReport(r) && latestOkCliCreatedAt > 0 && Number(r.createdAt) <= latestOkCliCreatedAt) return false;
         const v = String(r.verdict || '').trim();
         if (!v || /^Empty output$/i.test(v) || /^OK\s*(?:—|--|-)\s*no issues/i.test(v)) return false;
-        return /^Issues found\b/i.test(v) || /\[(?:Critical|High|Medium)\]/i.test(String(r.text || ''));
+        return true;
+      });
+      const unresolvedReports = eligibleReports.filter((r) => {
+        if (nudgedSet.has(r.id)) return false;
+        if (isPartialReport(r) && !/\[(?:Critical|High|Medium)\]/i.test(String(r.text || ''))) return false;
+        return /^Issues found\b/i.test(String(r.verdict || '').trim()) || /\[(?:Critical|High|Medium)\]/i.test(String(r.text || ''));
       });
       if (unresolvedReports.length > 0) {
         const nextNudged = [...nudgedIds, ...unresolvedReports.map((r) => r.id)].slice(-50);
@@ -4762,6 +4956,31 @@ async function main() {
           reason: `[Review Gate] Kết quả review độc lập gần nhất vẫn còn lỗi/vấn đề chưa được xử lý (\`${verdictSummary}\`). Bạn PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ TRONG CÙNG LƯỢT với bản tóm tắt kết quả (TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận như "vá đi?" hay "tiếp tục không?"), kiểm chứng rồi chạy review xác nhận lại cho tới khi sạch lỗi. Chỉ được bỏ qua một mục nếu giải trình rõ lý do bác bỏ (false positive). Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.`
         })}\n`);
         return;
+      }
+      const stopAccel = await getAccel();
+      const latestEligible = eligibleReports[eligibleReports.length - 1] || null;
+      if (latestEligible && isPartialReport(latestEligible)) {
+        const partialBudget = stopAccel.resolveRunnerBudgetConfig({ cfg: config, defaultTimeoutMs: DEFAULT_TIMEOUT_MS });
+        const partialDecision = stopAccel.evaluatePartialStop({
+          text: `${String(latestEligible.verdict || '')}\n${String(latestEligible.text || '')}`,
+          runner: 'antigravity',
+          sessionKey: convKey,
+          maxBlocks: partialBudget.maxPartialStopBlocks
+        });
+        if (partialDecision.action === 'block') {
+          process.stdout.write(`${JSON.stringify({ decision: 'continue', reason: partialDecision.reason })}\n`);
+          return;
+        }
+        if (partialDecision.action === 'failopen') {
+          const useLegacyUserMarkdown = process.env.REVIEW_GATE_AGY_USER_MARKDOWN === '1' || process.env.REVIEW_GATE_AGY_USER_MARKDOWN === 'true';
+          const systemMessagePayload = useLegacyUserMarkdown
+            ? { systemMessage: '', metadata: { user_markdown: partialDecision.reason } }
+            : { systemMessage: partialDecision.reason };
+          process.stdout.write(`${JSON.stringify({ injectSteps: [{ systemMessage: systemMessagePayload }] })}\n`);
+          return;
+        }
+      } else {
+        stopAccel.clearPartialStopState({ runner: 'antigravity', sessionKey: convKey });
       }
     }
   } catch {

@@ -42,7 +42,7 @@ function harness({ installed = true, cli = true, verify = { ok: true, status: 0 
   const D = { askConsent: async () => true, assessVerify: () => { throw new Error('unexpected version verification'); } };
   const V = {
     result: (check, status, detail) => ({ check, status, detail }),
-    verifyFiles: () => [], verifyBinary: () => [], verifyConfigEntries: () => [],
+    verifyFiles: () => [], verifyBinary: () => [], verifyAcpAdapter: () => [], verifyConfigEntries: () => [],
     formatTable: () => '', summarize: () => ({ PASS: 0, WARN: 0, FAIL: 0, SKIP: 0 })
   };
   const sandbox = { U, R, D, V, ctx, path: path.posix, process: { env: { PATH: '/fake-bin', LOCALAPPDATA: '/fake-appdata' } }, inferConfiguredMcp: () => [], buildSelectedSpecs: () => [] };

@@ -25,8 +25,9 @@
 
 **Điểm mạnh đã có:**
 - Tích hợp gateway linh hoạt (`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`, `API_TIMEOUT_MS: "3000000"`).
-- `CLAUDE_CODE_NO_FLICKER: "1"`, `CLAUDE_CODE_USE_POWERSHELL_TOOL: "1"` (tự strip trên Unix), `autoCompactEnabled: false`.
+- `CLAUDE_CODE_NO_FLICKER: "1"`, `CLAUDE_CODE_USE_POWERSHELL_TOOL: "1"` (tự strip trên Unix). Installer không ghi đè `autoCompactEnabled` nữa: template không đặt key này và `preserveDefaultKeys` giữ giá trị live (Claude mặc định `true`; muốn tắt tự nén thì tự đặt `autoCompactEnabled: false` trong `~/.claude/settings.json`).
 - Bộ hook đầy đủ: `pre-tool.mjs` (trash guard), `check-in-guard.mjs`, `workspace-snapshot.mjs`, `memorix-gate.mjs` (kể cả `PreCompact`/`PostCompact`), `review-gate.mjs`, và HUD status line.
+- HUD `req` đo **thời gian xử lý request hiện tại**: reset khi có prompt mới, cộng liên tục gồm cả thời gian chờ tool/script/Review Gate, dừng khi `end_turn`/`turn_duration`/interrupt (interrupt không bị entry muộn làm chạy tiếp); job process-tool của Review Gate được ẩn khỏi dòng job-monitor để không lặp badge RG.
 - Phân tách rõ model mặc định (`sonnet[1m]`) và subagent model (`CLAUDE_CODE_SUBAGENT_MODEL: "sonnet[1m]"`).
 
 **Trước khi tinh chỉnh (đã bổ sung):**

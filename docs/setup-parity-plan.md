@@ -3,6 +3,8 @@
 > Mục tiêu người dùng: **mọi lệnh setup chạy cùng một thứ tự, cùng một bộ lựa chọn**; chỉ **instruction files** và các phần đặc thù của từng agent được khác nhau; **mọi option/công cụ được chọn phải thực sự được cài và được kiểm chứng**, không dừng ở việc hỏi.
 >
 > Trạng thái: **ĐÃ TRIỂN KHAI (v1.0.0)** — xem §13 để đối chiếu hạng mục nào đã xong.
+>
+> **Lưu ý:** các số test/kết quả kiểm thử rải trong tài liệu là mốc lịch sử của từng đợt triển khai. Trạng thái hiện tại của repo: `npm test` → `501 tests, 499 pass, 0 fail, 2 skipped` (2 ca opt-in env); `npm run validate` OK; kiểm tra máy thật bằng `--doctor`.
 
 
 ---
@@ -38,7 +40,7 @@ Nguồn:
 - Codex: `openai/codex` `docs/skills.md`, `docs/config.md` (nội dung đã chuyển sang learn.chatgpt.com)
 
 ### 0.1 Kết quả kiểm tra bổ sung
-- 36/36 `SKILL.md` có frontmatter `name` + `description`, `name` khớp tên thư mục → hợp lệ cho OpenCode/Claude/Antigravity. ✅
+- 56/56 `SKILL.md` có frontmatter `name` + `description`, `name` khớp tên thư mục → hợp lệ cho OpenCode/Claude/Antigravity. ✅
 - Nội dung "Global Rules" đang tồn tại ở **4 biến thể** (OMP tách `RULES.md`; Claude/Codex/OpenCode inline + lặp MCP Routing 2 lần; DSH inline thiếu MCP Routing; Antigravity không có).
 - Quy tắc ngôn ngữ trả lời: Claude/Codex/OpenCode = English, DSH = Vietnamese, OMP/Antigravity = **không có**.
 
@@ -287,7 +289,7 @@ Chuẩn hoá lệnh: `glab mcp serve` cho mọi agent (DSH đang `glab mcp`); me
 | Launcher | `install.ps1` / `install.sh` mỏng, cùng bộ option; shim `setup-*` deprecated |
 | Instruction files đúng chuẩn | OMP (AGENTS+RULES, bỏ SYSTEM.md), Claude (CLAUDE.md), OpenCode (AGENTS.md), Codex (AGENTS.md, bỏ CODEX.md), DSH (AGENTS.md), Antigravity (`~/.gemini/AGENTS.md`) |
 | Nội dung thống nhất | `templates/common/{global-rules,instructions}.md` + `templates/<agent>/extra.md`; 1 quy tắc ngôn ngữ, 1 khối MCP routing, không lặp |
-| Skills canonical | `skills/` (36 skills, 1 bản duy nhất); dọn `memorix-*` vào Thùng rác khi tắt |
+| Skills canonical | `skills/` (56 skills, 1 bản duy nhất); dọn `memorix-*` vào Thùng rác khi tắt |
 | DSH P0 | profile `~/.dsh/profiles/web`, credentials đúng schema, `cordis.patch.yml` sinh `- id: mcp-*` đúng cấu trúc |
 | Lọc MCP theo lựa chọn | JSON (`mcpServers`/`mcp`), TOML (`[mcp_servers.*]`), YAML (`- id: mcp-*`) — giữ server người dùng tự thêm |
 | Backup + an toàn | `.bak.<timestamp>` trên mọi OS; mọi xoá đi qua Recycle Bin/`~/.Trash` |
@@ -345,9 +347,9 @@ Bối cảnh: chạy thử installer trên HOME mô phỏng chứa chính file t
 | Giá trị đang chạy | `baseURL` mất, quay về default `http://localhost:20128/v1` | `preserveFromExisting: { baseURL: AI_BASE_URL }` — giữ endpoint thật trừ khi operator cấp `AI_BASE_URL` qua `.env`/`--env-file` (dùng `ctx.explicitVars`) |
 | DSH home layer | Không quản lý | `templates/dsh/home-patch.yml` + config `whenMcp: memorix` ⇒ chỉ ghi `~/.dsh/cordis.patch.yml` khi Memorix được chọn; insert item `memory-memorix` được diff theo id, plugin khác của user trong cùng `- insert:` được giữ |
 | DSH credentials | Ghi đè cả khi `--overwrite-all` (mất secret + records) | `preserve: 'sealed'` trong `writeConfig`: file tồn tại ⇒ **không bao giờ** ghi đè, kể cả `--overwrite-all` |
-| DSH danh sách rác | Chỉ dọn `memorix-*` | Prune **mọi** thư mục skills không có trong bộ chuẩn 36 (`delivery`, `skills/skills`) vào Thùng rác ở mỗi lần chạy |
+| DSH danh sách rác | Chỉ dọn `memorix-*` | Prune **mọi** thư mục skills không có trong bộ chuẩn 36 (`delivery`, `skills/skills`, lúc đó 36 skill — nay 56) vào Thùng rác ở mỗi lần chạy |
 | DSH chặn xoá cứng | Không có | Khối `plugins` trong manifest + `ensurePlugin()` (P10): check profile `package.json` (`dependencies` + `dsh.profile.bundles`) → skip nếu đã có → hỏi consent → `dsh plugin --profile web add cc-safety-net` → verify `cc-safety-net status`; tự tìm `pnpm` trong PATH hoặc `%LOCALAPPDATA%\pnpm\bin` |
-| OMP `config.yml` | Sẽ bị reset về default của template | `preserve: true` — không ghi; template đã được **đồng bộ ngược** từ máy thật (`advisor: custom/claude-opus-5:high`, `memory/smol/commit/tiny: sonnet-5:medium`, `agentModelOverrides.memory`, `snapcompact.systemPrompt: "agents-md,rules-md"` có quote, `advisor.enabled: false` để tắt built-in auto-review và bật per-session bằng `/advisor on`) |
+| OMP `config.yml` | Sẽ bị reset về default của template | Bỏ `preserve` — sync thường dùng `mergeOmpConfigYaml`: **live-wins mặc định** cho mọi block/scalar (consent `dev.autoqaConsent`, `computer.*`, `theme`, `task.*` siblings, `modelRoles.*`, `extensions` union, key lạ); chỉ key template-owned (`setupVersion`, `statusLine`) và key còn thiếu mới lấy từ template. `shellPath` chỉ render trên Windows. `models.yml` tương tự qua `mergeOmpModelsYaml` |
 | OMP `SYSTEM.md` | Vẫn còn (FAIL doctor) | P8 phát hiện → cảnh báo → chuyển Thùng rác |
 | Validator | Không kiểm tra plugin/credential template | Bắt buộc `plugins[].id/package/profile/installGuidance`, `credentialFile.template` tồn tại |
 | Test | 31 | **38**: merge giữ entry user + thay entry sở hữu, diff insert theo id, re-run dsh không mất entry/comment + prune skill, credentials không bị ghi đè, home patch chỉ ghi khi bật memorix, entry không sở hữu thắng template, `baseURL` preserve + override bằng `AI_BASE_URL` |

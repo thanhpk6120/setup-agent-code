@@ -3,6 +3,7 @@
 // `advisor-readonly` + `REVIEW_GATE_READONLY=1`, 30m timeout, raised context budgets,
 // and live `stderr` thinking/tool/heartbeat telemetry.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,6 +60,203 @@ const RUN_KNOWN_FLAGS = new Set([
   '--transcript', '--session', '--session-id', '--task', '--task-file', '--packet',
   '--full', '--no-cache', '--reset-checkpoint', '--continue', '--no-shard', '--no-precheck', '--'
 ]);
+
+const LIVE_STATUS_PREFIX = 'opencode-review-gate-live';
+const LIVE_STALE_MS = 60_000;
+const LIVE_FINISHED_TTL_MS = 20_000;
+const LIVE_TICK_MS = 2000;
+
+function isOwnedRegularFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeLiveFileAtomic(filePath, body) {
+  let existingUnsafe = false;
+  try {
+    fs.lstatSync(filePath);
+    if (!isOwnedRegularFile(filePath)) existingUnsafe = true;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') existingUnsafe = true;
+  }
+  if (existingUnsafe) return { ok: false, permanentError: true, failedTmpPath: '' };
+  const tmpPath = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  } catch {
+    return { ok: false, permanentError: false, failedTmpPath: '' };
+  }
+  let renamed = false;
+  let lastRenameErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      renamed = true;
+      break;
+    } catch (err) {
+      lastRenameErr = err;
+      if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < 2) {
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15); } catch {}
+        continue;
+      }
+      break;
+    }
+  }
+  if (renamed) return { ok: true, permanentError: false, failedTmpPath: '' };
+  try { fs.writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
+  let directOk = false;
+  let permanentError = ['EISDIR', 'ENOTDIR', 'EACCES', 'EROFS'].includes(lastRenameErr?.code);
+  if (process.platform === 'win32' && (lastRenameErr?.code === 'EPERM' || lastRenameErr?.code === 'EBUSY')) {
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isFile()) {
+        fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o600 });
+        directOk = true;
+      } else {
+        permanentError = true;
+      }
+    } catch (lstatErr) {
+      if (lstatErr?.code === 'ENOENT') {
+        try {
+          fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+          directOk = true;
+        } catch {}
+      }
+    }
+  } else if (!permanentError) {
+    try {
+      if (!fs.lstatSync(filePath).isFile()) permanentError = true;
+    } catch {}
+  }
+  return { ok: directOk, permanentError, failedTmpPath: tmpPath };
+}
+
+function computeLiveWorkspaceKey(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string') return '';
+  let resolved = path.resolve(dirPath);
+  try { resolved = fs.realpathSync(resolved); } catch {}
+  const norm = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return createHash('sha1').update(norm).digest('hex').slice(0, 12);
+}
+
+function isLivePidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+// Writes live progress for the OpenCode TUI HUD (`plugins/hud-activity/tui.tsx`), which polls
+// `<tmp>/opencode-review-gate-live-<workspaceHash>.json` and renders the elapsed timer.
+function createLiveStatusTracker({ cwd = '', gitRoot = '', model = '', sessionId = '', backend = '' } = {}) {
+  const targetFiles = [];
+  const seenKeys = new Set();
+  for (const dir of [cwd, gitRoot]) {
+    const key = computeLiveWorkspaceKey(dir);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    targetFiles.push(path.join(os.tmpdir(), `${LIVE_STATUS_PREFIX}-${key}.json`));
+  }
+  let finished = false;
+  let lastThrottledAt = 0;
+  const disabledTargets = new Set();
+  const pendingTrashTmpFiles = [];
+  const flushPendingTrashTmpFiles = () => {
+    while (pendingTrashTmpFiles.length > 0) {
+      const p = pendingTrashTmpFiles.shift();
+      try { trashFileSafe(p); } catch {}
+    }
+  };
+  const state = {
+    pid: process.pid,
+    sessionId: String(sessionId || '').trim(),
+    cwd: cwd ? realPathOrResolve(cwd) : process.cwd(),
+    model: model || 'unknown',
+    backend: String(backend || '').trim().toLowerCase(),
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    reads: 0,
+    thinkingTokens: 0,
+    thinkingChars: 0,
+    outputTokens: 0,
+    lastActivity: 'starting',
+    lastThinking: '',
+    lastMessage: '',
+    thinkingStep: '',
+    status: 'running',
+    finishedAt: null,
+    verdict: ''
+  };
+  const writeSnapshot = (patch = {}) => {
+    if (targetFiles.length === 0) return;
+    const now = Date.now();
+    Object.assign(state, patch, { updatedAt: now });
+    const selfKey = String(process.pid);
+    for (const filePath of targetFiles) {
+      if (disabledTargets.has(filePath)) continue;
+      let runs = {};
+      try {
+        const st = fs.lstatSync(filePath);
+        const ownerOk = process.platform === 'win32' || typeof process.getuid !== 'function' || st.uid === process.getuid();
+        if (!st.isFile() || st.isSymbolicLink() || !ownerOk) {
+          disabledTargets.add(filePath);
+          continue;
+        }
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (parsed && parsed.runs && typeof parsed.runs === 'object' && !Array.isArray(parsed.runs)) {
+          for (const [k, entry] of Object.entries(parsed.runs)) {
+            if (!entry || typeof entry !== 'object' || k === selfKey) continue;
+            const pidNum = Number(entry.pid ?? k);
+            const keepRunning = entry.status === 'running' && Number.isFinite(entry.updatedAt) && now - entry.updatedAt < LIVE_STALE_MS && isLivePidAlive(pidNum);
+            const keepDone = entry.status !== 'running' && (entry.status === 'done' || entry.status === 'error') && Number.isFinite(entry.finishedAt) && now - entry.finishedAt <= LIVE_FINISHED_TTL_MS;
+            if (keepRunning || keepDone) runs[k] = entry;
+          }
+        }
+      } catch {
+        runs = {};
+      }
+      runs[selfKey] = { ...state };
+      // Best-effort HUD telemetry: atomic write + ownership guard; never fail the review because of it.
+      const res = writeLiveFileAtomic(filePath, `${JSON.stringify({ version: 1, runs })}\n`);
+      if (res.failedTmpPath) {
+        pendingTrashTmpFiles.push(res.failedTmpPath);
+        if (pendingTrashTmpFiles.length >= 64) flushPendingTrashTmpFiles();
+      }
+      if (res.permanentError) disabledTargets.add(filePath);
+    }
+  };
+  return {
+    update(patch = {}) {
+      if (finished) return;
+      writeSnapshot(patch);
+    },
+    updateThrottled(patch = {}, minIntervalMs = 400) {
+      if (finished) return;
+      const now = Date.now();
+      if (now - lastThrottledAt < minIntervalMs) return;
+      lastThrottledAt = now;
+      writeSnapshot(patch);
+    },
+    finish({ status = 'done', verdict = '', ...rest } = {}) {
+      if (finished) return;
+      finished = true;
+      writeSnapshot({ ...rest, status, finishedAt: Date.now(), verdict });
+      flushPendingTrashTmpFiles();
+    }
+  };
+}
 
 function getConfigPath() {
   if (process.env.OPENCODE_REVIEW_GATE_CONFIG) return process.env.OPENCODE_REVIEW_GATE_CONFIG;
@@ -505,6 +703,64 @@ function loadReviewPromptTemplate() {
   return { path: null, text: '' };
 }
 
+const WIN_TRASH_FILE_PS = [
+  'Add-Type -AssemblyName Microsoft.VisualBasic',
+  'foreach ($p in @($env:REVIEW_GATE_TRASH_PATHS | ConvertFrom-Json)) {',
+  '  if ($p) { try { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin) } catch {} }',
+  '}'
+].join('; ');
+
+function trashFileSafe(filePath) {
+  if (!filePath) return;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', WIN_TRASH_FILE_PS], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env: { ...process.env, REVIEW_GATE_TRASH_PATHS: JSON.stringify([filePath]) },
+        stdio: ['ignore', 'ignore', 'ignore'],
+        windowsHide: true
+      });
+    } catch {}
+    return;
+  }
+  if (process.platform === 'darwin') {
+    const trashDir = path.join(os.homedir(), '.Trash');
+    try {
+      fs.mkdirSync(trashDir, { recursive: true });
+      fs.renameSync(filePath, path.join(trashDir, `${path.basename(filePath)}.${Date.now()}`));
+      return;
+    } catch {}
+  }
+  for (const [cmd, args] of [['gio', ['trash', filePath]], ['trash-put', [filePath]]]) {
+    try {
+      const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'ignore', 'ignore'] });
+      if (r.status === 0) return;
+    } catch {}
+  }
+  const xdgDataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  const xdgTrashFiles = path.join(xdgDataHome, 'Trash', 'files');
+  const xdgTrashInfo = path.join(xdgDataHome, 'Trash', 'info');
+  try {
+    fs.mkdirSync(xdgTrashFiles, { recursive: true });
+    fs.mkdirSync(xdgTrashInfo, { recursive: true });
+    const name = `${path.basename(filePath)}.${Date.now()}`;
+    const info = `[Trash Info]\nPath=${encodeURI(filePath)}\nDeletionDate=${new Date().toISOString().slice(0, 19)}\n`;
+    fs.writeFileSync(path.join(xdgTrashInfo, `${name}.trashinfo`), info, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(filePath, path.join(xdgTrashFiles, name));
+    return;
+  } catch {
+    // Ignore EXDEV across tmpfs/home filesystems; content was already zeroed.
+  }
+  // Content was already zeroed by writeLiveFileAtomic; leave the empty temp for OS cleanup if soft-delete is unavailable.
+}
+
 function trashDirSafe(dirPath) {
   if (!dirPath || !fs.existsSync(dirPath)) return;
   if (process.platform === 'win32') {
@@ -663,6 +919,12 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS }) {
   const sections = [];
   let hasPartialContent = false;
   const multiRepo = repoGroups.size > 1;
+  const repoLabels = new Map();
+  for (const root of repoGroups.keys()) {
+    const base = path.basename(root);
+    const duplicate = [...repoGroups.keys()].some((other) => other !== root && path.basename(other) === base);
+    repoLabels.set(root, duplicate ? `${base}#${createHash('sha1').update(root).digest('hex').slice(0, 6)}` : base);
+  }
   const changedFiles = [];
   const changedFileMap = {};
   const seenChangedFiles = new Set();
@@ -692,8 +954,8 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS }) {
 
   for (const [canonicalGitRoot, inRepoFiles] of repoGroups.entries()) {
     const isWholeRepo = inRepoFiles.length === 0;
-    const repoPrefix = multiRepo ? `${path.basename(canonicalGitRoot)}/` : '';
-    const repoSuffix = multiRepo ? ` (${path.basename(canonicalGitRoot)})` : '';
+    const repoPrefix = multiRepo ? `${repoLabels.get(canonicalGitRoot)}/` : '';
+    const repoSuffix = multiRepo ? ` (${repoLabels.get(canonicalGitRoot)})` : '';
     const relTargets = inRepoFiles.map((abs) => path.relative(canonicalGitRoot, abs));
     const codeRelTargets = [];
     const codeAbsTargets = [];
@@ -736,7 +998,7 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS }) {
       if (expanded.partial) hasPartialContent = true;
       if (expanded.diffFlags) diffFlagsUsed = expanded.diffFlags;
       if (diffText && diffText.trim()) {
-        rawDiffChunks.push(diffText.trim());
+        rawDiffChunks.push(multiRepo ? `=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}` : diffText.trim());
         sections.push(`=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}`);
         if (isWholeRepo) {
           const nameOut = hasHead
@@ -835,7 +1097,7 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS }) {
 
   const editedDirs = new Set();
   for (const [canonicalGitRoot, inRepoFiles] of repoGroups.entries()) {
-    const repoPrefix = multiRepo ? `${path.basename(canonicalGitRoot)}/` : '';
+    const repoPrefix = multiRepo ? `${repoLabels.get(canonicalGitRoot)}/` : '';
     for (const abs of inRepoFiles) {
       const rel = path.relative(canonicalGitRoot, abs).replace(/\\/g, '/');
       const slash = rel.lastIndexOf('/');
@@ -846,7 +1108,7 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS }) {
   const otherRepoFiles = [];
   const seenRepoFiles = new Set();
   for (const canonicalGitRoot of repoGroups.keys()) {
-    const repoPrefix = multiRepo ? `${path.basename(canonicalGitRoot)}/` : '';
+    const repoPrefix = multiRepo ? `${repoLabels.get(canonicalGitRoot)}/` : '';
     const lsOut = runGit(['ls-files', '--cached', '--others', '--exclude-standard', '-z'], canonicalGitRoot);
     if (!lsOut) continue;
     for (const rel of lsOut.split('\0')) {
@@ -1039,18 +1301,21 @@ function resolveHeartbeatMs() {
 function summarizeReviewVerdict(parsedText) {
   const trimmed = String(parsedText || '').trim();
   if (!trimmed) return 'Empty output';
-  const countTag = (tag) => (trimmed.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
+  const proseForCounts = trimmed.replace(/`[^`\n]*`/g, ' ');
+  const countTag = (tag) => (proseForCounts.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
   const critical = countTag('Critical');
   const high = countTag('High');
   const medium = countTag('Medium');
   if (critical + high + medium > 0) {
     return `Issues found (Critical: ${critical}, High: ${high}, Medium: ${medium})`;
   }
+  const partialLine = trimmed.split(/\r?\n/).find((line) => /^\s*`?PARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(line));
+  if (partialLine) return partialLine.trim().slice(0, 240);
   if (/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(trimmed)) return 'OK — no issues';
   return 'Review feedback returned';
 }
 
-function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, extraEnv = {} }) {
+function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, extraEnv = {}, liveTracker = null, budget = null, coverageReviewed = undefined, coverageTotal = undefined, deferredCount = undefined }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -1064,10 +1329,10 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
     let stderr = '';
     let lineBuf = '';
     let hardTimer = null;
-    let stallTimer = null;
     let heartbeatTimer = null;
     const startTime = Date.now();
     let toolCount = 0;
+    const activeToolSigs = new Map();
     let totalThinkingChars = 0;
     let totalReasoningTokens = 0;
     let totalOutputTokens = 0;
@@ -1101,6 +1366,8 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
       if (thinkBuf.length > 1024) thinkBuf = thinkBuf.slice(-1024);
       const clean = thinkBuf.replace(/\s+/g, ' ').trim();
       const now = Date.now();
+      noteProgress({ kind: 'thinking', thinkingChars: totalThinkingChars, reads: toolCount, lastActivity: 'thinking' });
+      liveTracker?.updateThrottled({ lastActivity: 'thinking', lastThinking: clean.slice(-200), thinkingChars: totalThinkingChars, reads: toolCount });
       const shouldFlush = (lastThinkEmitAt === 0 && (clean.length >= 40 || (thinkBuf.includes('\n') && clean.length >= 12)))
         || (lastThinkEmitAt > 0 && now - lastThinkEmitAt >= 3000 && clean.length >= 12);
       if (shouldFlush) flushThinking(12);
@@ -1173,6 +1440,7 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
       inThinkTag = false;
       const joined = currentTextParts.join('');
       if (joined.trim()) lastNonEmptyText = joined;
+      if (lastNonEmptyText.trim()) liveTracker?.updateThrottled({ lastMessage: lastNonEmptyText.replace(/\s+/g, ' ').trim().slice(-200) });
       currentTextParts = [];
     };
 
@@ -1195,35 +1463,44 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
       windowsHide: true
     });
 
-    const bumpProgress = () => {
-      if (settled || !(stallTimeoutMs > 0)) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (settled) return;
-        stalled = true;
-        timedOut = true;
-        accel.recordWatchdogTimeout('opencode', {
-          reason: 'stalled_no_progress',
-          pid: child.pid,
-          model,
-          backend: 'cli',
-          stalledAfterMs: stallTimeoutMs,
-          timeoutMs,
-          elapsedMs: Date.now() - startTime,
-          lastActivity
-        }, { quiet });
-        killProcessTree(child.pid);
-        finish(1);
-      }, stallTimeoutMs);
-      stallTimer.unref?.();
-    };
-    bumpProgress();
+    const progressTracker = accel.createProgressTracker({
+      runner: 'opencode',
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      timeoutMs,
+      stallTimeoutMs,
+      ttftTimeoutMs: budget?.ttftTimeoutMs ?? accel.resolveTtftTimeoutMs(),
+      toolGraceMs: budget?.toolGraceMs ?? accel.resolveToolGraceMs(stallTimeoutMs),
+      toolLoopRepeat: budget?.toolLoopRepeat ?? accel.resolveToolLoopRepeat(),
+      toolLoopWindowMs: budget?.toolLoopWindowMs ?? accel.resolveToolLoopWindowMs(),
+      kill: () => { stalled = true; timedOut = true; try { killProcessTree(child.pid); } catch {} },
+      onStall: () => { try { finish(1); } catch {} },
+      quiet,
+      waitForReady: true
+    });
+    const warningWatcher = accel.createTimeoutWarningWatcher({
+      runner: 'opencode',
+      timeoutMs,
+      thresholdPct: budget?.warningThresholdPct ?? accel.resolveWarningThresholdPct(),
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      phase: 'cli-pass',
+      coverageReviewed,
+      coverageTotal,
+      deferredCount,
+      quiet,
+      onWarning: () => { try { liveTracker?.update({ warning: 'approaching timeout' }); } catch {} }
+    });
+    const noteProgress = (event) => { try { progressTracker.note(event); } catch {} };
 
     if (heartbeatMs > 0) {
       heartbeatTimer = setInterval(() => {
         const thinkMeta = totalReasoningTokens > 0
           ? `, reasoning: ${totalReasoningTokens} tok`
           : (totalThinkingChars > 0 ? `, thinking: ${totalThinkingChars} chars` : '');
+        liveTracker?.update({ lastActivity, reads: toolCount, thinkingChars: totalThinkingChars, thinkingTokens: totalReasoningTokens });
         emitProgress(`[${formatElapsed(Date.now() - startTime)}] Still reviewing (model: ${model}, tools: ${toolCount}${thinkMeta}, last: ${lastActivity})...`);
       }, heartbeatMs);
       heartbeatTimer.unref?.();
@@ -1233,7 +1510,8 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
-      clearTimeout(stallTimer);
+      try { progressTracker.stop(); } catch {}
+      try { warningWatcher.stop(); } catch {}
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       try { child.stdout?.destroy(); } catch {}
       try { child.stderr?.destroy(); } catch {}
@@ -1292,6 +1570,9 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
           commitStepText();
           if (msgId) currentMsgId = msgId;
           lastActivity = 'analyzing / thinking';
+          try { progressTracker.markReady?.(); } catch {}
+          noteProgress({ kind: 'step', thinkingChars: totalThinkingChars, thinkingTokens: totalReasoningTokens, reads: toolCount, lastActivity });
+          liveTracker?.update({ lastActivity, reads: toolCount, thinkingChars: totalThinkingChars });
           if (!emittedStepStart) {
             emittedStepStart = true;
             emitProgress(`[${formatElapsed(Date.now() - startTime)}] Step started — model is analyzing...`);
@@ -1302,6 +1583,7 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
           const oTok = Number(part?.tokens?.output) || 0;
           totalReasoningTokens += rTok;
           totalOutputTokens += oTok;
+          noteProgress({ kind: 'text', thinkingTokens: totalReasoningTokens, outputTokens: totalOutputTokens, lastActivity });
           if (rTok > 0 || oTok > 0) {
             emitProgress(`[${formatElapsed(Date.now() - startTime)}] Step done (reasoning: ${rTok} tok, output: ${oTok} tok)`);
           }
@@ -1325,6 +1607,7 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
           }
           if (chunk) {
             totalThinkingChars += chunk.length;
+            noteProgress({ kind: 'thinking', thinkingChars: totalThinkingChars, reads: toolCount, lastActivity: 'thinking' });
             pushThinking(chunk);
           }
           if (part?.time?.end) {
@@ -1332,20 +1615,69 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
           }
         } else if (obj.type === 'tool_use' || part?.type === 'tool') {
           const tName = part?.tool || obj.tool || 'tool';
-          const target = part?.state?.input?.filePath || part?.state?.input?.path || part?.state?.input?.pattern || '';
+          const toolState = part?.state || obj.state || {};
+          const toolStatus = String(toolState.status || '').toLowerCase();
+          const toolInput = toolState.input || {};
+          const hasToolInput = Boolean(toolInput && typeof toolInput === 'object' && Object.keys(toolInput).length > 0);
+          const target = toolInput.filePath || toolInput.path || toolInput.pattern || toolInput.command || '';
           const callKey = part?.callID || part?.id || obj.callID || obj.id || `${tName}:${target}`;
-          if (!seenToolCalls.has(callKey)) {
+          const toolSig = () => {
+            const sigParts = [toolInput.filePath, toolInput.path, toolInput.pattern, toolInput.query, toolInput.command, toolInput.offset, toolInput.startLine, toolInput.start_line, toolInput.line, toolInput.limit]
+              .filter((v) => v !== undefined && v !== null && v !== '')
+              .map((v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : JSON.stringify(v)));
+            for (const [k, v] of Object.entries(toolInput).sort(([a], [b]) => a.localeCompare(b))) {
+              if (/^(?:content|text|body|patch|raw)$/i.test(k) || v === undefined || v === null || v === '') continue;
+              sigParts.push(`${k}=${(typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : JSON.stringify(v)).slice(0, 100)}`);
+              if (sigParts.join('|').length > 280) break;
+            }
+            return `${tName}:${sigParts.join('|')}`;
+          };
+          const registerTool = (terminal) => {
             flushThinking(4);
             seenToolCalls.add(callKey);
             toolCount += 1;
             lastActivity = target ? `${tName} ${String(target).slice(0, 64)}` : String(tName);
+            const sig = toolSig();
+            if (terminal) {
+              try { progressTracker.toolStart(sig, { reads: toolCount, thinkingChars: totalThinkingChars, lastActivity }); } catch {}
+              try { progressTracker.toolEnd(sig); } catch {}
+            } else {
+              activeToolSigs.set(callKey, sig);
+              try { progressTracker.toolStart(sig, { reads: toolCount, thinkingChars: totalThinkingChars, lastActivity }); } catch {}
+            }
+            liveTracker?.update({ lastActivity, reads: toolCount, thinkingChars: totalThinkingChars });
             emitProgress(`[${formatElapsed(Date.now() - startTime)}] ${lastActivity}`);
+          };
+          if (toolStatus === 'completed' || toolStatus === 'error' || toolStatus === 'failed') {
+            const activeSig = activeToolSigs.get(callKey);
+            if (activeSig) {
+              activeToolSigs.delete(callKey);
+              try { progressTracker.toolEnd(activeSig); } catch {}
+            } else if (!seenToolCalls.has(callKey)) {
+              registerTool(true);
+            }
+          } else if (toolStatus === 'pending' && !hasToolInput) {
+            // Wait for the running/completed event that carries the real tool input.
+          } else if (!seenToolCalls.has(callKey)) {
+            registerTool(false);
+          } else if (hasToolInput && activeToolSigs.has(callKey)) {
+            const prevSig = activeToolSigs.get(callKey);
+            const nextSig = toolSig();
+            if (nextSig !== prevSig && nextSig !== `${tName}:`) {
+              activeToolSigs.set(callKey, nextSig);
+              try { progressTracker.toolEnd(prevSig); } catch {}
+              try { progressTracker.toolStart(nextSig, { reads: toolCount, thinkingChars: totalThinkingChars, lastActivity }); } catch {}
+            }
           }
         } else if (
           (obj.type === 'text' && typeof (delta || part?.text) === 'string')
           || (obj.type === 'message.part.updated' && part?.type === 'text' && typeof (delta || part?.text) === 'string')
           || (typeof obj.text === 'string' && !obj.type?.includes('reasoning'))
         ) {
+          for (const activeSig of activeToolSigs.values()) {
+            try { progressTracker.toolEnd(activeSig); } catch {}
+          }
+          activeToolSigs.clear();
           if (msgId && currentMsgId && msgId !== currentMsgId) {
             commitStepText();
           }
@@ -1374,6 +1706,7 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
             flushThinking(4);
             currentTextParts.push(cleanChunk);
             lastActivity = 'writing review';
+            noteProgress({ kind: 'text', lastActivity });
           }
         }
       } catch {
@@ -1383,7 +1716,6 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      if (chunk && chunk.length > 0) bumpProgress();
       lineBuf += chunk;
       let nlIdx;
       while ((nlIdx = lineBuf.indexOf('\n')) !== -1) {
@@ -1395,7 +1727,6 @@ function spawnOpenCodeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
-      if (chunk && chunk.length > 0) bumpProgress();
       if (stderr.length < 1024 * 1024) stderr += chunk.slice(0, 1024 * 1024 - stderr.length);
     });
 
@@ -1450,6 +1781,15 @@ async function runCliReview(opts) {
     candidateModels = modelPlan.candidates;
   }
   const rawModel = candidateModels[0];
+  const modelSpecMod = await getBackends();
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
+  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+  const candidateSpecs = candidateModels.map((m) => modelSpecMod.parseAgentModelSpec(m, 'opencode'));
+  const anyCrossAgent = candidateSpecs.some((s) => s.isCrossAgent);
+  const routeBackendsRaw = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+    ? backendCfg.backends
+    : ['cli'];
+  const routeBackends = routeBackendsRaw;
   let packetData = null;
   let resolvedPacketPath = null;
   let packetToCleanup = null;
@@ -1473,6 +1813,9 @@ async function runCliReview(opts) {
   }
 
   let changes = null;
+  let liveTracker = null;
+  let liveVerdict = '';
+  let liveFailed = false;
   const extraTempPatchPaths = [];
 
   try {
@@ -1517,8 +1860,18 @@ async function runCliReview(opts) {
   const userRequest = useSeparateTaskNotes
     ? transcriptUserRequest
     : (explicitNotes || transcriptUserRequest || '').trim();
-  const taskNotes = useSeparateTaskNotes ? explicitNotes : '';
+  let taskNotes = useSeparateTaskNotes ? explicitNotes : '';
   const promptTemplate = loadReviewPromptTemplate();
+  const budgetCfg = accel.resolveRunnerBudgetConfig({ cfg, defaultTimeoutMs: DEFAULT_TIMEOUT_MS });
+  const fixedPromptOverheadChars = (promptTemplate?.text?.length || 0) + 4000;
+  const adaptiveReserveMs = accel.computeFallbackReserveMs(budgetCfg.totalTimeoutMs, {
+    hasFallback: candidateSpecs.slice(1).some((s) => routeBackends[0] !== 'cli' || !s.isCrossAgent) || accel.hasRunnableBackendAfter(routeBackends, 0, { candidateSpec: candidateSpecs[0], allowUnenforcedOrca: cfg.allowUnenforcedOrca === true }),
+    reserveRatio: budgetCfg.reserveRatio,
+    reserveFloorMs: budgetCfg.reserveFloorMs,
+    reserveCapRatio: budgetCfg.reserveCapRatio
+  });
+  const adaptiveAttemptBudgetMs = Math.max(30_000, Math.min(budgetCfg.shardAttemptTimeoutMs, budgetCfg.totalTimeoutMs - budgetCfg.safetyMarginMs - adaptiveReserveMs));
+  const adaptivePrepackBudget = accel.computeAdaptivePrepackBudget({ attemptBudgetMs: adaptiveAttemptBudgetMs, fixedOverheadChars: fixedPromptOverheadChars });
   const agentName = resolveReadOnlyAgentName(effectiveCwd, changes.gitRoot);
   const runPrechecks = !opts.noPrecheck && process.env.REVIEW_GATE_NO_PRECHECK !== '1' && process.env.REVIEW_GATE_NO_PRECHECK !== 'true';
   const prechecks = runPrechecks
@@ -1546,6 +1899,10 @@ async function runCliReview(opts) {
     useCache,
     resetCheckpoint: resetCkpt
   });
+  const priorPartialBlock = accel.buildPriorPartialFindingsBlock(priorCkpt);
+  if (priorPartialBlock) {
+    taskNotes = [taskNotes, priorPartialBlock].filter(Boolean).join('\n\n');
+  }
   const currentSnapshots = accel.buildFileSnapshots({
     cwd: effectiveCwd,
     gitRoot: changes.gitRoot,
@@ -1562,7 +1919,7 @@ async function runCliReview(opts) {
     model: rawModel,
     currentSnapshots,
     totalDiffLines,
-    forceFull,
+    forceFull: forceFull || (Array.isArray(priorCkpt?.coverage?.deferredFiles) && priorCkpt.coverage.deferredFiles.length > 0),
     resetCheckpoint: resetCkpt,
     multiRepo: Boolean(changes.multiRepo)
   });
@@ -1575,12 +1932,14 @@ async function runCliReview(opts) {
     changedFiles: prepackedTargets,
     fileMap: changes.changedFileMap,
     repoFilesList: changes.allRepoFiles,
-    skipRelSet: new Set(changes.inlineFullFiles || [])
+    skipRelSet: new Set(changes.inlineFullFiles || []),
+    maxBundleChars: adaptivePrepackBudget
   });
   const wantContinue = opts.cont || process.env.REVIEW_GATE_CONTINUE === '1' || process.env.REVIEW_GATE_CONTINUE === 'true';
   const prevSessionId = (wantContinue && incrementalPlan.mode === 'incremental' && priorCkpt?.sessionId && /^[A-Za-z0-9_-]{4,128}$/.test(String(priorCkpt.sessionId)))
     ? String(priorCkpt.sessionId)
     : '';
+  const fileDiffs = accel.extractFileDiffMap(changes.rawDiffText || '');
   const shardPlan = accel.planReviewShards({
     changedFiles: changes.changedFiles,
     diffLength: (changes.text || '').length,
@@ -1588,7 +1947,23 @@ async function runCliReview(opts) {
     forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
     isContinue: Boolean(prevSessionId),
     isIncremental: incrementalPlan.mode === 'incremental',
-    parallelConfig: cfg.parallel
+    parallelConfig: cfg.parallel,
+    shardAttemptTimeoutMs: budgetCfg.shardAttemptTimeoutMs,
+    fileDiffs,
+    adaptive: {
+      attemptBudgetMs: adaptiveAttemptBudgetMs,
+      fixedOverheadChars: fixedPromptOverheadChars,
+      prepackChars: (prepackedContext?.text || '').length,
+      snapshots: currentSnapshots,
+      userRequest,
+      taskNotes,
+      maxWorkers: cfg.parallel?.maxWorkers,
+      maxBatchesPerRun: budgetCfg.maxBatchesPerRun,
+      enabled: accel.adaptiveShardingEnabled({ cfg, routeBackends }),
+      priorDeferredFiles: Array.isArray(priorCkpt?.coverage?.deferredFiles) ? priorCkpt.coverage.deferredFiles : [],
+      priorReviewedFiles: accel.resolvePriorReviewedFiles(priorCkpt, currentSnapshots),
+      priorReviewedParts: accel.resolvePriorReviewedParts(priorCkpt, currentSnapshots)
+    }
   });
 function stripJsonCommentsAndTrailingCommas(input) {
   const src = String(input || '').replace(/^\uFEFF/, '');
@@ -1824,7 +2199,7 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
       ? { OPENCODE_REVIEW_GATE_CONFIG: path.resolve(getConfigPath()) }
       : {})
   };
-  const prompt = accel.buildDeterministicReviewPrompt(changes, {
+  const baseShardCoverage = accel.snapshotShardPlanCoverage(shardPlan); const prompt = accel.buildDeterministicReviewPrompt(changes, {
     userRequest,
     taskNotes,
     promptTemplate,
@@ -1854,7 +2229,7 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
       hasUserRequest: Boolean(userRequest),
       hasTaskNotes: Boolean(taskNotes),
       readOnly: true,
-      timeoutSec: DEFAULT_TIMEOUT_SEC,
+      timeoutSec: accel.resolveDisplayTimeoutSec({ cfg, defaultTimeoutSec: DEFAULT_TIMEOUT_SEC }),
       promptChars: prompt.length,
       accel: {
         diffFlags: changes.diffFlags || ['--unified=3'],
@@ -1885,10 +2260,17 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
 
   const ocBin = process.env.REVIEW_GATE_OPENCODE_BIN || 'opencode';
   const target = resolveCliBinary(ocBin);
-  const rawTimeout = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
-  const timeoutMs = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_TIMEOUT_MS;
-  const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
+  const timeoutMs = budgetCfg.totalTimeoutMs;
+  const stallTimeoutMs = budgetCfg.stallTimeoutMs;
   const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
+  liveTracker = createLiveStatusTracker({
+    cwd: effectiveCwd,
+    gitRoot: changes.gitRoot,
+    model: rawModel,
+    sessionId: parentSessionId !== 'default' ? parentSessionId : '',
+    backend: (Array.isArray(cfg.backends) && cfg.backends[0]) || 'cli'
+  });
+  liveTracker.update({ message: 'preparing review...' });
   if (!quiet && modelPlan.skipped.length > 0) {
     const skippedSummary = modelPlan.skipped
       .map((s) => `${s.model} (${s.reason}, ${accel.formatCooldownRemaining(s.remainingMs)} left)`)
@@ -1904,15 +2286,8 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
     !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim()
   );
 
-  const overallDeadline = Date.now() + timeoutMs;
+  const overallDeadline = Date.now() + budgetCfg.executionDeadlineMs;
   const minFallbackBudgetMs = Math.min(5_000, Math.max(500, Math.floor(timeoutMs / 4)));
-  const modelSpecMod = await getBackends();
-  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
-  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
-  const anyCrossAgent = candidateModels.some((m) => modelSpecMod.parseAgentModelSpec(m, 'opencode').isCrossAgent);
-  const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
-    ? backendCfg.backends
-    : ['cli'];
   const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
   const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
   let totalAttempts = 0;
@@ -1931,32 +2306,93 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         backendUnavailable = false;
         break;
       }
-      let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
-      let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+      const hasFallbackAttempt = candidateSpecs.slice(candIdx + 1).some((s) => routeBackend !== 'cli' || !s.isCrossAgent) || accel.hasRunnableBackendAfter(routeBackends, routeBackends.indexOf(routeBackend), { candidateSpec: candidateSpecs[candIdx], allowUnenforcedOrca: cfg.allowUnenforcedOrca === true });
+      const fallbackReserveMs = accel.computeFallbackReserveMs(Math.max(0, remainingMs), {
+        hasFallback: hasFallbackAttempt,
+        reserveRatio: budgetCfg.reserveRatio,
+        reserveFloorMs: budgetCfg.reserveFloorMs,
+        reserveCapRatio: budgetCfg.reserveCapRatio
+      });
+      const attemptCapMs = (shardPlan.enabled && routeBackend === 'cli') ? budgetCfg.shardAttemptTimeoutMs : budgetCfg.attemptTimeoutMs;
+      let passTimeoutMs = accel.computeAttemptTimeoutMs({
+        remainingMs: overallDeadline - Date.now(),
+        attemptCapMs,
+        reserveMs: fallbackReserveMs,
+        minMs: minFallbackBudgetMs
+      });
+      let passStallTimeoutMs = budgetCfg.stallTimeoutMs > 0 ? Math.min(budgetCfg.stallTimeoutMs, passTimeoutMs) : 0;
+      const minShardBudgetMs = Math.min(5_000, Math.floor(passTimeoutMs / 2));
+      const attemptDeadline = Math.min(overallDeadline, Date.now() + passTimeoutMs);
       const rawCandidateModel = candidateModels[candIdx];
       const spec = modelSpecMod.parseAgentModelSpec(rawCandidateModel, 'opencode');
       activeModel = rawCandidateModel;
       totalAttempts += 1;
+      liveTracker.update({ model: activeModel, backend: routeBackend, message: `starting ${routeBackend} review...` });
 
       if (routeBackend !== 'cli' && backendsMod) {
-        const chainRes = await backendsMod.runBackendChain({
-          config: { ...cfg, backends: [routeBackend] },
-          targetAgent: spec.targetAgent,
-          isCrossAgent: spec.isCrossAgent,
-          model: spec.model,
-          effort: spec.effort || '',
-          cwd: effectiveCwd,
-          parentSessionId,
-          prompt,
-          timeoutMs: passTimeoutMs,
-          stallTimeoutMs: passStallTimeoutMs,
-          agentName: spec.isCrossAgent ? undefined : agentName,
-          mcpPolicy: effMcp,
-          quiet
-        });
+        let activeBackend = routeBackend;
+        const lastProgress = {
+          reads: 0,
+          lastActivity: `reviewing via ${spec.targetAgent}`,
+          lastThinking: '',
+          lastMessage: '',
+          thinkingStep: ''
+        };
+        liveTracker.update({ status: 'running', backend: activeBackend, ...lastProgress });
+        // Keep live HUD fresh while ACP/Orca runs (no CLI stream events in this path).
+        const liveTick = setInterval(() => {
+          liveTracker.update({ status: 'running', backend: activeBackend, ...lastProgress });
+        }, LIVE_TICK_MS);
+        liveTick.unref?.();
+        let chainRes;
+        try {
+          chainRes = await backendsMod.runBackendChain({
+            config: { ...cfg, backends: [routeBackend] },
+            targetAgent: spec.targetAgent,
+            isCrossAgent: spec.isCrossAgent,
+            model: spec.model,
+            effort: spec.effort || '',
+            cwd: effectiveCwd,
+            parentSessionId,
+            prompt,
+            timeoutMs: passTimeoutMs,
+            stallTimeoutMs: passStallTimeoutMs,
+            ttftTimeoutMs: budgetCfg?.ttftTimeoutMs ?? accel.resolveTtftTimeoutMs(),
+            toolLoopRepeat: budgetCfg?.toolLoopRepeat ?? accel.resolveToolLoopRepeat(),
+            toolGraceMs: budgetCfg?.toolGraceMs,
+            toolLoopWindowMs: budgetCfg?.toolLoopWindowMs,
+            coverageReviewed: Array.isArray(shardPlan.reviewedFiles) ? shardPlan.reviewedFiles.length : changes.changedFiles.length,
+            coverageTotal: Number(shardPlan.totalFiles) || changes.changedFiles.length,
+            deferredCount: Array.isArray(shardPlan.deferredFiles) ? shardPlan.deferredFiles.length : 0,
+            agentName: spec.isCrossAgent ? undefined : agentName,
+            mcpPolicy: effMcp,
+            quiet,
+            runner: 'opencode',
+            onBackendStart: (b) => {
+              activeBackend = String(b || '').trim().toLowerCase() || activeBackend;
+              lastProgress.reads = 0;
+              lastProgress.lastActivity = `reviewing via ${spec.targetAgent}`;
+              lastProgress.lastThinking = '';
+              lastProgress.lastMessage = '';
+              lastProgress.thinkingStep = '';
+              liveTracker.update({ status: 'running', backend: activeBackend, ...lastProgress });
+            },
+            onProgress: (evt) => {
+              if (Number.isFinite(evt?.reads)) lastProgress.reads = evt.reads;
+              if (typeof evt?.lastActivity === 'string' && evt.lastActivity.trim()) lastProgress.lastActivity = evt.lastActivity.trim();
+              if (typeof evt?.lastThinking === 'string') lastProgress.lastThinking = evt.lastThinking;
+              if (typeof evt?.lastMessage === 'string') lastProgress.lastMessage = evt.lastMessage;
+              if (typeof evt?.thinkingStep === 'string') lastProgress.thinkingStep = evt.thinkingStep;
+              liveTracker.update({ status: 'running', backend: activeBackend, ...lastProgress });
+            }
+          });
+        } finally {
+          clearInterval(liveTick);
+        }
         if (chainRes.handled && String(chainRes.text || '').trim()) {
           const outText = String(chainRes.text).trim();
           const verdict = summarizeReviewVerdict(outText);
+          liveVerdict = verdict;
           accel.clearModelCooldown('opencode', activeModel);
           const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
           if (useCache && !hasUnreadableSnapshot) {
@@ -2058,8 +2494,8 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
       const warmEntry = warmReuseEnabled ? accel.getWarmSession('opencode', warmKey, { idleTimeoutMinutes: warmIdleMinutes }) : null;
       const warmResumeId = String(warmEntry?.sessionId || '');
       const runSingleOpenCodePass = async (passPrompt, { resumeId = '', timeoutOverrideMs = 0 } = {}) => {
-        const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
-        const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
+        let effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+        let effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? (budgetCfg.stallTimeoutMs > 0 ? Math.min(budgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0) : passStallTimeoutMs;
         const execPass = async (sid) => {
           const ocArgs = [
             'run',
@@ -2080,18 +2516,28 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
             agentName: agentName || 'explore',
             heartbeatMs: resolveHeartbeatMs(),
             quiet,
-            extraEnv: childExtraEnv
+            extraEnv: childExtraEnv,
+            liveTracker,
+            budget: budgetCfg,
+            coverageReviewed: Array.isArray(shardPlan.reviewedFiles) ? shardPlan.reviewedFiles.length : changes.changedFiles.length,
+            coverageTotal: Number(shardPlan.totalFiles) || changes.changedFiles.length,
+            deferredCount: Array.isArray(shardPlan.deferredFiles) ? shardPlan.deferredFiles.length : 0
           });
         };
         let passRes = await execPass(resumeId);
         if (resumeId && isOpenCodeResultFailed(passRes)) {
           if (!quiet) process.stderr.write('[Review Gate] OpenCode session --continue failed; falling back to fresh review...\n');
-          passRes = await execPass('');
+          const retryRemainingMs = attemptDeadline - Date.now();
+          if (retryRemainingMs > minFallbackBudgetMs) {
+            effectiveTimeoutMs = Math.max(minFallbackBudgetMs, Math.min(effectiveTimeoutMs, retryRemainingMs));
+            effectiveStallTimeoutMs = budgetCfg.stallTimeoutMs > 0 ? Math.min(budgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0;
+            passRes = await execPass('');
+          }
         }
         return passRes;
       };
 
-      if (shardPlan.enabled) {
+      if (shardPlan.enabled) { accel.restoreShardPlanCoverage(shardPlan, baseShardCoverage);
         const shardQueue = [...shardPlan.shards];
         const shardOutputs = new Array(shardPlan.shards.length);
         const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
@@ -2103,6 +2549,19 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
             const shard = shardQueue.shift();
             if (!shard) break;
             const shardIdx = shardPlan.shards.indexOf(shard);
+            const remainingMs = attemptDeadline - Date.now();
+            if (remainingMs <= minShardBudgetMs) {
+              shardOutputs[shardIdx] = {
+                id: shard.id,
+                label: shard.label,
+                files: shard.files,
+                failed: false, deferred: true, shard,
+                text: '',
+                error: 'Review budget exhausted',
+                raw: null
+              };
+              continue;
+            }
             const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
             let shardChanges = changes;
             let shardPrepacked = prepackedContext;
@@ -2115,13 +2574,15 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
                 maxInlineChars: opts.maxInlineChars || MAX_INLINE_CHARS
               });
               if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+              shardChanges = accel.restrictChangesToShard(shardChanges, shard);
               shardPrepacked = accel.collectPrepackedContext({
                 cwd: effectiveCwd,
                 gitRoot: shardChanges.gitRoot,
                 changedFiles: shardChanges.changedFiles,
                 fileMap: shardChanges.changedFileMap,
                 repoFilesList: shardChanges.allRepoFiles,
-                skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+                skipRelSet: new Set(shardChanges.inlineFullFiles || []),
+                maxBundleChars: adaptivePrepackBudget
               });
               shardPrechecks = runPrechecks
                 ? accel.runLocalStaticPrechecks({
@@ -2133,7 +2594,7 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
                   })
                 : null;
             }
-            const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
+            const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles, { deferredFiles: shardPlan.deferredFiles || [] });
             const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
               userRequest,
               taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
@@ -2141,9 +2602,31 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
               prechecks: shardPrechecks,
               incrementalPlan,
               prepackedContext: shardPrepacked,
-              mcpMode: effMcp.mode
+              mcpMode: effMcp.mode,
+              coverage: (shardPlan?.deferredFiles || []).length
+                ? { partial: true, reviewedFiles: shardPlan.reviewedFiles || shard.files, deferredFiles: shardPlan.deferredFiles, totalFiles: shardPlan.totalFiles || changes.changedFiles.length }
+                : null
             });
-            const r = await runSingleOpenCodePass(shardPrompt);
+            if (shardChanges.incompleteRange || attemptDeadline - Date.now() <= minShardBudgetMs) {
+              shardOutputs[shardIdx] = {
+                id: shard.id,
+                label: shard.label,
+                files: shard.files,
+                failed: false, deferred: true, shard,
+                text: '',
+                error: 'Review budget exhausted',
+                raw: null
+              };
+              continue;
+            }
+            const shardRemainingMs = attemptDeadline - Date.now();
+            const shardTimeoutMs = accel.computeAttemptTimeoutMs({
+              remainingMs: shardRemainingMs,
+              attemptCapMs: Math.min(budgetCfg.shardAttemptTimeoutMs, passTimeoutMs),
+              reserveMs: 0,
+              minMs: minShardBudgetMs
+            });
+            const r = await runSingleOpenCodePass(shardPrompt, { timeoutOverrideMs: shardTimeoutMs });
             shardOutputs[shardIdx] = {
               id: shard.id,
               label: shard.label,
@@ -2157,11 +2640,17 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         });
         await Promise.all(workers);
 
-        const okShards = shardOutputs.filter((s) => s && !s.failed);
+        const { deferredShards, completedOutputs } = accel.reconcileShardCoverage(shardPlan, shardOutputs); shardOutputs.splice(0, shardOutputs.length, ...completedOutputs); const okShards = shardOutputs.filter((s) => s && !s.failed);
         let synthRes = null;
-        if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-          const synthRemainingMs = overallDeadline - Date.now();
-          if (synthRemainingMs >= 5_000) {
+        if (deferredShards.length === 0 && shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
+          const synthRemainingMs = attemptDeadline - Date.now();
+          const synthTimeoutMs = accel.computeAttemptTimeoutMs({
+            remainingMs: synthRemainingMs,
+            attemptCapMs: Math.min(budgetCfg.shardAttemptTimeoutMs, passTimeoutMs),
+            reserveMs: 0,
+            minMs: 1000
+          });
+          if (synthTimeoutMs >= 5_000) {
             const synthPrompt = accel.buildSynthesisPrompt({
               allChangedFiles: changes.changedFiles,
               shardReports: okShards,
@@ -2170,10 +2659,11 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
               prechecks,
               promptTemplate,
               strategy: shardPlan.strategy || 'shard',
-              mcpMode: effMcp.mode
+              mcpMode: effMcp.mode,
+              coverage: shardPlan.coverage || null
             });
             synthRes = await runSingleOpenCodePass(synthPrompt, {
-              timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+              timeoutOverrideMs: synthTimeoutMs
             });
           } else {
             if (!quiet) {
@@ -2255,6 +2745,9 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
     if (finalSuccess || !backendUnavailable) break;
   }
   {
+    if (!failed && !res?.stalled && !res?.timedOut && shardPlan?.deferredFiles?.length && res?.parsedText) {
+      try { res.parsedText = accel.applyCoverageToVerdict(res.parsedText, shardPlan).text; } catch {}
+    }
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -2266,6 +2759,7 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
             : (res.parsedError
               ? 'Review error'
               : (emptyOutput ? 'Empty output' : summarizeReviewVerdict(res.parsedText))))));
+    liveVerdict = verdict;
     const hasUnreadableSnapshot = changes.unreadableFiles?.length > 0 || Object.values(currentSnapshots || {}).some((s) => s?.unreadable);
     if (useCache && !hasUnreadableSnapshot) {
       accel.saveCheckpoint(ckptPath, {
@@ -2276,7 +2770,18 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
         sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep' || warmReuseEnabled)) ? (res.sessionId || '') : '',
-        files: currentSnapshots
+        files: currentSnapshots,
+        ...(!failed && shardPlan?.deferredFiles?.length
+          ? {
+              coverage: {
+                reviewedFiles: shardPlan.reviewedFiles || [],
+                reviewedParts: shardPlan.reviewedParts || [],
+                deferredFiles: shardPlan.deferredFiles,
+                totalFiles: shardPlan.totalFiles || changes.changedFiles.length,
+                round: (Number(priorCkpt?.coverage?.round) || 0) + 1
+              }
+            }
+          : {})
       });
     }
     if (res.parsedText) {
@@ -2307,7 +2812,18 @@ function buildOpenCodeDisableMcpEnv(mcpPolicy = null, cwd = '', gitRoot = '') {
     }
     process.exitCode = res.status !== 0 ? (res.status ?? 1) : ((res.parsedError || emptyOutput) ? 1 : 0);
   }
+  } catch (err) {
+    liveFailed = true;
+    throw err;
   } finally {
+    try {
+      liveTracker?.finish({
+        status: liveFailed || (process.exitCode && process.exitCode !== 0) ? 'error' : 'done',
+        verdict: liveVerdict
+      });
+    } catch {
+      // Live HUD telemetry is best-effort only.
+    }
     if (!opts.dryRun) {
       for (const pPath of [changes?.patchPath, ...extraTempPatchPaths]) {
         if (!pPath) continue;

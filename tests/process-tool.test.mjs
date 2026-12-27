@@ -100,12 +100,12 @@ class McpClient {
     });
   }
 
-  async callToolRaw(name, args = {}) {
-    return await this.request('tools/call', { name, arguments: args });
+  async callToolRaw(name, args = {}, timeoutMs = 15000) {
+    return await this.request('tools/call', { name, arguments: args }, timeoutMs);
   }
 
-  async callToolJson(name, args = {}) {
-    const res = await this.callToolRaw(name, args);
+  async callToolJson(name, args = {}, timeoutMs = 15000) {
+    const res = await this.callToolRaw(name, args, timeoutMs);
     assert.equal(res.isError, false, `Tool ${name} returned error: ${res.content?.[0]?.text}`);
     return JSON.parse(res.content[0].text);
   }
@@ -214,7 +214,8 @@ test('proc_run Yield-on-Tick never kills running process; proc_wait and proc_sto
     const listed = await client.callToolJson('proc_list', { onlyRunning: true });
     assert.ok(listed.jobs.some((j) => j.jobId === run.jobId));
 
-    const waited = await client.callToolJson('proc_wait', { jobId: run.jobId, checkIntervalSec: 5 });
+    // 30s budget + 45s RPC timeout: child spawn can take several seconds under parallel full-suite load
+    const waited = await client.callToolJson('proc_wait', { jobId: run.jobId, checkIntervalSec: 30 }, 45000);
     assert.equal(waited.status, 'completed');
     assert.equal(waited.exitCode, 0);
     assert.match(waited.tail, /tick2/);

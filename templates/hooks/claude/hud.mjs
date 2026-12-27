@@ -312,6 +312,7 @@ function readCachedRequest(sessionId) {
   if (!safeSessionId) return null;
   const parsed = readJson(join(tmpdir(), `claude-hud-req-${safeSessionId}.json`));
   if (!parsed || typeof parsed !== "object") return null;
+  if (parsed.requestMode === "api") return null;
   if (Number.isFinite(parsed.updatedAt) && Date.now() - parsed.updatedAt < STALE_CACHE_MS && Number.isFinite(parsed.startedAt)) {
     return parsed;
   }
@@ -964,6 +965,10 @@ function renderAgentDetailLines(agents) {
   return detailLines;
 }
 
+function isInterruptNoticeText(text) {
+  return /^\[?Request interrupted by user\b/i.test(String(text || "").trim());
+}
+
 function isSyntheticClaudeText(text) {
   const t = String(text || "").trim();
   if (!t) return true;
@@ -976,11 +981,12 @@ function isSyntheticClaudeText(text) {
     || t.startsWith("Stop hook blocked termination:")
     || t.startsWith("[Review Gate]")
     || t.startsWith("[Memorix Gate]")
+    || isInterruptNoticeText(t)
   );
 }
 
 function isRealClaudeUserPrompt(entry) {
-  if (!entry || entry.isMeta === true || entry.isSidechain === true) return false;
+  if (!entry || entry.isMeta === true || entry.isSidechain === true || entry.isCompactSummary === true) return false;
   if (entry.type !== "user" && entry.message?.role !== "user") return false;
   const content = entry.message?.content ?? entry.content;
   if (typeof content === "string") {
@@ -991,6 +997,13 @@ function isRealClaudeUserPrompt(entry) {
     return content.some((b) => b && b.type === "text" && typeof b.text === "string" && !isSyntheticClaudeText(b.text));
   }
   return false;
+}
+
+function isInterruptNoticeEntry(entry) {
+  if (!entry || entry.isSidechain === true) return false;
+  if (entry.type !== "user" && entry.message?.role !== "user") return false;
+  const content = entry.message?.content ?? entry.content;
+  return isInterruptNoticeText(extractTextContent(content));
 }
 
 function isTurnContinuationUserEntry(entry) {
@@ -1006,6 +1019,28 @@ function isTurnContinuationUserEntry(entry) {
     || txt.startsWith("[Memorix Gate]")
     || txt.startsWith("<task-notification>")
   );
+}
+
+function isExplicitClaudeContinuationEntry(entry) {
+  if (!entry || entry.isSidechain === true) return false;
+  if (entry.type !== "user" && entry.message?.role !== "user") return false;
+  if (isRealClaudeUserPrompt(entry)) return false;
+  const content = entry.message?.content ?? entry.content;
+  if (Array.isArray(content) && content.some((b) => b?.type === "tool_result")) return false;
+  const txt = extractTextContent(content).trim();
+  return (
+    txt.startsWith("Stop hook blocked termination:")
+    || txt.startsWith("[Review Gate]")
+    || txt.startsWith("[Memorix Gate]")
+  );
+}
+
+function applyCachedRequestToSummary(summary, cachedReq) {
+  if (!cachedReq) return;
+  summary.requestStartTimestamp = cachedReq.startedAt;
+  summary.requestLastTimestamp = cachedReq.lastTs ?? cachedReq.startedAt;
+  summary.requestActive = Boolean(cachedReq.active);
+  summary.requestCompletedDurationMs = Number.isFinite(cachedReq.completedDurationMs) ? cachedReq.completedDurationMs : null;
 }
 
 function parseTranscriptSummary(transcriptPath, sessionId) {
@@ -1033,13 +1068,7 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
   for (const id of cachedJobsInfo.jobIds) summary.jobIds.add(id);
 
   if (!transcriptPath || !existsSync(transcriptPath)) {
-    const cachedReq = readCachedRequest(sessionId);
-    if (cachedReq) {
-      summary.requestStartTimestamp = cachedReq.startedAt;
-      summary.requestLastTimestamp = cachedReq.lastTs ?? cachedReq.startedAt;
-      summary.requestActive = Boolean(cachedReq.active);
-      summary.requestCompletedDurationMs = Number.isFinite(cachedReq.completedDurationMs) ? cachedReq.completedDurationMs : null;
-    }
+    applyCachedRequestToSummary(summary, readCachedRequest(sessionId));
     const cachedSpd = readCachedSpeed(sessionId);
     if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
     return summary;
@@ -1047,13 +1076,7 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
 
   const { head, tail } = readHeadAndTail(transcriptPath);
   if (!tail) {
-    const cachedReq = readCachedRequest(sessionId);
-    if (cachedReq) {
-      summary.requestStartTimestamp = cachedReq.startedAt;
-      summary.requestLastTimestamp = cachedReq.lastTs ?? cachedReq.startedAt;
-      summary.requestActive = Boolean(cachedReq.active);
-      summary.requestCompletedDurationMs = Number.isFinite(cachedReq.completedDurationMs) ? cachedReq.completedDurationMs : null;
-    }
+    applyCachedRequestToSummary(summary, readCachedRequest(sessionId));
     const cachedSpd = readCachedSpeed(sessionId);
     if (Number.isFinite(cachedSpd?.transcriptRate)) summary.transcriptSpeed = cachedSpd.transcriptRate;
     return summary;
@@ -1090,12 +1113,15 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
   let lastEventTs = null;
   let reqActive = false;
   let reqCompletedMs = null;
+  let reqInterrupted = false;
   let sawTurnCompleted = false;
   let sawTurnResumed = false;
   let turnCompletedTs = null;
   let stepStartTs = null;
   const assistantSamplesByMsgId = new Map();
   let anonSampleSeq = 0;
+
+  const cachedReqAtStart = readCachedRequest(sessionId);
 
   for (const line of tail.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -1118,6 +1144,7 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
           reqLastTs = timestamp;
           reqActive = true;
           reqCompletedMs = null;
+          reqInterrupted = false;
           sawTurnCompleted = false;
           sawTurnResumed = false;
           turnCompletedTs = null;
@@ -1130,14 +1157,26 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
         if (timestamp != null) turnCompletedTs = timestamp;
         const durMs = toFiniteNumber(entry?.durationMs);
         if (durMs != null && durMs >= 0) reqCompletedMs = durMs;
-      } else if (isTurnContinuationUserEntry(entry)) {
-        reqActive = true;
-        sawTurnCompleted = false;
-        sawTurnResumed = true;
-        turnCompletedTs = null;
-        reqCompletedMs = null;
+      } else if (isInterruptNoticeEntry(entry)) {
+        reqActive = false;
+        reqInterrupted = true;
+        sawTurnCompleted = true;
+        sawTurnResumed = false;
         if (timestamp != null) {
-          stepStartTs = timestamp;
+          turnCompletedTs = timestamp;
+          if (reqStartTs != null) reqCompletedMs = Math.max(0, timestamp - reqStartTs);
+        }
+      } else if (isTurnContinuationUserEntry(entry)) {
+        if (!reqInterrupted || isExplicitClaudeContinuationEntry(entry)) {
+          reqInterrupted = false;
+          reqActive = true;
+          sawTurnCompleted = false;
+          sawTurnResumed = true;
+          turnCompletedTs = null;
+          reqCompletedMs = null;
+          if (timestamp != null) {
+            stepStartTs = timestamp;
+          }
         }
       }
 
@@ -1145,7 +1184,7 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
       if (!Array.isArray(content)) continue;
 
       if (!isSidechain && entry?.type === "assistant" && entry?.message?.role === "assistant") {
-        if (entry?.message?.stop_reason !== "end_turn") {
+        if (entry?.message?.stop_reason !== "end_turn" && !reqInterrupted) {
           reqActive = true;
           sawTurnCompleted = false;
           sawTurnResumed = true;
@@ -1283,7 +1322,7 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
           }
         }
       }
-      if (!isSidechain && entry?.type === "assistant" && entry?.message?.stop_reason === "end_turn") {
+      if (!isSidechain && entry?.type === "assistant" && entry?.message?.stop_reason === "end_turn" && !reqInterrupted) {
         const refNow = timestamp ?? Date.now();
         const stillRunning = [...agentMap.values()].some((a) => a.status === "running" && refNow - a.startTime < STALE_AGENT_MS);
         if (!stillRunning) {
@@ -1324,7 +1363,7 @@ function parseTranscriptSummary(transcriptPath, sessionId) {
       completedTs: turnCompletedTs,
     });
   } else {
-    const cachedReq = readCachedRequest(sessionId);
+    const cachedReq = cachedReqAtStart;
     if (cachedReq) {
       const updatedLastTs = lastEventTs ?? cachedReq.lastTs ?? cachedReq.startedAt;
       const resolvedActive = sawTurnCompleted ? false : (sawTurnResumed ? true : Boolean(cachedReq.active));
@@ -1887,6 +1926,7 @@ function readJobMonitorJobs(workspacePath, sessionScope = null) {
 
     const meta = readJson(filePath);
     if (!meta || typeof meta !== "object" || !meta.jobId || !meta.cwd) continue;
+    if (/review-gate(?:-run|-acp-broker)?\.(?:mjs|js)\b/i.test(String(meta.command || ""))) continue;
 
     let liveStatus = null;
     if (meta.status === "running") {

@@ -44,6 +44,7 @@ interface ReviewGateConfig {
   backends?: string[] | null;
   sessionReuse?: Record<string, unknown> | null;
   allowUnenforcedOrca?: boolean;
+  maxPartialStopBlocks?: number;
 }
 interface PendingReview {
   seq: number;
@@ -65,7 +66,7 @@ const CROSS_AGENT_PREFIX_RE = /^(?:antigravity(?:-cli)?|agy|claude(?:-code)?|cod
 const SHELL_TOOLS: Record<string, true> = Object.fromEntries(['bash', 'shell', 'powershell', 'run_command', 'exec_command', 'shell_command'].map((name) => [name, true as const]));
 const NODE_BINS: Record<string, true> = Object.fromEntries(['node', 'node.exe'].map((name) => [name, true as const]));
 const NODE_ALLOWED_EXEC_FLAGS: Record<string, true> = Object.fromEntries(['--no-warnings', '--no-deprecation', '--experimental-vm-modules'].map((name) => [name, true as const]));
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OMP_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_SKIP|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT|PATH';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OMP_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_SKIP|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROGRESS_STALL_MS|REVIEW_GATE_TTFT_TIMEOUT_MS|REVIEW_GATE_TOOL_GRACE_MS|REVIEW_GATE_TOOL_LOOP_REPEAT|REVIEW_GATE_TOOL_LOOP_WINDOW_MS|REVIEW_GATE_WARNING_THRESHOLD_PCT|REVIEW_GATE_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_SHARD_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_FALLBACK_RESERVE_RATIO|REVIEW_GATE_FALLBACK_RESERVE_FLOOR_MS|REVIEW_GATE_MAX_BATCHES_PER_RUN|REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS|REVIEW_GATE_SHARD_MAX_CHARS|REVIEW_GATE_OBSERVED_TOK_PER_SEC|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT|PATH';
 const UNSAFE_CLI_ENV_RE = new RegExp(`(?<![\\\\/])\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b(?![\\\\/])`, 'i');
 const PACKET_DIR_PREFIX = 'omp-review-gate-pkt-';
 const DEFAULT_MCP_DENY_SERVERS = ['cloakbrowser', 'agy-powertools_external'];
@@ -605,7 +606,12 @@ function loadConfig(): ReviewGateConfig {
       ? parsed.sessionReuse as Record<string, unknown>
       : null;
     const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
+    const rawPartialBlocks = parsed.maxPartialStopBlocks;
+    const partialNum = rawPartialBlocks === null || rawPartialBlocks === undefined || (typeof rawPartialBlocks === 'string' && rawPartialBlocks.trim() === '')
+      ? NaN
+      : Number(rawPartialBlocks);
+    const maxPartialStopBlocks = Number.isInteger(partialNum) && partialNum >= 0 ? partialNum : 1;
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca, maxPartialStopBlocks };
   } catch {
     return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: normalizeMcpConfig(null) };
   }
@@ -1047,17 +1053,46 @@ function formatReviewSummaryMessage(rawText: string): { message: string; hasIssu
   return { message: `🔍 [Review Gate] Kết quả review:\n${clipped}`, hasIssues: true };
 }
 
+function parseOmpPartialCoverage(text: string): { reviewed: number; total: number; deferred: string[]; line: string } | null {
+  const m = String(text || '').match(/\bPARTIAL\s*[—–-]\s*reviewed\s+(\d+)\/(\d+);\s*deferred:\s*([^\n]*)/i);
+  if (!m) return null;
+  const deferred = m[3].split(',').map((s) => s.trim()).filter(Boolean);
+  return { reviewed: Number(m[1]), total: Number(m[2]), deferred, line: m[0].trim() };
+}
+
+function ompPartialStopLimit(cfg: ReviewGateConfig): number {
+  const envRaw = process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+  const envLimit = envRaw === null || envRaw === undefined || String(envRaw).trim() === '' ? NaN : Number(envRaw);
+  if (Number.isInteger(envLimit) && envLimit >= 0) return envLimit;
+  const cfgRaw = cfg.maxPartialStopBlocks;
+  const cfgLimit = cfgRaw === null || cfgRaw === undefined || (typeof cfgRaw === 'string' && String(cfgRaw).trim() === '') ? NaN : Number(cfgRaw);
+  return Number.isInteger(cfgLimit) && cfgLimit >= 0 ? cfgLimit : 1;
+}
+
+function formatOmpPartialGuidance(cov: { reviewed: number; total: number; deferred: string[] }, incomplete = false): string {
+  const deferredText = cov.deferred.join(', ') || 'unknown';
+  const line = `reviewed ${cov.reviewed}/${cov.total} files; deferred: ${deferredText}`;
+  if (incomplete) {
+    return `[Review Gate] INCOMPLETE — ${line}. Review chưa phủ hết toàn bộ file thay đổi; main agent PHẢI báo rõ cho người dùng phần chưa được review (không được tuyên bố đã review xong toàn bộ).`;
+  }
+  return `[Review Gate] Review chưa phủ hết file thay đổi (PARTIAL — ${line}). Bạn PHẢI chạy review bổ sung cho các file deferred (${deferredText}) rồi mới dừng; KHÔNG được coi PARTIAL là \`OK — no issues\`.`;
+}
+
 export default function (pi: PiInstance) {
   let editedFiles = new Set<string>();
   let unknownEdit = false;
   let blockedOnce = false;
   let pendingFindings = false;
+  let pendingPartial: { reviewed: number; total: number; deferred: string[]; line: string } | null = null;
+  let partialStopCount = 0;
+  let partialStopSignature = '';
   let editSeq = 0;
   let fallbackRetries = 0;
   const pendingReviewById = new Map<string, PendingReview>();
   const pendingAnonymousReviewSeqs: PendingReview[] = [];
   const failedReviewSeqs = new Set<number>();
   const batchFindingsSeqs = new Set<number>();
+  const batchPartialSeqs = new Map<number, { reviewed: number; total: number; deferred: string[]; line: string }>();
   const retriedBatchSeqs = new Set<number>();
   const failedModelsInBatch = new Set<string>();
 
@@ -1068,10 +1103,14 @@ export default function (pi: PiInstance) {
     fallbackRetries = 0;
     failedReviewSeqs.clear();
     batchFindingsSeqs.clear();
+    batchPartialSeqs.clear();
     retriedBatchSeqs.clear();
     failedModelsInBatch.clear();
     if (clearSession) {
       pendingFindings = false;
+      pendingPartial = null;
+      partialStopCount = 0;
+      partialStopSignature = '';
       editSeq = 0;
       pendingReviewById.clear();
       pendingAnonymousReviewSeqs.length = 0;
@@ -1120,9 +1159,13 @@ export default function (pi: PiInstance) {
       editSeq += 1;
       blockedOnce = false;
       pendingFindings = false;
+      pendingPartial = null;
+      partialStopCount = 0;
+      partialStopSignature = '';
       fallbackRetries = 0;
       failedReviewSeqs.clear();
       batchFindingsSeqs.clear();
+      batchPartialSeqs.clear();
       retriedBatchSeqs.clear();
       failedModelsInBatch.clear();
       const p = extractEditedPath(obj.input);
@@ -1170,21 +1213,37 @@ export default function (pi: PiInstance) {
       if (recorded.seq === editSeq && /\[(?:Critical|High|Medium)\]/i.test(reviewOutText)) {
         batchFindingsSeqs.add(recorded.seq);
       }
+      const partialCoverage = parseOmpPartialCoverage(reviewOutText);
+      if (recorded.seq === editSeq && partialCoverage) {
+        batchPartialSeqs.set(recorded.seq, partialCoverage);
+      }
       if (recorded.seq === editSeq && !hasSiblingPending) {
         if (!failedReviewSeqs.has(recorded.seq)) {
           const hasPendingEdits = editedFiles.size > 0 || unknownEdit;
           const hadBatchFindings = batchFindingsSeqs.has(recorded.seq);
+          const batchPartial = batchPartialSeqs.get(recorded.seq) || null;
           if (recorded.model) clearOmpModelCooldown(canonicalOmpModelForConfig(recorded.model, loadConfig()));
           resetDirty();
           if (hasPendingEdits) {
             pendingFindings = hadBatchFindings;
-          } else if (recorded.report && !hadBatchFindings) {
-            pendingFindings = false;
+            pendingPartial = hadBatchFindings ? null : batchPartial;
+            if (!pendingPartial) {
+              partialStopCount = 0;
+              partialStopSignature = '';
+            }
+          } else if (recorded.report) {
+            pendingFindings = hadBatchFindings;
+            pendingPartial = hadBatchFindings ? null : batchPartial;
+            if (!pendingPartial) {
+              partialStopCount = 0;
+              partialStopSignature = '';
+            }
           }
         } else {
           // Batch finished with at least one sibling failure: preserve cooldown & dirty files for retry
           failedReviewSeqs.delete(recorded.seq);
           batchFindingsSeqs.delete(recorded.seq);
+          batchPartialSeqs.delete(recorded.seq);
           retriedBatchSeqs.delete(recorded.seq);
         }
       }
@@ -1213,6 +1272,7 @@ export default function (pi: PiInstance) {
       if (!hasSiblingPending) {
         failedReviewSeqs.delete(recorded.seq);
         batchFindingsSeqs.delete(recorded.seq);
+        batchPartialSeqs.delete(recorded.seq);
         retriedBatchSeqs.delete(recorded.seq);
       }
     }
@@ -1248,6 +1308,39 @@ export default function (pi: PiInstance) {
           { deliverAs: 'followUp' }
         );
       }
+      return;
+    }
+    if (!pendingFindings && pendingPartial && editedFiles.size === 0 && !unknownEdit) {
+      const cfg = loadConfig();
+      const partialCov = pendingPartial;
+      if (!cfg.enabled) {
+        pendingPartial = null;
+        return;
+      }
+      if (partialStopSignature !== partialCov.line) {
+        partialStopSignature = partialCov.line;
+      }
+      const limit = ompPartialStopLimit(cfg);
+      if (partialStopCount < limit) {
+        partialStopCount += 1;
+        if (typeof pi.sendUserMessage === 'function') {
+          return pi.sendUserMessage(formatOmpPartialGuidance(partialCov, false), { deliverAs: 'followUp' });
+        }
+        return;
+      }
+      pendingPartial = null;
+      const incompleteMsg = formatOmpPartialGuidance(partialCov, true);
+      try {
+        if (typeof pi.sendMessage === 'function') {
+          void Promise.resolve()
+            .then(() => pi.sendMessage!({ customType: 'review-gate', content: incompleteMsg, display: true }, { triggerTurn: false }))
+            .catch(() => {
+              try { ctx?.ui?.notify?.(incompleteMsg, 'warning'); } catch {}
+            });
+        } else {
+          ctx?.ui?.notify?.(incompleteMsg, 'warning');
+        }
+      } catch {}
       return;
     }
     if (editedFiles.size === 0 && !unknownEdit) return;

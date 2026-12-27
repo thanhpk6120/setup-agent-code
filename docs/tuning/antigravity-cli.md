@@ -24,7 +24,7 @@
 **Điểm mạnh đã có:**
 - Quy hoạch chuẩn `AGENTS.md` một nguồn duy nhất, có `forbiddenFiles` chặn trùng lặp `GEMINI.md`.
 - Bộ hook đầy đủ: `trash-guard`, `check-in-guard`, `workspace-snapshot`, `memorix-gate`, `review-gate` (kèm `review-gate-readonly` matcher phủ rộng).
-- StatusLine HUD tùy biến (`~/.gemini/antigravity-cli/hud/hud.mjs`).
+- StatusLine HUD tùy biến (`~/.gemini/antigravity-cli/hud/hud.mjs`), ẩn process-tool job của Review Gate để không lặp dòng job cạnh badge RG.
 - Trên máy hiện tại đã cấu hình sẵn `model: "Orchestrator (Neon)"`, `orchestrator` (`planner: "Gemini Neon (Low)"`, `executor: "Gemini Helium (Medium)"`), `agentMode: "accept-edits"`, `artifactReviewPolicy: "always-proceed"`, `pickerGrouping: "grouped"`, `trustedWorkspaces` và Orca `title` hook.
 
 **Trước khi tinh chỉnh (đã bổ sung):**

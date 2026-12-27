@@ -62,12 +62,12 @@ Sáu quyết định kiến trúc chính (chi tiết ở §4):
 
 ### 2.1 Review Gate: các khối tái dùng được
 
-**Broker ACP** — `templates/hooks/common/review-gate-acp-broker.mjs` (1.797 dòng):
+**Broker ACP** — `templates/hooks/common/review-gate-acp-broker.mjs` (2.111 dòng):
 
 - `AcpStdioClient`: JSON-RPC 2.0 qua stdio (`initialize`, `session/new`, `session/prompt`, `session/set_model`, `session/set_config_option`, `session/update`, `session/request_permission`).
-- HTTP broker cục bộ `127.0.0.1` + header `X-Broker-Token`; state file ghi nguyên tử, khóa election chống race; `protocolVersion: 6`.
+- HTTP broker cục bộ `127.0.0.1` + header `X-Broker-Token`; state file ghi nguyên tử, khóa election chống race; `protocolVersion: 8`, capabilities `{ streamProgress, messageStream, quotaDetect, stallTimeout, noHttpRequestTimeout, emptyTurnNudge, quotaStderrFailFast, mcpExecuteReadonly, progressTrackerConfig }`.
 - Session pool: `maxSessions = 8`, key theo `(targetAgent, cwd, parentSessionId, model, effort, binKey, agentName, readOnly, mcpPolicy, mcpServers)`; exclusive lease; LRU chỉ evict entry rảnh; `maxRounds` mặc định 20; idle timeout mặc định 20 phút; `draining` trả HTTP 503 để client retry broker mới.
-- Stream tiến độ NDJSON (`reads`, `lastActivity`, `lastThinking`) cho HUD; phát hiện quota/429 từ stderr fail-fast; stall timeout; empty-turn nudge.
+- Stream tiến độ NDJSON (`reads`, `lastActivity`, `lastThinking`, `lastMessage`) cho HUD; phát hiện quota/429 từ stderr fail-fast; stall timeout có liveness probe `$/ping` (adapter còn sống thì gia hạn); empty-turn nudge.
 - **Bất biến read-only của RG**: broker `--serve` chạy `forceReadOnly: true`, mọi permission xin quyền ghi bị từ chối, MCP chỉ cho phép tool đọc theo policy; `runViaAcp` hard-code `readOnly: true`.
 - `resolveAcpCommand`: cấu hình ACP hiện tại — `agy acp --stdio --agent advisor-readonly`, `omp --mode acp --tools read,grep,glob`, `dsh --profile acp`, `opencode acp`, `claude-agent-acp`, `codex-acp`. **Đây là cấu hình read-only của reviewer, chưa phải cấu hình worker.**
 - **Hook hiện tại chưa có khái niệm "worker mode"**: các hook chỉ skip khi `REVIEW_GATE_READONLY=1` (reviewer). Worker không read-only nên các hook tương tác sẽ chạy trừ khi có env mới. Đã có sẵn một số cờ tắt: `MEMORIX_GATE_ENABLED=0` (memorix-gate), `WORKSPACE_SNAPSHOT_ENABLED=0` (đã xử lý trong common wrapper cho mọi host), `REVIEW_GATE_SKIP=1` (RG hook). `pre-tool` (trash guard) / `no-hard-delete` không có cờ tắt và **nên giữ** để bảo vệ xoá cứng; `check-in-guard` chưa có cờ tắt (cần patch worker skip).
@@ -78,7 +78,7 @@ Sáu quyết định kiến trúc chính (chi tiết ở §4):
   - `opencode` có `agents/*.md` với `permissions` (template advisor deny all rồi allow read; config hiện tại shell ask, deny `rm/del/...`), plugins toàn cục (`no-hard-delete`, `check-in-guard`, `review-gate`, `memorix-gate`, `workspace-snapshot`).
   - DSH dùng profile riêng: `profiles/web` có plugin RG + `cc-safety-net` + `safe-fs-replace`; `profiles/acp` đang `defaultPreset: read-only` cho reviewer → worker cần profile riêng, không dùng lại profile reviewer.
 
-**Backends router** — `templates/hooks/common/review-gate-backends.mjs` (1.337 dòng):
+**Backends router** — `templates/hooks/common/review-gate-backends.mjs` (1.689 dòng):
 
 - `KNOWN_AGENTS = ['antigravity','claude','codex','omp','dsh','opencode']`.
 - `parseAgentModelSpec('<agent>:<model>')`, tách effort suffix cho Claude.
@@ -117,7 +117,7 @@ Cả hai host đang cấu hình **giống hệt nhau 5 MCP server**:
 | Claude | `claude:claude-opus-5:high`, `inherit` | `[]` | 20 vòng / 20 phút | backends `acp,orca,cli`, `allowUnenforcedOrca: true` |
 | Antigravity | `antigravity:gemini-helium:high`, `antigravity:byom/claude-opus-5:high`, `inherit` | `cloakbrowser`, `agy-powertools_external` | 20 vòng / 60 phút | settings read-only lock |
 | Codex / OMP / OpenCode | `inherit` | như trên | 20 vòng / 20 phút | — |
-| DSH | `dsh:inherit` | `[]` | 20 vòng / 20 phút | plugin Cordis, `backends: ["acp"]`, `maxAttempts: 3`, `timeoutSec: 300` |
+| DSH | `dsh:inherit` | `[]` | 20 vòng / 20 phút | plugin Cordis, `backends: ["acp"]`, `maxAttempts: 3`, `timeoutSec: 1800` (giá trị legacy `300` trong config đã cài được plugin migrate trong code, không ghi lại file config) |
 
 ### 2.4 Binary & ACP adapter trên máy
 

@@ -308,6 +308,9 @@ test('isolated install (mcp none) writes instruction files only and no memorix s
   assert.equal(skills.filter((s) => s.startsWith('memorix-')).length, 0);
   assert.equal(skills.filter((s) => s.startsWith('gitnexus-')).length, 0);
   assert.ok(skills.length > 0);
+  const ompCfg = fs.readFileSync(path.join(home, '.omp', 'agent', 'config.yml'), 'utf8');
+  assert.doesNotMatch(ompCfg, /memorix-gate\.ts/, 'memorix-gate extension must stay out of the list when Memorix MCP is not selected');
+  assert.match(ompCfg, /^ {2}- ~\/\.omp\/agent\/extensions\/hud-activity\.ts$/m);
 });
 
 test('isolated install (mcp all, memorix) writes every manifest MCP on every adapter', () => {
@@ -327,6 +330,9 @@ test('isolated install (mcp all, memorix) writes every manifest MCP on every ada
   assert.ok(!ompAdvisorMd.includes('- lsp'), 'OMP advisor-readonly.md must not include lsp');
   assert.ok(fs.existsSync(path.join(home, '.omp', 'extensions', 'review-gate.ts')));
   assert.ok(fs.existsSync(path.join(home, '.omp', 'agent', 'skills', 'advisor', 'SKILL.md')));
+  const ompCfg = fs.readFileSync(path.join(home, '.omp', 'agent', 'config.yml'), 'utf8');
+  assert.match(ompCfg, /^ {2}- ~\/\.omp\/extensions\/memorix-gate\.ts$/m, 'memorix-gate extension is declared when Memorix MCP is selected');
+  assert.match(ompCfg, /^ {2}- ~\/\.omp\/agent\/extensions\/hud-activity\.ts$/m);
 
   const claudeJson = JSON.parse(fs.readFileSync(path.join(home, '.claude.json'), 'utf8'));
   assert.equal(Object.keys(claudeJson.mcpServers).length, expectedMcp);
@@ -353,6 +359,8 @@ test('isolated install (mcp all, memorix) writes every manifest MCP on every ada
   assert.ok(opencodeAdvisorMd.includes('- action: list'), 'OpenCode advisor-readonly.md must allow list');
   assert.ok(fs.existsSync(path.join(home, '.config', 'opencode', 'plugins', 'review-gate.js')));
   assert.ok(fs.existsSync(path.join(home, '.config', 'opencode', 'hooks', 'review-gate-run.mjs')));
+  assert.ok(fs.existsSync(path.join(home, '.config', 'opencode', 'plugins', 'hud-activity', 'tui.tsx')), 'OpenCode TUI HUD plugin must be installed');
+  assert.ok(fs.existsSync(path.join(home, '.config', 'opencode', 'plugins', 'hud-activity', 'live-core.mjs')), 'OpenCode TUI HUD helper must be installed');
 
   assert.ok(fs.existsSync(path.join(home, '.dsh', 'skills', 'advisor', 'SKILL.md')));
 
@@ -514,6 +522,23 @@ test('doctor verifies an installed home without writing', () => {
   const payload = JSON.parse(res.stdout);
   assert.equal(payload.mode, 'doctor');
   assert.ok(payload.counts.PASS > 0);
+});
+
+test('manifest declares ACP adapters for claude-code/codex-cli and doctor reports acp rows', () => {
+  const manifests = M.loadManifests(ROOT);
+  const claude = manifests.agents.agents.find((a) => a.id === 'claude-code');
+  const codex = manifests.agents.agents.find((a) => a.id === 'codex-cli');
+  assert.equal(claude.acpAdapter?.command, 'claude-agent-acp');
+  assert.equal(codex.acpAdapter?.command, 'codex-acp');
+
+  const home = tempHome();
+  runEngine(['--target', 'claude-code', '--yes', '--skip-install', '--force', '--mcp', 'none', '--quiet'], home);
+  const res = runEngine(['--target', 'claude-code', '--doctor', '--json'], home);
+  assert.equal(res.status, 0, res.stderr);
+  const payload = JSON.parse(res.stdout);
+  const acpRow = payload.results.find((r) => r.check === 'acp:claude-agent-acp');
+  assert.ok(acpRow, 'doctor must emit acp adapter row');
+  assert.ok(['PASS', 'WARN'].includes(acpRow.status));
 });
 
 test('doctor and dry-run never write files into the home tree', () => {
@@ -2369,5 +2394,36 @@ test('manifest unionArrayKeys and preserveDefaultKeys survive --overwrite-all re
   assert.equal(agyRes2.status, 0, agyRes2.stderr || agyRes2.stdout);
   const agySettings2 = JSON.parse(fs.readFileSync(path.join(agyDir, 'settings.json'), 'utf8'));
   assert.deepEqual(agySettings2, agySettings1, 'antigravity settings must be idempotent across repeated --overwrite-all runs');
+});
+
+test('claude settings template leaves autoCompactEnabled to the user and keeps live preferences across sync', () => {
+  const template = JSON.parse(fs.readFileSync(path.join(ROOT, 'templates', 'claude', 'settings.json'), 'utf8'));
+  assert.equal(Object.prototype.hasOwnProperty.call(template, 'autoCompactEnabled'), false, 'template must not force autoCompactEnabled');
+  assert.notEqual(template.autoCompactEnabled, false);
+
+  const home = tempHome();
+  const claudeDir = path.join(home, '.claude');
+  fs.mkdirSync(claudeDir, { recursive: true });
+  fs.writeFileSync(path.join(claudeDir, 'settings.json'), JSON.stringify({
+    autoCompactEnabled: true,
+    theme: 'light',
+    model: 'opus',
+    promptCacheTtl: '5m',
+    subagentPromptCacheTtl: '5m',
+    enableWorkflows: false,
+    modelSettings: { 'claude-opus-5': { effortLevel: 'low' } }
+  }, null, 2));
+
+  const res = runEngine(['--target', 'claude-code', '--overwrite-all', '--skip-install', '--mcp', 'none', '--yes'], home);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
+  assert.equal(settings.autoCompactEnabled, true, 'live autoCompactEnabled must survive installer sync');
+  assert.equal(settings.theme, 'light', 'live theme must survive installer sync');
+  assert.equal(settings.model, 'opus', 'live model must survive installer sync');
+  assert.equal(settings.promptCacheTtl, '5m', 'live promptCacheTtl must survive installer sync');
+  assert.equal(settings.subagentPromptCacheTtl, '5m', 'live subagentPromptCacheTtl must survive installer sync');
+  assert.equal(settings.enableWorkflows, false, 'live enableWorkflows must survive installer sync');
+  assert.deepEqual(settings.modelSettings, { 'claude-opus-5': { effortLevel: 'low' } }, 'keys absent from template must survive');
+  assert.equal(settings.prefersReducedMotion, true, 'template default fills keys missing from live settings');
 });
 
