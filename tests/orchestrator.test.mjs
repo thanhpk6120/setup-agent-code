@@ -646,6 +646,8 @@ test('installer is Claude-only, idempotent and preserves custom user config', ()
   const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
   assert.ok(settings.hooks.Stop.some((e) => JSON.stringify(e).includes('review-gate.mjs')));
   assert.ok(settings.hooks.UserPromptSubmit.some((e) => JSON.stringify(e).includes('orchestrator-host-token.mjs')));
+  assert.ok(settings.hooks.UserPromptSubmit.some((e) => JSON.stringify(e).includes('orchestrator-router.mjs')));
+  assert.ok(fs.existsSync(path.join(claudeDir, 'hooks', 'orchestrator-router.mjs')), 'router hook must be installed');
   assert.ok(settings.hooks.PreToolUse.some((e) => JSON.stringify(e).includes('orchestrator-host-token.mjs')));
   assert.ok(settings.hooks.SessionEnd.some((e) => JSON.stringify(e).includes('orchestrator-host-token.mjs')));
   assert.ok(fs.existsSync(path.join(claudeDir, 'agents', 'advisor-readonly.md')));

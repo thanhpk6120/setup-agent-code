@@ -53,11 +53,13 @@ function ensureClaudeHooks(claudeDir, { dryRun }) {
   if (!data.hooks || typeof data.hooks !== 'object' || Array.isArray(data.hooks)) data.hooks = {};
   const hookScript = path.join(claudeDir, 'hooks', 'review-gate.mjs');
   const hostTokenScript = path.join(claudeDir, 'hooks', 'orchestrator-host-token.mjs');
+  const routerScript = path.join(claudeDir, 'hooks', 'orchestrator-router.mjs');
   const desired = [
     ['Stop', null, `node "${hookScript}"`, 10, 'hooks/review-gate.mjs'],
     ['PreToolUse', 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|WebFetch|WebSearch|Agent|Task|mcp__.*', `node "${hookScript}" --pre-tool`, 5, 'hooks/review-gate.mjs'],
     ['PostToolUse', 'Bash|PowerShell|Agent|Task', `node "${hookScript}" --post-tool`, 5, 'hooks/review-gate.mjs'],
     ['UserPromptSubmit', null, `node "${hostTokenScript}"`, 5, 'hooks/orchestrator-host-token.mjs'],
+    ['UserPromptSubmit', null, `node "${routerScript}"`, 5, 'hooks/orchestrator-router.mjs'],
     ['PreToolUse', 'mcp__orchestrator__.*', `node "${hostTokenScript}"`, 5, 'hooks/orchestrator-host-token.mjs'],
     ['SessionEnd', null, `node "${hostTokenScript}"`, 5, 'hooks/orchestrator-host-token.mjs']
   ];
@@ -180,6 +182,11 @@ function main() {
   actions.push(copyFile(
     path.join(ROOT, 'templates', 'hooks', 'claude', 'orchestrator-host-token.mjs'),
     path.join(claudeDir, 'hooks', 'orchestrator-host-token.mjs'),
+    { dryRun, force: true, backup: true }
+  ));
+  actions.push(copyFile(
+    path.join(ROOT, 'templates', 'hooks', 'claude', 'orchestrator-router.mjs'),
+    path.join(claudeDir, 'hooks', 'orchestrator-router.mjs'),
     { dryRun, force: true, backup: true }
   ));
   actions.push(ensureClaudeHooks(claudeDir, { dryRun }));
