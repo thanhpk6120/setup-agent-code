@@ -1,4 +1,4 @@
-shellPath: C:\Program Files\Git\bin\bash.exe
+__OMP_SHELL_PATH__
 # Explicit extension paths. OMP 19.8.12 merges this list with auto-discovery (not a replacement);
 # hud-activity.ts is listed explicitly too so older replace-semantics versions still load the HUD.
 extensions:
@@ -7,6 +7,7 @@ extensions:
   - ~/.omp/extensions/no-hard-delete.ts
   - ~/.omp/extensions/check-in-guard.ts
   - ~/.omp/extensions/workspace-snapshot.ts
+__OMP_MEMORIX_GATE_EXT__
 symbolPreset: unicode
 composer:
   shape: claude

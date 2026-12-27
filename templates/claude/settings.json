@@ -44,13 +44,12 @@
   "statusLine": {
     "type": "command",
     "command": "node \"__CLAUDE_HUD_PATH__\"",
-    "refreshInterval": 5
+    "refreshInterval": 1
   },
   "hooks": {},
   "enableWorkflows": true,
   "autoUpdatesChannel": "latest",
   "skipDangerousModePermissionPrompt": true,
   "theme": "dark",
-  "version": 1,
-  "autoCompactEnabled": false
+  "version": 1
 }

@@ -69,7 +69,7 @@ const READONLY_TOOLS = new Set(['read', 'grep', 'glob', 'list', 'ls', 'view', 'f
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'powershell']);
 const NODE_BINS = new Set(['node', 'node.exe']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG|OPENCODE_CONFIG_DIR|REVIEW_GATE_OPENCODE_BIN|REVIEW_GATE_AGENT|OPENCODE_REVIEW_GATE_CONFIG|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROGRESS_STALL_MS|REVIEW_GATE_TTFT_TIMEOUT_MS|REVIEW_GATE_TOOL_GRACE_MS|REVIEW_GATE_TOOL_LOOP_REPEAT|REVIEW_GATE_TOOL_LOOP_WINDOW_MS|REVIEW_GATE_WARNING_THRESHOLD_PCT|REVIEW_GATE_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_SHARD_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_FALLBACK_RESERVE_RATIO|REVIEW_GATE_FALLBACK_RESERVE_FLOOR_MS|REVIEW_GATE_MAX_BATCHES_PER_RUN|REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS|REVIEW_GATE_SHARD_MAX_CHARS|REVIEW_GATE_OBSERVED_TOK_PER_SEC|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
 const PACKET_DIR_PREFIX = 'opencode-review-gate-pkt-';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
@@ -493,7 +493,12 @@ function loadConfig() {
     const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
     const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' && !Array.isArray(parsed.sessionReuse) ? parsed.sessionReuse : null;
     const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
+    const rawPartialBlocks = parsed.maxPartialStopBlocks;
+    const partialNum = rawPartialBlocks === null || rawPartialBlocks === undefined || (typeof rawPartialBlocks === 'string' && rawPartialBlocks.trim() === '')
+      ? NaN
+      : Number(rawPartialBlocks);
+    const maxPartialStopBlocks = Number.isInteger(partialNum) && partialNum >= 0 ? partialNum : 1;
+    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca, maxPartialStopBlocks };
   } catch {
     return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
   }
@@ -791,12 +796,16 @@ export default Plugin.define({
           unknownEdit: false,
           blockedOnce: false,
           pendingFindings: false,
+          pendingPartial: null,
+          partialStopCount: 0,
+          partialStopSignature: '',
           editSeq: 0,
           reviewRetries: 0,
           pendingReviewById: new Map(),
           pendingAnonReviews: [],
           failedReviewSeqs: new Set(),
           findingsInBatchSeqs: new Set(),
+          partialInBatchSeqs: new Map(),
           retriedBatchSeqs: new Set(),
           failedModelsInBatch: new Set()
         };
@@ -812,9 +821,11 @@ export default Plugin.define({
       st.unknownEdit = false;
       st.blockedOnce = false;
       st.pendingFindings = false;
+      st.pendingPartial = null;
       st.reviewRetries = 0;
       st.failedReviewSeqs.clear();
       st.findingsInBatchSeqs.clear();
+      st.partialInBatchSeqs.clear();
       st.retriedBatchSeqs.clear();
       st.failedModelsInBatch.clear();
       if (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0) {
@@ -989,9 +1000,10 @@ export default Plugin.define({
               if (!hasSiblingPending) {
                 st.failedReviewSeqs.delete(recSeq);
                 st.findingsInBatchSeqs.delete(recSeq);
+                st.partialInBatchSeqs.delete(recSeq);
                 st.retriedBatchSeqs.delete(recSeq);
               }
-              if (!hasPendingEdits && noPendingReviews && !st.pendingFindings) {
+              if (!hasPendingEdits && noPendingReviews && !st.pendingFindings && !st.pendingPartial) {
                 sessions.delete(event.sessionID);
               }
             }
@@ -1011,30 +1023,54 @@ export default Plugin.define({
             ? String(rawOut || '').split(/\r?\n/).filter((line) => !line.trimStart().startsWith('[Review Gate]')).join('\n')
             : String(rawOut || '');
           const hasExplicitFindings = /\[(?:Critical|High|Medium)\]/i.test(cleanedOut);
+          const partialCoverage = accel && typeof accel.parsePartialCoverage === 'function'
+            ? accel.parsePartialCoverage(cleanedOut)
+            : null;
           if (st && hasExplicitFindings && recSeq === st.editSeq && modelStillAllowed && (hasPendingEdits || recIsCli || recIsExplicit)) {
             st.findingsInBatchSeqs.add(recSeq);
           }
-          if (!st || (!hasPendingEdits && noPendingReviews && !st.pendingFindings)) {
+          if (st && partialCoverage && recSeq === st.editSeq && modelStillAllowed && (hasPendingEdits || recIsCli || recIsExplicit)) {
+            st.partialInBatchSeqs.set(recSeq, partialCoverage);
+          }
+          if (!st || (!hasPendingEdits && noPendingReviews && !st.pendingFindings && !st.pendingPartial)) {
             sessions.delete(event.sessionID);
           } else if (modelStillAllowed && recSeq === st.editSeq && !hasSiblingPending && !st.failedReviewSeqs.has(recSeq)) {
             const hadBatchFindings = st.findingsInBatchSeqs.has(recSeq);
+            const batchPartial = st.partialInBatchSeqs.get(recSeq) || null;
             if (!recIsCli && recModel) clearOpenCodeModelCooldown(recModel);
+            if (!batchPartial && accel && typeof accel.clearPartialStopState === 'function') {
+              accel.clearPartialStopState({ runner: 'opencode', sessionKey: String(event.sessionID || 'default') });
+            }
             if (hasPendingEdits) {
               clearDirty(event.sessionID);
+              const nextSt = getState(event.sessionID);
               if (hadBatchFindings) {
-                const nextSt = getState(event.sessionID);
                 nextSt.pendingFindings = true;
+              } else if (batchPartial) {
+                nextSt.pendingPartial = batchPartial;
               }
             } else if (st.pendingFindings && (recIsCli || recIsExplicit)) {
               st.findingsInBatchSeqs.delete(recSeq);
               st.pendingFindings = hadBatchFindings;
-              if (!hadBatchFindings && noPendingReviews) {
+              if (!hadBatchFindings && batchPartial) st.pendingPartial = batchPartial;
+              if (!hadBatchFindings && !batchPartial && noPendingReviews) {
+                sessions.delete(event.sessionID);
+              }
+            } else if (!st.pendingFindings && (recIsCli || recIsExplicit)) {
+              st.pendingFindings = hadBatchFindings;
+              st.pendingPartial = hadBatchFindings ? null : batchPartial;
+              if (!st.pendingPartial) {
+                st.partialStopCount = 0;
+                st.partialStopSignature = '';
+              }
+              if (!st.pendingFindings && !st.pendingPartial && noPendingReviews) {
                 sessions.delete(event.sessionID);
               }
             }
           } else if (!hasSiblingPending && st.failedReviewSeqs.has(recSeq)) {
             st.failedReviewSeqs.delete(recSeq);
             st.findingsInBatchSeqs.delete(recSeq);
+            st.partialInBatchSeqs.delete(recSeq);
             st.retriedBatchSeqs.delete(recSeq);
           }
           const toast = shouldToast ? summarizeReviewToast(rawOut) : null;
@@ -1057,11 +1093,18 @@ export default Plugin.define({
           st.editSeq += 1;
           st.blockedOnce = false;
           st.pendingFindings = false;
+          st.pendingPartial = null;
+          st.partialStopCount = 0;
+          st.partialStopSignature = '';
           st.reviewRetries = 0;
           st.failedReviewSeqs.clear();
           st.findingsInBatchSeqs.clear();
+          st.partialInBatchSeqs.clear();
           st.retriedBatchSeqs.clear();
           st.failedModelsInBatch.clear();
+          if (accel && typeof accel.clearPartialStopState === 'function') {
+            accel.clearPartialStopState({ runner: 'opencode', sessionKey: String(event.sessionID || 'default') });
+          }
           const p = extractPath(event.input);
           if (p) st.files.add(p);
           else st.unknownEdit = true;
@@ -1095,6 +1138,47 @@ export default Plugin.define({
           sessionID: event.sessionID,
           text: '[Review Gate] Kết quả review độc lập gần nhất vẫn còn lỗi/vấn đề (`[Critical]`/`[High]`/`[Medium]`) chưa được xử lý. Bạn PHẢI tự sửa NGAY toàn bộ các lỗi hợp lệ TRONG CÙNG LƯỢT với bản tóm tắt kết quả (TUYỆT ĐỐI KHÔNG dừng lại hỏi xác nhận như "vá đi?" hay "tiếp tục không?"), kiểm chứng rồi chạy review xác nhận lại cho tới khi sạch lỗi. Ở câu trả lời kết luận cuối cùng, PHẢI giữ trọng tâm trả lời đúng yêu cầu của phiên chính, chỉ nhắc ngắn gọn (1–3 ý) các vấn đề đã phát hiện và sửa qua các vòng Review Gate.'
         });
+        return;
+      }
+      if (st && !st.pendingFindings && st.pendingPartial && st.files.size === 0 && !st.unknownEdit) {
+        if (!accel || typeof accel.evaluatePartialStop !== 'function') {
+          st.pendingPartial = null;
+          return;
+        }
+        const partialBudget = accel.resolveRunnerBudgetConfig
+          ? accel.resolveRunnerBudgetConfig({ cfg: config, defaultTimeoutMs: 1_810_000 })
+          : null;
+        const partialDecision = accel.evaluatePartialStop({
+          text: st.pendingPartial.line || '',
+          runner: 'opencode',
+          sessionKey: String(event.sessionID || 'default'),
+          maxBlocks: partialBudget?.maxPartialStopBlocks ?? config.maxPartialStopBlocks ?? 1
+        });
+        if (partialDecision.action === 'block') {
+          await ctx.session.synthetic({
+            sessionID: event.sessionID,
+            text: partialDecision.reason
+          });
+          return;
+        }
+        if (partialDecision.action === 'failopen') {
+          st.pendingPartial = null;
+          if (st.pendingReviewById.size === 0 && st.pendingAnonReviews.length === 0) {
+            sessions.delete(event.sessionID);
+          }
+          try {
+            const toast = { message: partialDecision.reason, variant: 'warning' };
+            if (typeof ctx?.tui?.showToast === 'function') {
+              await ctx.tui.showToast(toast);
+            } else if (typeof ctx?.client?.tui?.showToast === 'function') {
+              await ctx.client.tui.showToast({ body: toast });
+            } else if (typeof ctx?.ui?.notify === 'function') {
+              await ctx.ui.notify(toast.message, toast.variant);
+            }
+          } catch {}
+          return;
+        }
+        st.pendingPartial = null;
         return;
       }
       if (!st || (st.files.size === 0 && !st.unknownEdit)) return;
@@ -1158,7 +1242,6 @@ export default Plugin.define({
           }
         }
       }
-      const accel = await getAccel();
       const cfgMcpOff = accel
         ? accel.resolveEffectiveMcpConfig(config.mcp).mode === 'off'
         : (() => {

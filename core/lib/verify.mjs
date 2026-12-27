@@ -47,6 +47,19 @@ export function verifyBinary(agent, { skipInstall = false, mode = 'install' } = 
   return [result(`binary:${bin}`, 'PASS', `${found} (v${version})`)];
 }
 
+export function verifyAcpAdapter(agent, { skipInstall = false } = {}) {
+  const adapter = agent.acpAdapter;
+  if (!adapter?.command) return [];
+  const check = `acp:${adapter.command}`;
+  const found = which(adapter.command);
+  if (!found) {
+    return [result(check, 'WARN', `${skipInstall ? 'bo qua theo --skip-install / ' : ''}khong tim thay trong PATH`)];
+  }
+  const version = versionOf(adapter.command, adapter.versionArgs || ['--version']);
+  if (!version) return [result(check, 'WARN', `${found} khong chay duoc --version`)];
+  return [result(check, 'PASS', `${found} (v${version})`)];
+}
+
 export function verifyFiles(agent, tokens) {
   const rows = [];
   for (const raw of agent.verify?.files || []) {

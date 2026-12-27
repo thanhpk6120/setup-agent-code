@@ -473,11 +473,154 @@ test('mergeOmpConfigYaml drops retired invalid snapcompact.systemPrompt but keep
   const retired = `setupVersion: 2\nsnapcompact:\n  systemPrompt: "agents-md,rules-md"\nupdate:\n  auto: true\n`;
   const cleaned = R.mergeOmpConfigYaml(retired, template);
   assert.doesNotMatch(cleaned, /snapcompact:/);
-  assert.match(cleaned, /^  auto: false$/m);
+  // `update` is a preference block: live values win, template only supplies new keys.
+  assert.match(cleaned, /^  auto: true$/m);
 
   const custom = 'snapcompact:\n  systemPrompt: "custom-value"\n';
   const kept = R.mergeOmpConfigYaml(custom, template);
   assert.match(kept, /^snapcompact:\n  systemPrompt: "custom-value"$/m);
+});
+
+test('mergeOmpConfigYaml keeps live preference blocks (advisor/update/composer) while adding template keys', () => {
+  const template = `setupVersion: 3
+composer:
+  shape: claude
+advisor:
+  enabled: false
+  cooldownMinutes: 30
+update:
+  auto: false
+`;
+  const live = `setupVersion: 2
+composer:
+  shape: claude
+  providerIcon: true
+  tokenRate: true
+advisor:
+  enabled: true
+update:
+  auto: true
+`;
+  const merged = R.mergeOmpConfigYaml(live, template);
+  assert.match(merged, /^  providerIcon: true$/m);
+  assert.match(merged, /^  tokenRate: true$/m);
+  assert.match(merged, /^  enabled: true$/m, 'live advisor.enabled must survive normal sync');
+  assert.match(merged, /^  cooldownMinutes: 30$/m, 'template supplies new keys in a preference block');
+  assert.match(merged, /^  auto: true$/m, 'live update.auto must survive normal sync');
+});
+
+test('mergeOmpConfigYaml does not carry template comments into a live block', () => {
+  const template = `advisor:
+  # Built-in auto-review off: it blocked every yield with "Waiting for advisor review".
+  # Re-enable per session with /advisor on (or launch with --advisor) when you want a review.
+  enabled: false
+`;
+  const live = `advisor:
+  enabled: true
+`;
+  const merged = R.mergeOmpConfigYaml(live, template);
+  assert.match(merged, /^  enabled: true$/m);
+  assert.ok(!merged.includes('auto-review off'), 'template comment must not land above a live enabled: true');
+  assert.ok(!merged.includes('#'), 'live block had no comments, so the merged block must have none');
+});
+
+test('mergeOmpConfigYaml keeps live consent, computer, theme, and task siblings; refreshes template-owned keys', () => {
+  const template = `shellPath: C:\\Program Files\\Git\\bin\\bash.exe
+setupVersion: 3
+symbolPreset: unicode
+theme:
+  dark: titanium
+  light: light
+computer:
+  enabled: true
+task:
+  agentModelOverrides:
+    reviewer: custom/claude-opus-5:medium
+  batch: true
+  maxConcurrency: 8
+dev:
+  autoqaConsent: granted
+statusLine:
+  preset: custom
+  rightSegments:
+    - token_in
+`;
+  const live = `setupVersion: 2
+symbolPreset: nerd
+theme:
+  dark: solarized-dark
+computer:
+  enabled: false
+task:
+  agentModelOverrides:
+    reviewer: custom/my-reviewer:xhigh
+  batch: false
+  maxConcurrency: 2
+dev:
+  autoqaConsent: denied
+statusLine:
+  preset: custom
+  rightSegments:
+    - token_in
+    - token_out
+`;
+  const merged = R.mergeOmpConfigYaml(live, template);
+  assert.match(merged, /^setupVersion: 3$/m, 'setupVersion is template-owned');
+  assert.match(merged, /^  autoqaConsent: denied$/m, 'user consent refusal must survive sync');
+  assert.match(merged, /^  enabled: false$/m, 'computer.enabled must survive sync');
+  assert.match(merged, /^  dark: solarized-dark$/m, 'theme choice must survive sync');
+  assert.match(merged, /^  batch: false$/m, 'task siblings must survive sync');
+  assert.match(merged, /^  maxConcurrency: 2$/m);
+  assert.match(merged, /^    reviewer: custom\/my-reviewer:xhigh$/m, 'agentModelOverrides live values win');
+  assert.match(merged, /^symbolPreset: nerd$/m);
+  assert.doesNotMatch(merged, /^  - token_out$/m, 'statusLine is template-owned, stale segments are dropped');
+  assert.match(merged, /^shellPath: C:\\Program Files\\Git\\bin\\bash.exe$/m);
+});
+
+test('mergeOmpConfigYaml drops only the stale Windows Git Bash shellPath; user shells survive', () => {
+  const live = 'shellPath: C:\\Program Files\\Git\\bin\\bash.exe\nsetupVersion: 2\nsymbolPreset: nerd\n';
+  const unixTemplate = 'setupVersion: 3\nsymbolPreset: unicode\n';
+  const merged = R.mergeOmpConfigYaml(live, unixTemplate);
+  assert.doesNotMatch(merged, /shellPath:/, 'stale Windows Git Bash path must not survive a Unix render');
+  assert.match(merged, /^symbolPreset: nerd$/m, 'other live scalars still win');
+  assert.match(merged, /^setupVersion: 3$/m);
+
+  const customUnix = R.mergeOmpConfigYaml('shellPath: /bin/zsh\n', unixTemplate);
+  assert.match(customUnix, /^shellPath: \/bin\/zsh$/m, 'user-chosen shell survives on Unix');
+
+  const commentedTpl = '# Explicit extension paths.\nextensions:\n  - ~/.omp/extensions/x.ts\nsetupVersion: 3\n';
+  const withComments = R.mergeOmpConfigYaml(
+    'shellPath: C:\\Program Files\\Git\\bin\\bash.exe\n# Explicit extension paths.\nextensions:\n  - ~/.omp/extensions/x.ts\n',
+    commentedTpl
+  );
+  assert.doesNotMatch(withComments, /shellPath:/, 'stale literal is dropped even when comments follow it');
+  assert.equal((withComments.match(/^# Explicit extension paths\.$/gm) || []).length, 1, 'comment already in the template is not duplicated');
+
+  const uniqueComment = R.mergeOmpConfigYaml(
+    'shellPath: C:\\Program Files\\Git\\bin\\bash.exe\n# mine only\nextensions:\n  - ~/.omp/extensions/x.ts\n',
+    commentedTpl
+  );
+  assert.match(uniqueComment, /^# mine only$/m, 'a user comment absent from the template survives');
+
+  // Real template on Unix: comments live inside the template's blocks, not its preamble.
+  const realUnixTpl = R.substitutePlaceholders(
+    fs.readFileSync(path.join(ROOT, 'templates', 'omp', 'config.yml'), 'utf8'),
+    { OMP_MEMORIX_GATE_EXT: '', OMP_SHELL_PATH: '' },
+    {}
+  );
+  const realLive = 'shellPath: C:\\Program Files\\Git\\bin\\bash.exe\n# Explicit extension paths. OMP 19.8.12 merges this list with auto-discovery (not a replacement);\nextensions:\n  - ~/.omp/extensions/x.ts\n';
+  const realMerged = R.mergeOmpConfigYaml(realLive, realUnixTpl);
+  assert.doesNotMatch(realMerged, /^shellPath:/m, 'real template drops the stale Windows shellPath');
+  assert.equal(
+    (realMerged.match(/^# Explicit extension paths\./gm) || []).length,
+    1,
+    'comment present in the real template must not be duplicated'
+  );
+
+  const customWinLive = 'shellPath: C:\\Tools\\Git\\bin\\bash.exe\n';
+  const winTemplate = 'shellPath: C:\\Program Files\\Git\\bin\\bash.exe\nsetupVersion: 3\n';
+  const customWin = R.mergeOmpConfigYaml(customWinLive, winTemplate);
+  assert.match(customWin, /^shellPath: C:\\Tools\\Git\\bin\\bash\.exe$/m, 'custom Windows shell path wins');
 });
 
 test('mergeOmpModelsYaml preserves IDs containing # and ignores nested id fields', () => {
@@ -614,4 +757,84 @@ test('overwrite-all preserves antigravity review-gate.json models array', () => 
   assert.deepEqual(reviewGate.models, ['claude-opus-5-5-high', 'gemini-4-neon-high', 'pro', 'inherit']);
   assert.equal(reviewGate.sessionPersistence, 'none');
   assert.equal(reviewGate.cooldownMinutes, 30);
+});
+
+test('normal --force sync merges new review-gate.json template keys while preserving live models, user toggles, and user keys', () => {
+  const home = tempHome();
+  const ompAgentDir = path.join(home, '.omp', 'agent');
+  fs.mkdirSync(ompAgentDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(ompAgentDir, 'review-gate.json'),
+    JSON.stringify({
+      enabled: false,
+      models: ['custom-reviewer', 'inherit'],
+      cooldownMinutes: 15,
+      parallel: { enabled: false, maxWorkers: 2 },
+      mcp: { mode: 'full', allowServers: ['gitnexus'], denyServers: [] },
+      customUserKey: 'keep-me'
+    }, null, 2),
+    'utf8'
+  );
+
+  const res = runEngine(['--target', 'omp', '--yes', '--skip-install', '--force', '--quiet'], home);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+
+  const reviewGate = JSON.parse(fs.readFileSync(path.join(ompAgentDir, 'review-gate.json'), 'utf8'));
+  assert.deepEqual(reviewGate.models, ['custom-reviewer', 'inherit']);
+  assert.equal(reviewGate.customUserKey, 'keep-me');
+  assert.equal(reviewGate.enabled, false, 'user disable toggle must survive sync');
+  assert.equal(reviewGate.cooldownMinutes, 15, 'user cooldown must survive sync');
+  assert.deepEqual(reviewGate.parallel, { enabled: false, maxWorkers: 2 }, 'user parallel prefs must survive sync');
+  assert.deepEqual(reviewGate.mcp, { mode: 'full', allowServers: ['gitnexus'], denyServers: [] }, 'user mcp prefs must survive sync');
+  assert.deepEqual(reviewGate.backends, ['acp', 'orca', 'cli']);
+  assert.equal(reviewGate.allowUnenforcedOrca, true);
+  assert.equal(reviewGate.sessionPersistence, 'none');
+  assert.equal(reviewGate.sessionReuse?.enabled, true);
+});
+
+test('sync migrates legacy review-gate.json single model key into models array', () => {
+  const home = tempHome();
+  const agyDir = path.join(home, '.gemini', 'antigravity-cli');
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(agyDir, 'review-gate.json'),
+    JSON.stringify({ enabled: true, model: 'gemini-4-neon-high' }, null, 2),
+    'utf8'
+  );
+
+  const res = runEngine(['--target', 'antigravity-cli', '--yes', '--skip-install', '--force', '--quiet'], home);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+
+  const reviewGate = JSON.parse(fs.readFileSync(path.join(agyDir, 'review-gate.json'), 'utf8'));
+  assert.deepEqual(reviewGate.models, ['gemini-4-neon-high']);
+  assert.deepEqual(reviewGate.backends, ['acp', 'orca', 'cli']);
+  assert.equal(reviewGate.sessionPersistence, 'none');
+  assert.equal('model' in reviewGate, false, 'stale legacy model key must be dropped');
+});
+
+test('normal --force sync preserves live review-gate.json policy choices (backends, fail-closed orca, session reuse)', () => {
+  const home = tempHome();
+  const ompAgentDir = path.join(home, '.omp', 'agent');
+  fs.mkdirSync(ompAgentDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(ompAgentDir, 'review-gate.json'),
+    JSON.stringify({
+      enabled: true,
+      models: ['inherit'],
+      backends: ['acp', 'cli'],
+      allowUnenforcedOrca: false,
+      sessionPersistence: 'keep',
+      sessionReuse: { enabled: false, maxRounds: 4, idleTimeoutMinutes: 5 }
+    }, null, 2),
+    'utf8'
+  );
+
+  const res = runEngine(['--target', 'omp', '--yes', '--skip-install', '--force', '--quiet'], home);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+
+  const reviewGate = JSON.parse(fs.readFileSync(path.join(ompAgentDir, 'review-gate.json'), 'utf8'));
+  assert.deepEqual(reviewGate.backends, ['acp', 'cli'], 'user backend policy must survive sync');
+  assert.equal(reviewGate.allowUnenforcedOrca, false, 'fail-closed orca opt-out must survive sync');
+  assert.equal(reviewGate.sessionPersistence, 'keep', 'user session persistence must survive sync');
+  assert.deepEqual(reviewGate.sessionReuse, { enabled: false, maxRounds: 4, idleTimeoutMinutes: 5 }, 'user session reuse prefs must survive sync');
 });

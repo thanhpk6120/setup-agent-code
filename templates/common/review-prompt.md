@@ -25,6 +25,9 @@ Read as many directly related files as needed to review thoroughly and accuratel
 ## 4. OUTPUT FORMAT
 - If no concrete issue exists and the change fully satisfies the user's request, reply with exact text:
   `OK — no issues`
+- **Partial-scope rule (FAIL-CLOSED):** When the prompt declares `=== COVERAGE / PARTIAL SCOPE ===` (`scope: partial`, `deferredFiles`), you MUST NOT reply `OK — no issues`. If no concrete issue exists inside the reviewed scope, reply with exact text:
+  `PARTIAL — reviewed X/N; deferred: <deferred files>`
+  using the exact counts and deferred file list from the prompt.
 - Otherwise start with a concise 1–2 sentence plain-language overview (`Overview: ...`), then report **EVERY** concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including:
   - Exact `file:line`
   - Root cause & impact

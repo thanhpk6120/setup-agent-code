@@ -1383,30 +1383,34 @@ function reindentLines(lines, delta) {
   });
 }
 
-function mergeYamlMappingBlock(tplLines, liveLines) {
+function mergeYamlMappingBlock(tplLines, liveLines, blockKey = 'providers') {
   const liveHeader = yamlBlockHeaderValue(liveLines[0]);
   if (liveHeader === null || (liveHeader !== '' && liveHeader !== '{}')) {
-    log.warn('Khong the parse tron ven muc providers trong config.yml -> giu nguyen cau hinh live.');
+    log.warn(`Khong the parse tron ven muc ${blockKey} trong config.yml -> giu nguyen cau hinh live.`);
     return liveLines;
   }
+  // Template prefix comments document template defaults; once the block exists in live,
+  // live comments win so a stale "auto-review off" note never lands above `enabled: true`.
+
   const tplParsed = parseMappingChildren(tplLines, yamlIndent(tplLines[0]));
   const liveParsed = parseMappingChildren(liveLines, yamlIndent(liveLines[0]));
   if (tplParsed.childIndent === null && liveParsed.childIndent === null) return tplLines;
   if (liveParsed.childIndent === null) {
     if (tplParsed.childIndent === null) return tplLines;
-    return [...tplLines.slice(0, 1), ...tplParsed.prefixLines, ...liveParsed.prefixLines, ...tplLines.slice(1)];
+    return [...tplLines.slice(0, 1), ...liveParsed.prefixLines, ...tplLines.slice(1)];
   }
   if (tplParsed.childIndent === null) return liveLines;
   const tplEntries = tplParsed.entries.map((entry) => ({ ...entry, lines: trimTrailingBlankLines(entry.lines) }));
   const liveEntries = liveParsed.entries.map((entry) => ({ ...entry, lines: trimTrailingBlankLines(entry.lines) }));
   const liveMap = new Map(liveEntries.map((entry) => [entry.key, entry]));
   const tplKeys = new Set(tplEntries.map((entry) => entry.key));
-  const out = [tplLines[0], ...tplParsed.prefixLines, ...liveParsed.prefixLines];
+  const tplPrefix = tplParsed.prefixLines.filter((l) => !l.trim().startsWith('#'));
+  const out = [tplLines[0], ...tplPrefix, ...liveParsed.prefixLines];
   for (const tplEntry of tplEntries) {
     const liveEntry = liveMap.get(tplEntry.key);
     if (liveEntry) {
       if (hasMappingChildren(tplEntry) && hasMappingChildren(liveEntry)) {
-        out.push(...mergeYamlMappingBlock(tplEntry.lines, liveEntry.lines));
+        out.push(...mergeYamlMappingBlock(tplEntry.lines, liveEntry.lines, tplEntry.key));
       } else {
         out.push(...reindentLines(liveEntry.lines, tplParsed.childIndent - liveEntry.indent));
       }
@@ -1421,10 +1425,32 @@ function mergeYamlMappingBlock(tplLines, liveLines) {
   return out;
 }
 
+// Template-owned blocks/scalars: always refreshed from the template. Every other
+// key is live-wins (template only supplies keys the live file lacks), so user
+// consent (`dev.autoqaConsent`), `computer.*`, `theme`, `task.*` siblings and
+// custom keys survive every sync.
+const TEMPLATE_OWNED_BLOCKS = new Set(['statusLine']);
+const TEMPLATE_OWNED_SCALARS = new Set(['setupVersion']);
+// The Windows Git Bash default the installer emits; only this stale value is dropped
+// when the template no longer renders `shellPath` (Unix). A user-chosen shell survives.
+const STALE_WINDOWS_SHELL_PATH = 'shellPath: C:\\Program Files\\Git\\bin\\bash.exe';
+
+/** A top-level block with no children: `key: value` on a single line (comments ignored). */
+function isScalarBlock(lines) {
+  const body = trimTrailingBlankLines([...lines]).filter((l) => l.trim() && !l.trim().startsWith('#'));
+  if (body.length !== 1) return false;
+  return !/:\s*(?:#.*)?$/.test(body[0]);
+}
+
+function scalarBlockValue(line) {
+  const m = String(line).match(/^(?:"[^"]*"|'[^']*'|[A-Za-z0-9_.-]+):(.*)$/);
+  return m ? m[1] : '';
+}
+
 /**
- * Merge live OMP `config.yml` with a freshly rendered template so `--overwrite-all`
- * preserves user-selected `modelRoles.*`, `task.agentModelOverrides.*`, `extensions` entries,
- * `providers` child settings, and custom top-level keys.
+ * Merge live OMP `config.yml` with a freshly rendered template: template-owned
+ * keys (`setupVersion`, `statusLine`) are refreshed, `extensions` is unioned,
+ * `modelRoles` is scalar-merged, and every other block/scalar is live-wins.
  */
 export function mergeOmpConfigYaml(existingText, templateText) {
   const existing = splitTopLevelYamlBlocks(existingText);
@@ -1444,20 +1470,46 @@ export function mergeOmpConfigYaml(existingText, templateText) {
       continue;
     }
     let lines = [...tplBlock.lines];
-    if (tplBlock.key === 'modelRoles') {
+    if (TEMPLATE_OWNED_BLOCKS.has(tplBlock.key) || TEMPLATE_OWNED_SCALARS.has(tplBlock.key)) {
+      lines = [...tplBlock.lines];
+    } else if (tplBlock.key === 'modelRoles') {
       lines = mergeFlatChildScalars(lines, liveBlock.lines, 'modelRoles', 0, 0, 2);
-    } else if (tplBlock.key === 'task') {
-      lines = mergeFlatChildScalars(lines, liveBlock.lines, 'agentModelOverrides', 1, 6, 4);
     } else if (tplBlock.key === 'extensions') {
       lines = mergeTopLevelYamlList(lines, liveBlock.lines);
-    } else if (tplBlock.key === 'providers') {
-      lines = mergeYamlMappingBlock(lines, liveBlock.lines);
+    } else if (isScalarBlock(liveBlock.lines) && isScalarBlock(tplBlock.lines)) {
+      lines = isEmptyOrPlaceholderYamlScalar(scalarBlockValue(liveBlock.lines[0])) ? [...tplBlock.lines] : [...liveBlock.lines];
+    } else {
+      lines = mergeYamlMappingBlock(lines, liveBlock.lines, tplBlock.key);
     }
-    mergedBlocks.push(...lines);
+    // An empty placeholder line (e.g. __OMP_MEMORIX_GATE_EXT__ when Memorix is off) renders
+    // as a blank line; trailing blanks would otherwise accumulate between blocks.
+    mergedBlocks.push(...trimTrailingBlankLines(lines));
   }
 
   for (const liveBlock of existing.blocks) {
     if (tplKeys.has(liveBlock.key)) continue;
+    if (TEMPLATE_OWNED_SCALARS.has(liveBlock.key)) continue;
+    if (liveBlock.key === 'shellPath') {
+      // Trailing comments belong to the next block (splitTopLevelYamlBlocks keeps them here);
+      // drop only the stale value line, keep any user-chosen shell path.
+      const idx = liveBlock.lines.findIndex((l) => l.trim() && !l.trim().startsWith('#'));
+      if (idx !== -1 && liveBlock.lines[idx].trim().replace(/\s+/g, ' ') === STALE_WINDOWS_SHELL_PATH) {
+        // Comments trailing the dropped line belong to the next block; when the template
+        // already carries the same lines (preamble or inside a block), drop them here.
+        const tplCommentSet = new Set(
+          [...template.preamble, ...template.blocks.flatMap((b) => b.lines)]
+            .map((l) => l.trim())
+            .filter((l) => l.startsWith('#'))
+        );
+        mergedBlocks.push(...liveBlock.lines.filter((line, i) => {
+          if (i === idx) return false;
+          const t = line.trim();
+          if (t.startsWith('#') && tplCommentSet.has(t)) return false;
+          return true;
+        }));
+        continue;
+      }
+    }
     // Invalid OMP value (warned every start); the template retired it. Drop only
     // this known-bad form so a user-provided snapcompact block still survives.
     if (liveBlock.key === 'snapcompact' && /^\s*systemPrompt:\s*["']?agents-md,rules-md["']?\s*$/m.test(liveBlock.lines.join('\n'))) continue;

@@ -19,6 +19,123 @@ import {
   tryAcquireFileLock,
   writeFileAtomic
 } from './review-gate-acp-broker.mjs';
+import os from 'node:os';
+
+function backendWatchdogPath(runner = 'default') {
+  const override = String(process.env.REVIEW_GATE_WATCHDOG_FILE || '').trim();
+  if (override) return path.resolve(override);
+  const safe = String(runner || 'default').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_') || 'default';
+  const cacheDir = process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'review-gate')
+    : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'review-gate');
+  return path.join(cacheDir, `watchdog-${safe}.json`);
+}
+
+function recordBackendWatchdog(runner = 'default', diagnosis = {}) {
+  const filePath = backendWatchdogPath(runner);
+  const safeRunner = String(runner || 'default').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '_') || 'default';
+  const event = {
+    ts: new Date().toISOString(),
+    runner: safeRunner,
+    reason: String(diagnosis.reason || 'stalled').slice(0, 120),
+    pid: Number.isFinite(Number(diagnosis.pid)) ? Number(diagnosis.pid) : 0,
+    model: String(diagnosis.model || '').slice(0, 200),
+    backend: String(diagnosis.backend || '').slice(0, 40),
+    stalledAfterMs: Number.isFinite(Number(diagnosis.stalledAfterMs)) ? Number(diagnosis.stalledAfterMs) : 0,
+    timeoutMs: Number.isFinite(Number(diagnosis.timeoutMs)) ? Number(diagnosis.timeoutMs) : 0,
+    elapsedMs: Number.isFinite(Number(diagnosis.elapsedMs)) ? Number(diagnosis.elapsedMs) : 0,
+    lastActivity: String(diagnosis.lastActivity || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+    stderrTail: String(diagnosis.stderrTail || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+    action: String(diagnosis.action || 'killed').slice(0, 80),
+    ...(Number.isFinite(Number(diagnosis.warningPct)) ? { warningPct: Number(diagnosis.warningPct) } : {}),
+    ...(diagnosis.phase ? { phase: String(diagnosis.phase).slice(0, 80) } : {}),
+    ...(diagnosis.coverageReviewed !== undefined && Number.isFinite(Number(diagnosis.coverageReviewed)) ? { coverageReviewed: Number(diagnosis.coverageReviewed) } : {}),
+    ...(diagnosis.coverageTotal !== undefined && Number.isFinite(Number(diagnosis.coverageTotal)) ? { coverageTotal: Number(diagnosis.coverageTotal) } : {}),
+    ...(diagnosis.deferredCount !== undefined && Number.isFinite(Number(diagnosis.deferredCount)) ? { deferredCount: Number(diagnosis.deferredCount) } : {})
+  };
+  try {
+    let prev = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed)) prev = parsed;
+      else if (Array.isArray(parsed?.events)) prev = parsed.events;
+    } catch { /* new diagnostics */ }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    const payload = `${JSON.stringify({ version: 1, runner: safeRunner, updatedAt: new Date().toISOString(), events: [...prev, event].slice(-20) }, null, 2)}\n`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      try { fs.writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 }); } catch {}
+    }
+  } catch { /* diagnostics are best-effort */ }
+  return event;
+}
+
+function backendWarningThresholdPct() {
+  const raw = process.env.REVIEW_GATE_WARNING_THRESHOLD_PCT;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isFinite(n) && n > 0 && n < 100) return n;
+  }
+  return 70;
+}
+
+function backendTtftTimeoutMs() {
+  const raw = process.env.REVIEW_GATE_TTFT_TIMEOUT_MS;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return 120_000;
+}
+
+function createChainWarningWatcher({ runner = 'backend', timeoutMs = 0, thresholdPct = 70, model = '', backend = '', phase = 'backend-chain', quiet = false, onWarning = null, coverageReviewed = undefined, coverageTotal = undefined, deferredCount = undefined } = {}) {
+  const total = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const pct = Number.isFinite(Number(thresholdPct)) && Number(thresholdPct) > 0 && Number(thresholdPct) < 100 ? Number(thresholdPct) : 70;
+  const warningMs = total > 0 ? Math.max(1, Math.floor(total * pct / 100)) : 0;
+  let stopped = false;
+  let fired = false;
+  let timer = null;
+  const startedAt = Date.now();
+  const fire = () => {
+    if (stopped || fired) return null;
+    fired = true;
+    const elapsedMs = Date.now() - startedAt;
+    const event = recordBackendWatchdog(runner, {
+      reason: `warning_${pct}`,
+      action: 'warning',
+      warningPct: pct,
+      phase,
+      model,
+      backend,
+      timeoutMs: total,
+      elapsedMs,
+      lastActivity: `approaching timeout (${pct}%)`,
+      ...(coverageReviewed !== undefined ? { coverageReviewed } : {}),
+      ...(coverageTotal !== undefined ? { coverageTotal } : {}),
+      ...(deferredCount !== undefined ? { deferredCount } : {})
+    });
+    if (!quiet) {
+      try { process.stderr.write(`[Review Gate] Warning: approaching timeout (${pct}%) after ${Math.round(elapsedMs / 1000)}s of ${Math.round(total / 1000)}s (model=${model || 'inherit'}) — continuing review\n`); } catch {}
+    }
+    try { if (typeof onWarning === 'function') onWarning(event); } catch { /* ignore observer error */ }
+    return event;
+  };
+  if (warningMs > 0) {
+    timer = setTimeout(fire, warningMs);
+    timer.unref?.();
+  }
+  return {
+    fire,
+    stop() {
+      stopped = true;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    }
+  };
+}
 
 const _SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const BROKER_SCRIPT = path.join(_SELF_DIR, 'review-gate-acp-broker.mjs');
@@ -265,7 +382,7 @@ export async function probeBrokerStatus(state) {
     const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
     if (res.status === 200 && res.data?.ok === true) {
       if (
-        Number(res.data?.protocolVersion) >= 6
+        Number(res.data?.protocolVersion) >= 8
         && res.data?.capabilities?.quotaDetect === true
         && res.data?.capabilities?.stallTimeout === true
         && res.data?.capabilities?.noHttpRequestTimeout === true
@@ -273,6 +390,7 @@ export async function probeBrokerStatus(state) {
         && res.data?.capabilities?.quotaStderrFailFast === true
         && res.data?.capabilities?.messageStream === true
         && res.data?.capabilities?.mcpExecuteReadonly === true
+        && res.data?.capabilities?.progressTrackerConfig === true
       ) {
         return 'healthy';
       }
@@ -419,6 +537,38 @@ export async function runViaAcp(opts) {
       const hasProgressCb = typeof opts.onProgress === 'function';
       const nudgeRaw = Number(opts.nudgeTimeoutMs || process.env.REVIEW_GATE_ACP_NUDGE_TIMEOUT_MS);
       const nudgeTimeoutMs = Number.isFinite(nudgeRaw) && (nudgeRaw < 0 || nudgeRaw >= 15_000) ? nudgeRaw : 0;
+      const budgetSources = [opts, opts.budgetCfg, opts.budget].filter((b) => b && typeof b === 'object');
+      const cfgObj = opts.config && typeof opts.config === 'object' ? opts.config : {};
+      const pickNum = (keys) => {
+        for (const src of [...budgetSources, cfgObj]) {
+          for (const key of keys) {
+            const raw = src?.[key];
+            if (raw === undefined || raw === null || raw === '') continue;
+            const n = Number(raw);
+            if (Number.isFinite(n)) return n;
+          }
+        }
+        return undefined;
+      };
+      const pickSecMs = (secKey) => {
+        const secRaw = cfgObj?.[secKey];
+        if (secRaw === undefined || secRaw === null || secRaw === '') return undefined;
+        const n = Number(secRaw);
+        return Number.isFinite(n) && n >= 0 ? Math.floor(n * 1000) : undefined;
+      };
+      const progressStallMs = Number(opts.stallTimeoutMs) > 0
+        ? Number(opts.stallTimeoutMs)
+        : (pickNum(['progressStallMs', 'stallTimeoutMs']) || 0);
+      const ttftTimeoutMs = pickNum(['ttftTimeoutMs']) ?? pickSecMs('ttftSec') ?? 0;
+      const pickEnvInt = (name) => {
+        const raw = process.env[name];
+        if (raw === undefined || raw === null || String(raw).trim() === '') return undefined;
+        const n = Number(String(raw).trim());
+        return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+      };
+      const toolGraceMs = pickNum(['toolGraceMs']) ?? pickSecMs('toolGraceSec') ?? pickEnvInt('REVIEW_GATE_TOOL_GRACE_MS');
+      const toolLoopRepeat = pickNum(['toolLoopRepeat']);
+      const toolLoopWindowMs = pickNum(['toolLoopWindowMs']) ?? pickSecMs('toolLoopWindowSec') ?? pickEnvInt('REVIEW_GATE_TOOL_LOOP_WINDOW_MS') ?? 0;
       const res = await httpRequestJson({
         port: activeBroker.port,
         token: activeBroker.token,
@@ -440,7 +590,13 @@ export async function runViaAcp(opts) {
           reuse: effectiveReuse,
           maxRounds: reuseCfg.maxRounds,
           timeoutMs: attemptTimeoutMs,
-          stallTimeoutMs: Number(opts.stallTimeoutMs) > 0 ? Number(opts.stallTimeoutMs) : 0,
+          stallTimeoutMs: progressStallMs,
+          progressStallMs,
+          ttftTimeoutMs,
+          ...(toolGraceMs !== undefined ? { toolGraceMs } : {}),
+          ...(toolLoopRepeat !== undefined && toolLoopRepeat >= 2 ? { toolLoopRepeat: Math.floor(toolLoopRepeat) } : {}),
+          ...(toolLoopRepeat === 0 ? { toolLoopDisabled: true } : {}),
+          toolLoopWindowMs,
           nudgeTimeoutMs,
           initTimeoutMs: Number(opts.initTimeoutMs || process.env.REVIEW_GATE_ACP_INIT_TIMEOUT_MS) >= 5_000
             ? Number(opts.initTimeoutMs || process.env.REVIEW_GATE_ACP_INIT_TIMEOUT_MS)
@@ -799,15 +955,66 @@ function isPidAlive(pid) {
   }
 }
 
-async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execFn, previousSignature = '' }) {
+async function waitForOrcaVerdict({
+  dispatchId,
+  timeoutMs,
+  pollMs = 2_000,
+  execFn,
+  previousSignature = '',
+  progressStallMs = 0,
+  ttftTimeoutMs = null,
+  runner = 'orca',
+  model = '',
+  onProgress = null
+}) {
   const numericTimeout = Number(timeoutMs) || 0;
   if (numericTimeout <= 0) {
     return { ok: false, error: 'Orca worker timed out (budget exhausted)' };
   }
-  const deadline = Date.now() + Math.max(1_000, numericTimeout);
+  const startAt = Date.now();
+  const deadline = startAt + Math.max(1_000, numericTimeout);
+  const stallMs = Number(progressStallMs) > 0 ? Number(progressStallMs) : 0;
+  const ttftMs = stallMs <= 0
+    ? 0
+    : (ttftTimeoutMs === null || ttftTimeoutMs === undefined || ttftTimeoutMs === ''
+      ? stallMs
+      : Math.max(0, Number(ttftTimeoutMs) || 0));
+  let lastProgressAt = startAt;
+  let firstProgressAt = null;
+  let lastSignatureSeen = previousSignature || '';
+  let lastActivity = 'orca worker starting';
   let sawTransition = !previousSignature;
   let consecutiveErrors = 0;
+  const stopStalledWorker = (reason, stalledAfterMs) => {
+    try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
+    const ms = Math.max(1, Number(stalledAfterMs) || 1);
+    recordBackendWatchdog(runner, {
+      reason,
+      pid: process.pid,
+      model,
+      backend: 'orca',
+      stalledAfterMs: ms,
+      timeoutMs: numericTimeout,
+      elapsedMs: Date.now() - startAt,
+      lastActivity,
+      action: 'stopped'
+    }, { quiet: true });
+    return {
+      ok: false,
+      error: `Orca worker stalled (no progress for ${ms}ms)`,
+      stalled: true,
+      stalls: [reason]
+    };
+  };
   while (Date.now() < deadline) {
+    const now = Date.now();
+    const sinceProgress = now - lastProgressAt;
+    if (stallMs > 0 && firstProgressAt == null && ttftMs > 0 && sinceProgress >= ttftMs) {
+      return stopStalledWorker('orca_no_first_progress', ttftMs);
+    }
+    if (stallMs > 0 && sinceProgress >= stallMs) {
+      return stopStalledWorker('orca_no_progress', stallMs);
+    }
     const showTimeout = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
     const show = execFn(['orchestration', 'worker-show', '--dispatch', dispatchId, '--json'], showTimeout);
     if (show.status === 0 && show.stdout) {
@@ -822,6 +1029,31 @@ async function waitForOrcaVerdict({ dispatchId, timeoutMs, pollMs = 2_000, execF
         const { status, reportText, errorText, signature, runId, taskId, terminal } = extractWorkerVerdict(parsed);
         if (previousSignature && signature && signature !== previousSignature) {
           sawTransition = true;
+        }
+        const rawResult = parsed?.result || parsed?.worker || parsed || {};
+        const outputText = typeof rawResult?.output === 'string' ? rawResult.output : (typeof reportText === 'string' ? reportText : '');
+        const updatedAt = String(
+          rawResult?.updatedAt ?? rawResult?.updated_at ?? rawResult?.completedAt ?? rawResult?.completed_at
+          ?? rawResult?.finishedAt ?? rawResult?.finished_at ?? rawResult?.lastMessageAt ?? ''
+        );
+        const progressCounters = [
+          rawResult?.turns, rawResult?.turnCount, rawResult?.rounds, rawResult?.step,
+          rawResult?.progress, rawResult?.reads,
+          Array.isArray(rawResult?.messages) ? rawResult.messages.length : undefined,
+          Array.isArray(rawResult?.transcript?.messages) ? rawResult.transcript.messages.length : undefined,
+          Array.isArray(rawResult?.toolCalls) ? rawResult.toolCalls.length : undefined
+        ].filter((v) => v !== undefined && v !== null && v !== '').join(',');
+        const progressSig = `${status || ''}|${outputText.length}|${String(errorText || '').length}|${terminal ? 1 : 0}|${updatedAt}|${progressCounters}`;
+        if (progressSig !== lastSignatureSeen) {
+          lastSignatureSeen = progressSig;
+          lastProgressAt = Date.now();
+          if (firstProgressAt == null) firstProgressAt = lastProgressAt;
+          lastActivity = `orca ${status || 'running'}`;
+          try {
+            if (typeof onProgress === 'function') {
+              onProgress({ status, signature, lastActivity, terminal: Boolean(terminal) });
+            }
+          } catch { /* observer error ignored */ }
         }
         if (['succeeded', 'completed', 'done'].includes(status)) {
           if (!sawTransition) {
@@ -1197,7 +1429,14 @@ export async function runViaOrca(opts) {
       timeoutMs: waitBudgetMs,
       pollMs: Number(opts.pollMs) || 2_000,
       execFn,
-      previousSignature
+      previousSignature,
+      progressStallMs: Number(opts.progressStallMs ?? opts.stallTimeoutMs) > 0
+        ? Number(opts.progressStallMs ?? opts.stallTimeoutMs)
+        : 0,
+      ttftTimeoutMs: opts.ttftTimeoutMs !== undefined && opts.ttftTimeoutMs !== null ? Number(opts.ttftTimeoutMs) : backendTtftTimeoutMs(),
+      runner: String(opts.runner || 'orca'),
+      model,
+      onProgress: typeof opts.onProgress === 'function' ? opts.onProgress : null
     });
   } catch (err) {
     try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
@@ -1216,7 +1455,7 @@ export async function runViaOrca(opts) {
   if (!shouldPersistSession && !reused) {
     if (!waited.ok) {
       try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
-      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error };
+      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error, stalled: Boolean(waited.stalled), timeoutReason: waited.stalled ? waited.error : '' };
     }
     return {
       ok: true,
@@ -1235,7 +1474,7 @@ export async function runViaOrca(opts) {
       try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
     }
     if (!waited.ok) {
-      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error };
+      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error, stalled: Boolean(waited.stalled), timeoutReason: waited.stalled ? waited.error : '' };
     }
     return {
       ok: true,
@@ -1250,7 +1489,7 @@ export async function runViaOrca(opts) {
     if (!waited.ok) {
       try { execFn(['orchestration', 'worker-stop', '--dispatch', dispatchId], 10_000); } catch { /* ignore */ }
       updateOrcaSession(sessionKey, (cur) => (cur?.dispatchId === dispatchId ? null : cur));
-      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error };
+      return { ok: false, backend: 'orca', dispatchId, fallbackReason: waited.error, stalled: Boolean(waited.stalled), timeoutReason: waited.stalled ? waited.error : '' };
     }
     const currentEntry = readOrcaSessionEntry(sessionKey);
     if (currentEntry?.dispatchId === dispatchId && (currentEntry.rounds || 0) >= reuseCfg.maxRounds) {
@@ -1336,6 +1575,7 @@ export async function runBackendChain(opts) {
   const deadline = Date.now() + overallTimeoutMs;
   let ranCount = 0;
   let lastBackend = '';
+  let lastStalled = '';
 
   const isQuiet = opts.quiet ?? (process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true');
   const allowOrcaGlobal = Boolean(opts.allowUnenforcedOrca || opts.config?.allowUnenforcedOrca);
@@ -1349,6 +1589,21 @@ export async function runBackendChain(opts) {
     const suffix = hasNext ? `; falling back to ${nextBackend}...` : '';
     process.stderr.write(`[Review Gate] Backend ${failedBackend} failed (${reasonSnippet})${suffix}\n`);
   };
+  const cfgWarnPct = Number(opts.warningThresholdPct ?? opts.config?.warningThresholdPct);
+  const chainWarner = createChainWarningWatcher({
+    runner: String(opts.runner || 'backend'),
+    timeoutMs: overallTimeoutMs,
+    thresholdPct: Number.isFinite(cfgWarnPct) && cfgWarnPct > 0 && cfgWarnPct < 100 ? cfgWarnPct : backendWarningThresholdPct(),
+    model: String(opts.model || ''),
+    backend: backends[0] || '',
+    phase: 'backend-chain',
+    quiet: isQuiet,
+    coverageReviewed: opts.coverageReviewed,
+    coverageTotal: opts.coverageTotal,
+    deferredCount: opts.deferredCount,
+    onWarning: typeof opts.onWarning === 'function' ? opts.onWarning : null
+  });
+  try {
   for (const backend of backends) {
     const remainingMs = deadline - Date.now();
     if (ranCount > 0 && remainingMs <= 0) {
@@ -1361,7 +1616,12 @@ export async function runBackendChain(opts) {
         continue;
       }
       attempts.push({ backend: 'cli', ok: false, reason: 'delegated-to-cli' });
-      return { handled: false, timedOut: Boolean(ranCount > 0 && deadline - Date.now() <= 0), attempts };
+      return {
+        handled: false,
+        timedOut: Boolean(lastStalled) || Boolean(ranCount > 0 && deadline - Date.now() <= 0),
+        ...(lastStalled ? { stalled: true, timedOutBackend: 'orca', timeoutReason: lastStalled } : {}),
+        attempts
+      };
     }
     const passTimeoutMs = ranCount === 0 ? overallTimeoutMs : Math.max(5_000, remainingMs);
     const allowOrca = Boolean(opts.allowUnenforcedOrca || opts.config?.allowUnenforcedOrca);
@@ -1399,6 +1659,9 @@ export async function runBackendChain(opts) {
         ...opts,
         allowUnenforcedOrca: allowOrca,
         timeoutMs: passTimeoutMs,
+        stallTimeoutMs: opts.stallTimeoutMs || 0,
+        progressStallMs: opts.stallTimeoutMs || 0,
+        runner: String(opts.runner || 'backend'),
         sessionReuse
       });
       attempts.push({ backend: 'orca', ok: r.ok, reason: r.fallbackReason || null });
@@ -1406,10 +1669,21 @@ export async function runBackendChain(opts) {
       if (isRateLimitQuotaError(r.fallbackReason)) {
         return { handled: false, rateLimited: true, rateLimitReason: r.fallbackReason, attempts };
       }
+      if (r.stalled) lastStalled = r.timeoutReason || r.fallbackReason || 'Orca worker stalled';
       logBackendFailure('orca', r.fallbackReason);
       continue;
     }
   }
   const timedOutFinal = Boolean(ranCount > 0 && deadline - Date.now() <= 0);
-  return { handled: false, timedOut: timedOutFinal, ...(timedOutFinal && lastBackend ? { timedOutBackend: lastBackend } : {}), attempts };
+  return {
+    handled: false,
+    timedOut: timedOutFinal || Boolean(lastStalled),
+    ...(lastStalled
+      ? { stalled: true, timedOutBackend: 'orca', timeoutReason: lastStalled }
+      : (timedOutFinal && lastBackend ? { timedOutBackend: lastBackend } : {})),
+    attempts
+  };
+  } finally {
+    chainWarner.stop();
+  }
 }

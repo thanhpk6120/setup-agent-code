@@ -46,7 +46,22 @@ const VALID_MCP_MODES = new Set(['readonly', 'off']);
 const VALID_SESSION_PERSISTENCE = new Set(['none', 'archive', 'keep']);
 const PRECHECK_MAX_FILES = 50;
 const PRECHECK_BUDGET_MS = 900;
-export const DEFAULT_STALL_TIMEOUT_MS = 300_000;
+export const DEFAULT_STALL_TIMEOUT_MS = 120_000;
+export const DEFAULT_PROGRESS_STALL_MS = 120_000;
+export const DEFAULT_TTFT_TIMEOUT_MS = 120_000;
+export const DEFAULT_TOOL_GRACE_MS = 240_000;
+export const DEFAULT_TOOL_LOOP_REPEAT = 4;
+export const DEFAULT_TOOL_LOOP_WINDOW_MS = 120_000;
+export const DEFAULT_WARNING_THRESHOLD_PCT = 70;
+export const DEFAULT_ATTEMPT_TIMEOUT_MS = 1_800_000;
+export const DEFAULT_SHARD_ATTEMPT_TIMEOUT_MS = 1_800_000;
+export const DEFAULT_FALLBACK_RESERVE_RATIO = 0.25;
+export const DEFAULT_FALLBACK_RESERVE_FLOOR_MS = 180_000;
+export const DEFAULT_FALLBACK_RESERVE_CAP_RATIO = 0.5;
+export const MIN_DIFF_CHAR_BUDGET = 8_000;
+export const MAX_DIFF_CHAR_BUDGET = 120_000;
+export const DEFAULT_DIFF_CHAR_BUDGET = 60_000;
+export const DEFAULT_ASSUMED_TOK_PER_SEC = 80;
 const SAFE_CODEX_MCP_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 function canonicalizeMcpServerKey(serverName) {
@@ -112,15 +127,1471 @@ const KNOWN_MCP_SERVERS_PREFIXES = [
   'process_tool'
 ];
 
-export function resolveStallTimeoutMs(hardTimeoutMs = 0) {
-  const raw = process.env.REVIEW_GATE_STALL_TIMEOUT_MS;
+export function resolveStallTimeoutMs(hardTimeoutMs = 0, env = process.env) {
+  for (const key of ['REVIEW_GATE_PROGRESS_STALL_MS', 'REVIEW_GATE_STALL_TIMEOUT_MS']) {
+    const raw = env?.[key];
+    if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+      const n = Number(String(raw).trim());
+      if (Number.isInteger(n) && n === 0) return 0;
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+  }
+  if (hardTimeoutMs > 0 && hardTimeoutMs <= DEFAULT_PROGRESS_STALL_MS) {
+    return Math.max(1, Math.floor(hardTimeoutMs / 2));
+  }
+  return DEFAULT_PROGRESS_STALL_MS;
+}
+
+export function resolveTtftTimeoutMs(env = process.env) {
+  const raw = env?.REVIEW_GATE_TTFT_TIMEOUT_MS;
   if (raw !== undefined && String(raw).trim() !== '') {
     const n = Number(String(raw).trim());
     if (Number.isInteger(n) && n === 0) return 0;
     if (Number.isInteger(n) && n > 0) return n;
   }
-  if (hardTimeoutMs > 0 && hardTimeoutMs <= DEFAULT_STALL_TIMEOUT_MS) return 0;
-  return DEFAULT_STALL_TIMEOUT_MS;
+  return DEFAULT_TTFT_TIMEOUT_MS;
+}
+
+export function resolveToolGraceMs(stallTimeoutMs = DEFAULT_PROGRESS_STALL_MS, env = process.env) {
+  const raw = env?.REVIEW_GATE_TOOL_GRACE_MS;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && n >= 0) return n;
+  }
+  if (!(Number(stallTimeoutMs) > 0)) return 0;
+  const stall = Number(stallTimeoutMs);
+  return Math.max(1, stall * 2);
+}
+
+export function resolveToolLoopRepeat(env = process.env) {
+  const raw = env?.REVIEW_GATE_TOOL_LOOP_REPEAT;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && (n === 0 || n >= 2)) return n;
+  }
+  return DEFAULT_TOOL_LOOP_REPEAT;
+}
+
+export function resolveToolLoopWindowMs(env = process.env) {
+  const raw = env?.REVIEW_GATE_TOOL_LOOP_WINDOW_MS;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isInteger(n) && n > 0) return n;
+  }
+  return DEFAULT_TOOL_LOOP_WINDOW_MS;
+}
+
+export function resolveWarningThresholdPct(env = process.env) {
+  const raw = env?.REVIEW_GATE_WARNING_THRESHOLD_PCT;
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const n = Number(String(raw).trim());
+    if (Number.isFinite(n) && n > 0 && n < 100) return n;
+  }
+  return DEFAULT_WARNING_THRESHOLD_PCT;
+}
+
+export function readFiniteNumber(raw) {
+  if (raw === undefined || raw === null) return NaN;
+  if (typeof raw === 'string' && raw.trim() === '') return NaN;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return NaN;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+export function resolveRunnerBudgetConfig({ cfg = {}, defaultTimeoutMs = 1_810_000, env = process.env } = {}) {
+  const envTotal = readFiniteNumber(env?.REVIEW_GATE_TIMEOUT_MS);
+  const cfgTimeoutSec = readFiniteNumber(cfg?.timeoutSec);
+  const totalTimeoutMs = Number.isInteger(envTotal) && envTotal > 0
+    ? envTotal
+    : (Number.isFinite(cfgTimeoutSec) && cfgTimeoutSec >= 5 ? Math.floor(cfgTimeoutSec * 1000) : defaultTimeoutMs);
+  const envAttempt = readFiniteNumber(env?.REVIEW_GATE_ATTEMPT_TIMEOUT_MS);
+  const cfgAttemptSec = readFiniteNumber(cfg?.attemptTimeoutSec);
+  const attemptTimeoutMs = Number.isInteger(envAttempt) && envAttempt > 0
+    ? envAttempt
+    : (Number.isFinite(cfgAttemptSec) && cfgAttemptSec >= 5 ? Math.floor(cfgAttemptSec * 1000) : DEFAULT_ATTEMPT_TIMEOUT_MS);
+  const envShardAttempt = readFiniteNumber(env?.REVIEW_GATE_SHARD_ATTEMPT_TIMEOUT_MS);
+  const cfgShardSec = readFiniteNumber(cfg?.shardAttemptTimeoutSec);
+  const shardAttemptTimeoutMs = Number.isInteger(envShardAttempt) && envShardAttempt > 0
+    ? envShardAttempt
+    : (Number.isFinite(cfgShardSec) && cfgShardSec >= 5 ? Math.floor(cfgShardSec * 1000) : DEFAULT_SHARD_ATTEMPT_TIMEOUT_MS);
+  const envReserve = readFiniteNumber(env?.REVIEW_GATE_FALLBACK_RESERVE_RATIO);
+  const cfgReserve = readFiniteNumber(cfg?.fallbackReserveRatio);
+  const reserveRatio = Number.isFinite(envReserve) && envReserve >= 0 && envReserve <= 1
+    ? envReserve
+    : (Number.isFinite(cfgReserve) && cfgReserve >= 0 && cfgReserve <= 1 ? cfgReserve : DEFAULT_FALLBACK_RESERVE_RATIO);
+  const envFloor = readFiniteNumber(env?.REVIEW_GATE_FALLBACK_RESERVE_FLOOR_MS);
+  const cfgFloor = readFiniteNumber(cfg?.fallbackReserveFloorMs);
+  const reserveFloorMs = Number.isFinite(envFloor) && envFloor >= 0
+    ? envFloor
+    : (Number.isFinite(cfgFloor) && cfgFloor >= 0 ? cfgFloor : DEFAULT_FALLBACK_RESERVE_FLOOR_MS);
+  const envMaxBatches = readFiniteNumber(env?.REVIEW_GATE_MAX_BATCHES_PER_RUN);
+  const cfgMaxBatches = readFiniteNumber(cfg?.maxBatchesPerRun);
+  const maxBatchesPerRun = Number.isInteger(envMaxBatches) && envMaxBatches >= 1
+    ? envMaxBatches
+    : (Number.isInteger(cfgMaxBatches) && cfgMaxBatches >= 1 ? cfgMaxBatches : 2);
+  const envPartialBlocks = readFiniteNumber(env?.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS);
+  const cfgPartialBlocks = readFiniteNumber(cfg?.maxPartialStopBlocks);
+  const maxPartialStopBlocks = Number.isInteger(envPartialBlocks) && envPartialBlocks >= 0
+    ? envPartialBlocks
+    : (Number.isInteger(cfgPartialBlocks) && cfgPartialBlocks >= 0 ? cfgPartialBlocks : 1);
+  const envStallSet = [env?.REVIEW_GATE_PROGRESS_STALL_MS, env?.REVIEW_GATE_STALL_TIMEOUT_MS]
+    .find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+  const cfgStallSec = readFiniteNumber(cfg?.progressStallSec);
+  const stallTimeoutMs = envStallSet !== undefined && String(envStallSet).trim() !== ''
+    ? resolveStallTimeoutMs(totalTimeoutMs, env)
+    : (Number.isFinite(cfgStallSec) && cfgStallSec >= 0 ? Math.floor(cfgStallSec * 1000) : resolveStallTimeoutMs(totalTimeoutMs, env));
+  const envTtftSet = env?.REVIEW_GATE_TTFT_TIMEOUT_MS;
+  const cfgTtftSec = readFiniteNumber(cfg?.ttftSec);
+  const ttftExplicit = (envTtftSet !== undefined && envTtftSet !== null && String(envTtftSet).trim() !== '') || Number.isFinite(cfgTtftSec);
+  let ttftTimeoutMs = envTtftSet !== undefined && envTtftSet !== null && String(envTtftSet).trim() !== ''
+    ? resolveTtftTimeoutMs(env)
+    : (Number.isFinite(cfgTtftSec) && cfgTtftSec >= 0 ? Math.floor(cfgTtftSec * 1000) : resolveTtftTimeoutMs(env));
+  if (!ttftExplicit && stallTimeoutMs > 0 && ttftTimeoutMs > stallTimeoutMs) {
+    ttftTimeoutMs = stallTimeoutMs;
+  }
+  const envToolGraceSet = env?.REVIEW_GATE_TOOL_GRACE_MS;
+  const cfgToolGraceSec = readFiniteNumber(cfg?.toolGraceSec);
+  const toolGraceMs = envToolGraceSet !== undefined && String(envToolGraceSet).trim() !== ''
+    ? resolveToolGraceMs(stallTimeoutMs, env)
+    : (Number.isFinite(cfgToolGraceSec) && cfgToolGraceSec >= 0 ? Math.floor(cfgToolGraceSec * 1000) : resolveToolGraceMs(stallTimeoutMs, env));
+  const envToolLoopSet = env?.REVIEW_GATE_TOOL_LOOP_REPEAT;
+  const cfgToolLoopRepeat = readFiniteNumber(cfg?.toolLoopRepeat);
+  const toolLoopRepeat = envToolLoopSet !== undefined && String(envToolLoopSet).trim() !== ''
+    ? resolveToolLoopRepeat(env)
+    : (Number.isInteger(cfgToolLoopRepeat) && (cfgToolLoopRepeat === 0 || cfgToolLoopRepeat >= 2) ? cfgToolLoopRepeat : resolveToolLoopRepeat(env));
+  const envLoopWindowSet = env?.REVIEW_GATE_TOOL_LOOP_WINDOW_MS;
+  const cfgLoopWindowMs = readFiniteNumber(cfg?.toolLoopWindowMs);
+  const toolLoopWindowMs = envLoopWindowSet !== undefined && String(envLoopWindowSet).trim() !== ''
+    ? resolveToolLoopWindowMs(env)
+    : (Number.isFinite(cfgLoopWindowMs) && cfgLoopWindowMs > 0 ? Math.floor(cfgLoopWindowMs) : resolveToolLoopWindowMs(env));
+  const envWarnPctSet = env?.REVIEW_GATE_WARNING_THRESHOLD_PCT;
+  const cfgWarnPct = readFiniteNumber(cfg?.warningThresholdPct);
+  const warningThresholdPct = envWarnPctSet !== undefined && String(envWarnPctSet).trim() !== ''
+    ? resolveWarningThresholdPct(env)
+    : (Number.isFinite(cfgWarnPct) && cfgWarnPct > 0 && cfgWarnPct < 100 ? cfgWarnPct : resolveWarningThresholdPct(env));
+  const safetyMarginMs = totalTimeoutMs > 2000
+    ? Math.min(30_000, Math.max(500, Math.floor(totalTimeoutMs * 0.02)))
+    : 0;
+  return {
+    totalTimeoutMs,
+    executionDeadlineMs: Math.max(1, Math.min(totalTimeoutMs, totalTimeoutMs - safetyMarginMs)),
+    safetyMarginMs,
+    attemptTimeoutMs,
+    shardAttemptTimeoutMs,
+    stallTimeoutMs,
+    ttftTimeoutMs,
+    toolGraceMs,
+    toolLoopRepeat,
+    toolLoopWindowMs,
+    warningThresholdPct,
+    reserveRatio,
+    reserveFloorMs,
+    reserveCapRatio: DEFAULT_FALLBACK_RESERVE_CAP_RATIO,
+    maxBatchesPerRun,
+    maxPartialStopBlocks
+  };
+}
+
+export function computeFallbackReserveMs(totalBudgetMs = 0, {
+  hasFallback = false,
+  reserveRatio = DEFAULT_FALLBACK_RESERVE_RATIO,
+  reserveFloorMs = DEFAULT_FALLBACK_RESERVE_FLOOR_MS,
+  reserveCapRatio = DEFAULT_FALLBACK_RESERVE_CAP_RATIO
+} = {}) {
+  const total = Number(totalBudgetMs);
+  if (!hasFallback || !Number.isFinite(total) || total <= 0) return 0;
+  const ratio = Number.isFinite(Number(reserveRatio)) ? Math.max(0, Math.min(1, Number(reserveRatio))) : DEFAULT_FALLBACK_RESERVE_RATIO;
+  const floor = Number.isFinite(Number(reserveFloorMs)) ? Math.max(0, Number(reserveFloorMs)) : DEFAULT_FALLBACK_RESERVE_FLOOR_MS;
+  const capRatio = Number.isFinite(Number(reserveCapRatio)) ? Math.max(0, Math.min(1, Number(reserveCapRatio))) : DEFAULT_FALLBACK_RESERVE_CAP_RATIO;
+  return Math.max(0, Math.min(Math.floor(total * capRatio), Math.max(floor, Math.floor(total * ratio))));
+}
+
+export function adaptiveShardingEnabled({ cfg = {}, routeBackends = [] } = {}) {
+  if (cfg?.partialCoverage === false) return false;
+  return (Array.isArray(routeBackends) ? routeBackends : [])
+    .some((b) => String(b || '').trim().toLowerCase() === 'cli');
+}
+
+export function resolveDisplayTimeoutSec({ cfg = {}, defaultTimeoutSec = 1800, env = process.env } = {}) {
+  const envTotalMs = readFiniteNumber(env?.REVIEW_GATE_TIMEOUT_MS);
+  if (Number.isInteger(envTotalMs) && envTotalMs > 0) return Math.round(envTotalMs / 1000);
+  const cfgTimeoutSec = readFiniteNumber(cfg?.timeoutSec);
+  if (Number.isFinite(cfgTimeoutSec) && cfgTimeoutSec >= 5) return Math.round(cfgTimeoutSec);
+  return defaultTimeoutSec;
+}
+
+export function hasRunnableBackendAfter(routeBackends = [], backendIdx = -1, { candidateSpec = null, allowUnenforcedOrca = false } = {}) {
+  if (!Array.isArray(routeBackends)) return false;
+  for (let i = backendIdx + 1; i < routeBackends.length; i++) {
+    const backend = String(routeBackends[i] || '').trim().toLowerCase();
+    if (!backend) continue;
+    if (backend === 'orca' && allowUnenforcedOrca !== true) continue;
+    if (backend === 'cli' && candidateSpec?.isCrossAgent) continue;
+    return true;
+  }
+  return false;
+}
+
+export function computeAttemptTimeoutMs({
+  remainingMs = 0,
+  attemptCapMs = DEFAULT_ATTEMPT_TIMEOUT_MS,
+  reserveMs = 0,
+  minMs = 1000
+} = {}) {
+  const remaining = Number(remainingMs);
+  const cap = Number(attemptCapMs) > 0 ? Number(attemptCapMs) : DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const reserve = Math.max(0, Number(reserveMs) || 0);
+  const floor = Number(minMs) > 0 ? Number(minMs) : 1;
+  const usable = Math.max(0, remaining - reserve);
+  return Math.min(cap, Math.max(0, remaining), Math.max(floor, usable));
+}
+
+export function createProgressTracker({
+  runner = 'default',
+  pid = 0,
+  model = '',
+  backend = '',
+  timeoutMs = 0,
+  stallTimeoutMs = DEFAULT_PROGRESS_STALL_MS,
+  ttftTimeoutMs = DEFAULT_TTFT_TIMEOUT_MS,
+  toolGraceMs = -1,
+  toolLoopRepeat = DEFAULT_TOOL_LOOP_REPEAT,
+  toolLoopWindowMs = DEFAULT_TOOL_LOOP_WINDOW_MS,
+  kill = null,
+  onStall = null,
+  diagnosticPath = '',
+  quiet = false,
+  waitForReady = false,
+  startupGraceMs = undefined,
+  now = Date.now,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout
+} = {}) {
+  const startedAt = now();
+  const stallMs = Number(stallTimeoutMs) > 0 ? Number(stallTimeoutMs) : 0;
+  const ttftMs = stallMs > 0 && Number(ttftTimeoutMs) > 0 ? Number(ttftTimeoutMs) : 0;
+  const graceMs = stallMs > 0
+    ? (Number.isFinite(Number(toolGraceMs)) && Number(toolGraceMs) >= 0 ? Number(toolGraceMs) : stallMs * 2)
+    : 0;
+  const rawLoopRepeat = Number(toolLoopRepeat);
+  const loopRepeat = rawLoopRepeat === 0 ? 0 : (rawLoopRepeat >= 2 ? rawLoopRepeat : DEFAULT_TOOL_LOOP_REPEAT);
+  const loopWindowMs = Number(toolLoopWindowMs) > 0 ? Number(toolLoopWindowMs) : DEFAULT_TOOL_LOOP_WINDOW_MS;
+  let plateauTimer = null;
+  let ttftTimer = null;
+  let stopped = false;
+  let fired = false;
+  let firstProgressAt = null;
+  let lastProgressAt = startedAt;
+  let lastActivity = 'starting';
+  let ready = waitForReady !== true;
+  const rawStartupGrace = Number(startupGraceMs);
+  const startupGrace = Number.isFinite(rawStartupGrace) && rawStartupGrace >= 0
+    ? rawStartupGrace
+    : (ready || !(Number(timeoutMs) >= 60_000) ? 0 : Math.min(120_000, Math.floor(Number(timeoutMs) * 0.1)));
+  const counters = { reads: 0, thinkingChars: 0, thinkingTokens: 0, outputTokens: 0 };
+  const activeTools = new Map();
+  const signatureTimes = new Map();
+
+  const clearTimers = () => {
+    if (plateauTimer !== null) clearTimer(plateauTimer);
+    if (ttftTimer !== null) clearTimer(ttftTimer);
+    plateauTimer = null;
+    ttftTimer = null;
+  };
+
+  const fire = (reason, stalledAfterMs, extra = {}) => {
+    if (stopped || fired) return;
+    fired = true;
+    stopped = true;
+    clearTimers();
+    const diagnosis = {
+      reason,
+      pid,
+      model,
+      backend,
+      stalledAfterMs,
+      timeoutMs,
+      elapsedMs: now() - startedAt,
+      lastActivity,
+      action: 'killed',
+      ...extra
+    };
+    try { if (typeof kill === 'function') kill(); } catch { /* ignore */ }
+    recordWatchdogTimeout(runner, diagnosis, { quiet, diagnosticPath });
+    try { if (typeof onStall === 'function') onStall(diagnosis); } catch { /* ignore */ }
+  };
+
+  const armPlateau = (ms) => {
+    if (plateauTimer !== null) clearTimer(plateauTimer);
+    plateauTimer = null;
+    if (stallMs <= 0 || stopped || fired || !(ms > 0)) return;
+    plateauTimer = setTimer(() => {
+      if (stopped || fired) return;
+      fire(firstProgressAt == null ? 'no_first_progress' : 'no_meaningful_progress', ms);
+    }, ms);
+    plateauTimer?.unref?.();
+  };
+
+  const armTtft = () => {
+    if (ttftMs <= 0 || stopped || fired) return;
+    ttftTimer = setTimer(() => {
+      if (stopped || fired || firstProgressAt != null) return;
+      fire('no_first_progress', ttftMs);
+    }, ttftMs);
+    ttftTimer?.unref?.();
+  };
+
+  const markReady = () => {
+    if (ready || stopped || fired) return;
+    ready = true;
+    lastProgressAt = now();
+    if (plateauTimer !== null) clearTimer(plateauTimer);
+    plateauTimer = null;
+    if (stallMs > 0) {
+      armPlateau(ttftMs > 0 ? ttftMs : stallMs);
+      armTtft();
+    }
+  };
+
+  const note = (event = {}) => {
+    if (stopped || fired) return false;
+    if (!ready) markReady();
+    const t = now();
+    let changed = event.kind === 'text' || event.kind === 'step' || event.kind === 'step_finish';
+    let repeatedSig = false;
+    if (typeof event.lastActivity === 'string' && event.lastActivity.trim()) {
+      lastActivity = event.lastActivity.trim();
+    }
+    if (event.signature) {
+      const sig = String(event.signature).slice(0, 300);
+      const colonIdx = sig.indexOf(':');
+      const hasArgs = colonIdx >= 0 && sig.slice(colonIdx + 1).trim().length > 0;
+      if (event.kind === 'tool_start') activeTools.set(sig, t);
+      if (event.kind === 'tool_end') activeTools.delete(sig);
+      if (hasArgs) {
+        const total = (signatureTimes.get(sig) || []).filter((ts) => t - ts <= loopWindowMs).length + 1;
+        const arr = (signatureTimes.get(sig) || []).filter((ts) => t - ts <= loopWindowMs);
+        arr.push(t);
+        signatureTimes.set(sig, arr);
+        if (stallMs > 0 && loopRepeat > 0 && arr.length >= loopRepeat) {
+          fire('repeated_tool_loop', t - startedAt, { signature: sig });
+          return false;
+        }
+        if (total === 1) changed = true;
+        repeatedSig = total > 1;
+      }
+    }
+    for (const key of ['reads', 'thinkingChars', 'thinkingTokens', 'outputTokens']) {
+      const value = Number(event[key]);
+      if (Number.isFinite(value) && value > counters[key]) {
+        counters[key] = value;
+        if (!(key === 'reads' && repeatedSig)) changed = true;
+      }
+    }
+    if (!changed) return false;
+    if (firstProgressAt == null) firstProgressAt = t;
+    lastProgressAt = t;
+    armPlateau(activeTools.size > 0 ? (graceMs > 0 ? graceMs : stallMs) : stallMs);
+    return true;
+  };
+
+  if (stallMs > 0) {
+    if (ready) {
+      armPlateau(ttftMs > 0 ? ttftMs : stallMs);
+      armTtft();
+    } else {
+      armPlateau((ttftMs > 0 ? ttftMs : stallMs) + startupGrace);
+    }
+  }
+
+  return {
+    note,
+    markReady,
+    progress(kind, meta = {}) {
+      return note({ ...meta, kind: kind || meta.kind || 'progress' });
+    },
+    toolStart(signature = '', meta = {}) {
+      const sig = String(signature || '').slice(0, 300);
+      if (sig) activeTools.set(sig, now());
+      const progressed = note({ ...meta, kind: meta.kind || 'tool_start', signature: sig });
+      if (!fired && !stopped && sig) armPlateau(graceMs > 0 ? graceMs : stallMs);
+      return progressed;
+    },
+    toolEnd(signature = '') {
+      const sig = String(signature || '').slice(0, 300);
+      if (sig) activeTools.delete(sig);
+      if (!stopped && !fired) armPlateau(activeTools.size > 0 ? (graceMs > 0 ? graceMs : stallMs) : stallMs);
+    },
+    stop() {
+      stopped = true;
+      clearTimers();
+    },
+    snapshot() {
+      return {
+        startedAt,
+        firstProgressAt,
+        lastProgressAt,
+        lastActivity,
+        elapsedMs: now() - startedAt,
+        ...counters,
+        activeTools: activeTools.size,
+        stalledMs: stallMs,
+        ttftMs,
+        ready
+      };
+    },
+    get fired() { return fired; },
+    get ready() { return ready; },
+    get firstProgressAt() { return firstProgressAt; },
+    get lastProgressAt() { return lastProgressAt; }
+  };
+}
+
+export function createTimeoutWarningWatcher({
+  runner = 'default',
+  timeoutMs = 0,
+  thresholdPct = DEFAULT_WARNING_THRESHOLD_PCT,
+  pid = 0,
+  model = '',
+  backend = '',
+  phase = 'attempt',
+  coverageReviewed = undefined,
+  coverageTotal = undefined,
+  deferredCount = undefined,
+  diagnosticPath = '',
+  quiet = false,
+  onWarning = null,
+  now = Date.now,
+  setTimer = setTimeout,
+  clearTimer = clearTimeout
+} = {}) {
+  const startedAt = now();
+  const pct = Number.isFinite(Number(thresholdPct)) && Number(thresholdPct) > 0 && Number(thresholdPct) < 100
+    ? Number(thresholdPct)
+    : DEFAULT_WARNING_THRESHOLD_PCT;
+  const total = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
+  const warningMs = total > 0 ? Math.max(1, Math.floor(total * pct / 100)) : 0;
+  let stopped = false;
+  let fired = false;
+  let timer = null;
+
+  const fire = () => {
+    if (stopped || fired) return null;
+    fired = true;
+    const diagnosis = {
+      reason: `warning_${pct}`,
+      action: 'warning',
+      warningPct: pct,
+      phase,
+      pid,
+      model,
+      backend,
+      timeoutMs: total,
+      elapsedMs: now() - startedAt,
+      lastActivity: `approaching timeout (${pct}%)`,
+      ...(coverageReviewed !== undefined && Number.isFinite(Number(coverageReviewed)) ? { coverageReviewed: Number(coverageReviewed) } : {}),
+      ...(coverageTotal !== undefined && Number.isFinite(Number(coverageTotal)) ? { coverageTotal: Number(coverageTotal) } : {}),
+      ...(deferredCount !== undefined && Number.isFinite(Number(deferredCount)) ? { deferredCount: Number(deferredCount) } : {})
+    };
+    const event = recordWatchdogWarning(runner, diagnosis, { quiet, thresholdPct: pct, diagnosticPath });
+    try { if (typeof onWarning === 'function') onWarning(event, diagnosis); } catch { /* ignore */ }
+    return event;
+  };
+
+  if (warningMs > 0) {
+    timer = setTimer(fire, warningMs);
+    timer?.unref?.();
+  }
+
+  return {
+    fire,
+    stop() {
+      stopped = true;
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+    },
+    get fired() { return fired; },
+    get warningMs() { return warningMs; }
+  };
+}
+
+function parsePositiveIntEnv(raw, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(String(raw).trim());
+  if (!Number.isInteger(n) || n < min) return fallback;
+  return Math.min(max, n);
+}
+
+export function rankChangedFilesByPriority({
+  changedFiles = [],
+  fileWeights = null,
+  snapshots = null,
+  userRequest = '',
+  taskNotes = '',
+  generatedFileRe = null,
+  priorityFiles = []
+} = {}) {
+  const riskRe = /(?:^|\/)(?:core|manifest|templates\/hooks|scripts|\.github)(?:\/|$)|(?:auth|security|secret|permission|credential|token|config|policy|hook)/i;
+  const goalText = `${userRequest || ''}\n${taskNotes || ''}`.toLowerCase();
+  const goalTokens = [...new Set((goalText.match(/[a-z0-9_./-]{4,}/g) || []).filter((t) => !['this', 'that', 'with', 'from', 'have', 'will', 'should', 'when', 'then', 'true', 'false', 'null', 'undefined'].includes(t)))].slice(0, 80);
+  const prioritySet = new Set((priorityFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean));
+  const list = [...new Set((changedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))]
+    .filter((f) => !(generatedFileRe && generatedFileRe.test(f)));
+  const weightOf = (f) => {
+    const w = fileWeights && typeof fileWeights === 'object' ? Number(fileWeights[f]) : 0;
+    if (Number.isFinite(w) && w > 0) return w;
+    const snap = snapshots && typeof snapshots === 'object' ? snapshots[f] : null;
+    if (snap && typeof snap === 'object') {
+      const sw = Number(snap.bytes) || Number(snap.size) || (Number(snap.lines) ? Number(snap.lines) * 40 : 0);
+      if (sw > 0) return sw;
+    }
+    return 1;
+  };
+  const scored = list.map((file) => {
+    const lower = file.toLowerCase();
+    let score = prioritySet.has(file) ? 200 : 0;
+    if (riskRe.test(lower)) score += 60;
+    for (const tok of goalTokens) {
+      if (lower.includes(tok)) score += 25;
+    }
+    score += Math.min(30, Math.log2(1 + weightOf(file)) * 3);
+    return { file, weight: weightOf(file), score };
+  });
+  scored.sort((a, b) => (b.score - a.score) || a.file.localeCompare(b.file));
+  return scored;
+}
+
+export function computeAdaptiveDiffCharBudget({
+  attemptBudgetMs = DEFAULT_ATTEMPT_TIMEOUT_MS,
+  shardAttemptTimeoutMs = 0,
+  observedTokPerSec = 0,
+  fixedOverheadChars = 0,
+  prepackChars = 0,
+  env = process.env
+} = {}) {
+  const override = Number(env?.REVIEW_GATE_SHARD_MAX_CHARS);
+  const fixed = Math.max(0, Number(fixedOverheadChars) || 0) + Math.max(0, Number(prepackChars) || 0);
+  const positiveBudgets = [Number(attemptBudgetMs), Number(shardAttemptTimeoutMs)]
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const budgetMs = positiveBudgets.length > 0 ? Math.min(...positiveBudgets) : DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const envTok = Number(env?.REVIEW_GATE_OBSERVED_TOK_PER_SEC);
+  const tokPerSec = Number(observedTokPerSec) > 0
+    ? Number(observedTokPerSec)
+    : (Number.isFinite(envTok) && envTok > 0 ? envTok : DEFAULT_ASSUMED_TOK_PER_SEC);
+  const promptTokenBudget = Math.max(1000, (budgetMs / 1000) * 0.5 * tokPerSec);
+  const computed = Math.floor(promptTokenBudget * 4 - fixed);
+  const clamped = Math.max(MIN_DIFF_CHAR_BUDGET, Math.min(MAX_DIFF_CHAR_BUDGET, computed));
+  if (Number.isInteger(override) && override >= MIN_DIFF_CHAR_BUDGET) {
+    return Math.min(MAX_DIFF_CHAR_BUDGET * 4, override);
+  }
+  return clamped;
+}
+
+export function computeAdaptivePrepackBudget({
+  attemptBudgetMs = DEFAULT_ATTEMPT_TIMEOUT_MS,
+  fixedOverheadChars = 0,
+  observedTokPerSec = 0,
+  env = process.env
+} = {}) {
+  const diffBudget = computeAdaptiveDiffCharBudget({ attemptBudgetMs, observedTokPerSec, fixedOverheadChars, prepackChars: 0, env });
+  return Math.max(4_000, Math.min(30_000, Math.floor(diffBudget * 0.25)));
+}
+
+function parseHunkRange(headerLine) {
+  const m = String(headerLine || '').match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+  if (!m) return null;
+  const start = Number(m[3]) || 1;
+  const count = m[4] === undefined ? 1 : Number(m[4]);
+  return { startLine: Math.max(1, start), endLine: Math.max(1, start + Math.max(0, count) - 1, start) };
+}
+
+function hunkSliceRange(headerLine, sliceLines, startNewLine = null) {
+  const base = parseHunkRange(headerLine);
+  let line = Number.isFinite(Number(startNewLine)) && Number(startNewLine) > 0
+    ? Number(startNewLine)
+    : (base ? base.startLine : 1);
+  let first = null;
+  let last = null;
+  for (const l of sliceLines) {
+    if (l.startsWith('@@')) continue;
+    if (l.startsWith('+') || l.startsWith(' ')) {
+      if (first === null) first = line;
+      last = line;
+      line += 1;
+    } else if (l.startsWith('-')) {
+      const anchor = base ? Math.min(line, base.endLine) : line;
+      if (first === null) first = anchor;
+      if (last === null) last = anchor;
+    }
+  }
+  if (first === null) first = line;
+  if (last === null) last = first;
+  return { startLine: Math.max(1, first), endLine: Math.max(first, last) };
+}
+
+export function splitUnifiedDiffByHunks(diffText, maxChars = DEFAULT_DIFF_CHAR_BUDGET, { maxParts = 0 } = {}) {
+  const text = String(diffText || '').replace(/\r\n/g, '\n');
+  const limit = Math.max(2000, Number(maxChars) || DEFAULT_DIFF_CHAR_BUDGET);
+  if (!text.trim()) return [];
+  const lines = text.split('\n');
+  const headerLines = [];
+  const hunkBlocks = [];
+  let current = null;
+  for (const line of lines) {
+    if (line.startsWith('@@')) {
+      if (current) hunkBlocks.push(current);
+      current = { header: line, lines: [line] };
+      continue;
+    }
+    if (current) current.lines.push(line);
+    else headerLines.push(line);
+  }
+  if (current) hunkBlocks.push(current);
+  const headerChars = headerLines.length > 0 ? headerLines.join('\n').length + 1 : 0;
+  const chunks = [];
+  let group = null;
+  const flush = () => {
+    if (group && group.lines.length > 0) {
+      chunks.push({ chars: headerChars + group.lines.join('\n').length + 1, ranges: group.ranges });
+    }
+    group = null;
+  };
+  const appendBlock = (block) => {
+    const blockChars = block.lines.join('\n').length + 1;
+    if (blockChars + headerChars <= limit) {
+      if (!group) group = { lines: [], ranges: [] };
+      if (group.lines.length > 0 && group.lines.join('\n').length + 1 + blockChars + headerChars > limit) flush();
+      if (!group) group = { lines: [], ranges: [] };
+      group.lines.push(...block.lines);
+      const range = parseHunkRange(block.header) || hunkSliceRange('', block.lines.slice(1));
+      group.ranges.push(range);
+      return;
+    }
+    flush();
+    const body = block.lines.slice(1);
+    const baseRange = parseHunkRange(block.header);
+    let newLineCursor = baseRange ? baseRange.startLine : 1;
+    let idx = 0;
+    while (idx < body.length) {
+      const sliceStartNew = newLineCursor;
+      const slice = [];
+      let sliceChars = block.header.length + 1;
+      while (idx < body.length) {
+        const ln = body[idx];
+        if (slice.length > 0 && headerChars + sliceChars + ln.length + 1 > limit) break;
+        slice.push(ln);
+        sliceChars += ln.length + 1;
+        if (ln.startsWith('+') || ln.startsWith(' ')) newLineCursor += 1;
+        idx += 1;
+      }
+      if (slice.length === 0) {
+        slice.push(body[idx]);
+        if (body[idx].startsWith('+') || body[idx].startsWith(' ')) newLineCursor += 1;
+        idx += 1;
+      }
+      chunks.push({
+        chars: headerChars + block.header.length + 1 + slice.join('\n').length + 1,
+        ranges: [{ ...hunkSliceRange(block.header, slice, sliceStartNew), hunkIndex: hunkBlocks.indexOf(block), first: idx - slice.length, after: idx }]
+      });
+    }
+  };
+  if (hunkBlocks.length === 0) {
+    if (text.trim()) chunks.push({ chars: text.length + 1, ranges: [] });
+  } else {
+    for (const b of hunkBlocks) appendBlock(b);
+  }
+  flush();
+  const partsLimit = Number.isInteger(maxParts) && maxParts > 0 ? maxParts : 0;
+  if (partsLimit > 0 && chunks.length > partsLimit) {
+    const groups = [];
+    let cur = { chars: 0, ranges: [] };
+    for (const c of chunks) {
+      const cChars = Math.max(0, Number(c.chars) || 0);
+      if (cur.chars > 0 && cur.chars + cChars > limit) {
+        groups.push(cur);
+        cur = { chars: 0, ranges: [] };
+      }
+      cur.chars += cChars;
+      cur.ranges.push(...(c.ranges || []));
+    }
+    if (cur.chars > 0 || cur.ranges.length > 0) groups.push(cur);
+    return groups;
+  }
+  return chunks;
+}
+
+export function packFilesByAdaptiveBudget({
+  rankedFiles = [],
+  diffCharBudget = DEFAULT_DIFF_CHAR_BUDGET,
+  maxWorkers = DEFAULT_MAX_WORKERS,
+  fileDiffs = null,
+  snapshots = null,
+  maxParts = 8
+} = {}) {
+  const budget = Math.max(MIN_DIFF_CHAR_BUDGET, Number(diffCharBudget) || DEFAULT_DIFF_CHAR_BUDGET);
+  const shards = [];
+  let current = { files: [], weight: 0 };
+  const flushCurrent = () => {
+    if (current.files.length === 0) return;
+    shards.push({
+      id: `shard-${shards.length + 1}`,
+      label: `budget shard ${shards.length + 1} (${current.files.length} files, ~${Math.round(current.weight)} chars)`,
+      files: current.files,
+      focus: null,
+      weight: current.weight
+    });
+    current = { files: [], weight: 0 };
+  };
+  const pushSplitFile = (file, weight) => {
+    const diffText = fileDiffs && typeof fileDiffs === 'object'
+      ? (fileDiffs[file] ?? fileDiffs[file.replace(/\\/g, '/')])
+      : '';
+    const snap = snapshots && typeof snapshots === 'object'
+      ? (snapshots[file] || snapshots[file.replace(/\\/g, '/')])
+      : null;
+    const snapLines = Number(snap?.lines) || 0;
+    const partCap = Math.max(2, Number(maxParts) || 8);
+    let chunks = typeof diffText === 'string' && diffText.trim()
+      ? splitUnifiedDiffByHunks(diffText, budget, { maxParts: partCap })
+      : [];
+    if (chunks.length === 0) {
+      const partCount = Math.min(partCap, Math.max(2, Math.ceil(weight / budget)));
+      const per = weight / partCount;
+      for (let i = 0; i < partCount; i++) {
+        const range = snapLines > 0
+          ? {
+              startLine: Math.floor((snapLines * i) / partCount) + 1,
+              endLine: Math.max(Math.floor((snapLines * i) / partCount) + 1, Math.floor((snapLines * (i + 1)) / partCount))
+            }
+          : null;
+        chunks.push({ chars: per, ranges: range ? [range] : [] });
+      }
+    }
+    const total = chunks.length;
+    chunks.forEach((chunk, idx) => {
+      const ranges = Array.isArray(chunk.ranges)
+        ? chunk.ranges.filter((r) => r && Number.isFinite(Number(r.startLine)))
+        : [];
+      const rangeLabel = ranges.length === 1
+        ? ` lines ${ranges[0].startLine}-${ranges[0].endLine}`
+        : (ranges.length > 1 ? ` hunks ${ranges.map((r) => `${r.startLine}-${r.endLine}`).join(', ').slice(0, 80)}` : '');
+      const partSuffix = total > 1 ? ` (part ${idx + 1}/${total}${rangeLabel})` : '';
+      shards.push({
+        id: `shard-${shards.length + 1}`,
+        label: `${file}${partSuffix}`,
+        files: [file],
+        focus: null,
+        weight: Math.max(1, Math.round(Number(chunk.chars) || 0)),
+        ...(total > 1 ? { filePart: { file, part: idx + 1, total } } : {}),
+        ...(ranges.length > 0 ? { hunkRanges: ranges.map((r) => ({ ...r, file })) } : {})
+      });
+    });
+  };
+  for (const entry of rankedFiles) {
+    const file = typeof entry === 'string' ? entry : entry.file;
+    const weight = typeof entry === 'object' ? Math.max(1, Number(entry.weight) || 1) : 1;
+    if (!file) continue;
+    if (weight > budget) {
+      flushCurrent();
+      pushSplitFile(file, weight);
+      continue;
+    }
+    if (current.files.length > 0 && current.weight + weight > budget) flushCurrent();
+    current.files.push(file);
+    current.weight += weight;
+  }
+  flushCurrent();
+  return shards;
+}
+
+function unquoteGitQuotedPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s.startsWith('"')) return s;
+  const chars = [...s];
+  const bytes = [];
+  const pushBytes = (text) => {
+    for (const b of Buffer.from(text, 'utf8')) bytes.push(b);
+  };
+  for (let i = 1; i < chars.length; i++) {
+    const ch = chars[i];
+    if (ch === '"') return Buffer.from(bytes).toString('utf8');
+    if (ch !== '\\') {
+      pushBytes(ch);
+      continue;
+    }
+    const next = chars[++i];
+    if (next === undefined) break;
+    if (next === 'n') bytes.push(10);
+    else if (next === 't') bytes.push(9);
+    else if (next === 'r') bytes.push(13);
+    else if (next === '"' || next === '\\') bytes.push(next.charCodeAt(0));
+    else if (/[0-7]/.test(next)) {
+      let oct = next;
+      for (let j = 0; j < 2 && i + 1 < chars.length && /[0-7]/.test(chars[i + 1]); j++) oct += chars[++i];
+      bytes.push(parseInt(oct, 8));
+    } else {
+      pushBytes(next);
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+function normalizeDiffPath(raw) {
+  let p = String(raw || '').trim();
+  if (!p) return '';
+  if (p.startsWith('"')) p = unquoteGitQuotedPath(p);
+  p = p.replace(/\\/g, '/');
+  p = p.replace(/^\.\//, '');
+  return p;
+}
+
+function parseFileHeaderDiffPath(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (!s.startsWith('"')) {
+    const tab = s.indexOf('\t');
+    if (tab !== -1) s = s.slice(0, tab).trim();
+  }
+  let p = s.startsWith('"') ? unquoteGitQuotedPath(s) : s;
+  p = p.replace(/\\/g, '/');
+  if (p === '/dev/null') return '';
+  if (p.startsWith('a/') || p.startsWith('b/')) p = p.slice(2);
+  return p;
+}
+
+function parseDiffGitHeaderPaths(line) {
+  const rest = String(line || '').replace(/^diff --git\s+/, '');
+  const tokens = [];
+  let i = 0;
+  while (i < rest.length && tokens.length < 2) {
+    while (i < rest.length && rest[i] === ' ') i += 1;
+    if (i >= rest.length) break;
+    if (rest[i] === '"') {
+      let j = i + 1;
+      let escaped = false;
+      for (; j < rest.length; j++) {
+        if (escaped) { escaped = false; continue; }
+        if (rest[j] === '\\') { escaped = true; continue; }
+        if (rest[j] === '"') break;
+      }
+      tokens.push(unquoteGitQuotedPath(rest.slice(i, j + 1)));
+      i = j + 1;
+      continue;
+    }
+    if (tokens.length === 0) {
+      const sep = rest.indexOf(' b/', i);
+      if (sep !== -1) {
+        tokens.push(rest.slice(i, sep));
+        i = sep + 1;
+        continue;
+      }
+    }
+    const sp = rest.indexOf(' ', i);
+    if (sp === -1) {
+      tokens.push(rest.slice(i));
+      i = rest.length;
+    } else {
+      tokens.push(rest.slice(i, sp));
+      i = sp + 1;
+    }
+  }
+  return tokens;
+}
+
+function extractDiffSectionPath(sectionLines) {
+  let gitHeaderLine = '';
+  let oldPath = '';
+  let newPath = '';
+  for (const line of sectionLines) {
+    if (!gitHeaderLine && line.startsWith('diff --git ')) gitHeaderLine = line;
+    if (line.startsWith('@@')) break;
+    if (line.startsWith('+++ ')) {
+      const p = parseFileHeaderDiffPath(line.slice(4));
+      if (p) newPath = p;
+    } else if (line.startsWith('--- ')) {
+      const p = parseFileHeaderDiffPath(line.slice(4));
+      if (p) oldPath = p;
+    }
+  }
+  if (newPath) return newPath;
+  if (oldPath) return oldPath;
+  if (gitHeaderLine) {
+    const tokens = parseDiffGitHeaderPaths(gitHeaderLine);
+    return (tokens[1] || tokens[0] || '').replace(/^[ab]\//, '');
+  }
+  return '';
+}
+
+export function extractFileDiffMap(rawDiffText) {
+  const text = String(rawDiffText || '').replace(/\r\n/g, '\n');
+  if (!text.trim()) return {};
+  const lines = text.split('\n');
+  const starts = [];
+  const labels = [];
+  let label = '';
+  for (let i = 0; i < lines.length; i++) {
+    const repo = lines[i].match(/^=== GIT DIFF \((.+)\) ===$/);
+    if (repo) label = repo[1];
+    if (lines[i].startsWith('diff --git ')) {
+      starts.push(i);
+      labels.push(label);
+    }
+  }
+  const map = Object.create(null);
+  for (let idx = 0; idx < starts.length; idx++) {
+    const start = starts[idx];
+    const nextStart = idx + 1 < starts.length ? starts[idx + 1] : lines.length;
+    const sectionLines = lines.slice(start, nextStart);
+    let end = sectionLines.length;
+    while (end > 0 && (sectionLines[end - 1] === '' || /^=== GIT DIFF \(.+\) ===$/.test(sectionLines[end - 1]))) end -= 1;
+    const trimmedLines = sectionLines.slice(0, end);
+    const rawPath = extractDiffSectionPath(trimmedLines);
+    const rel = normalizeDiffPath(rawPath);
+    if (!rel) continue;
+    const normPath = labels[idx] ? `${labels[idx]}/${rel}` : rel;
+    if (!normPath) continue;
+    const sectionText = trimmedLines.join('\n');
+    map[normPath] = map[normPath] ? `${map[normPath]}\n${sectionText}` : sectionText;
+  }
+  return map;
+}
+
+function diffPathsMatch(a, b) {
+  const na = normalizeDiffPath(a);
+  const nb = normalizeDiffPath(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  return na.endsWith(`/${nb}`) || nb.endsWith(`/${na}`);
+}
+
+function findMatchingDiffKey(map, targetFile) {
+  const keys = Object.keys(map || {});
+  if (keys.length === 0) return null;
+  const normTarget = normalizeDiffPath(targetFile);
+  const exact = keys.find((k) => normalizeDiffPath(k) === normTarget);
+  if (exact) return exact;
+  const suffix = keys.find((k) => diffPathsMatch(k, normTarget));
+  return suffix || null;
+}
+
+function parseUnifiedHunkHeader(line) {
+  const m = String(line || '').match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+  if (!m) return null;
+  return {
+    oldStart: Number(m[1]),
+    oldCount: m[2] === undefined ? 1 : Number(m[2]),
+    newStart: Number(m[3]),
+    newCount: m[4] === undefined ? 1 : Number(m[4])
+  };
+}
+
+function filterUnifiedDiffSectionByRanges(sectionText, ranges) {
+  const lines = String(sectionText || '').split(/\r?\n/);
+  const normalizedRanges = (ranges || [])
+    .map((r) => ({
+      hunkIndex: r.hunkIndex, first: r.first, after: r.after,
+      s: Math.min(Number(r.startLine), Number(r.endLine ?? r.startLine)),
+      e: Math.max(Number(r.startLine), Number(r.endLine ?? r.startLine))
+    }))
+    .filter((r) => Number.isFinite(r.s) && Number.isFinite(r.e));
+  let hunkIndex = -1;
+  const inRanges = (n, offset) => normalizedRanges.some((r) => r.hunkIndex == null
+    ? n >= r.s && n <= r.e
+    : r.hunkIndex === hunkIndex && offset >= r.first && offset < r.after);
+  const out = [];
+  let matchedHunk = false;
+  let sawHunk = false;
+  let hunk = null;
+  const flushHunk = () => {
+    if (hunk && hunk.kept.length > 0) {
+      const header = hunk.keptBodyLines < hunk.bodyLines
+        ? `@@ -${hunk.oldStart ?? hunk.oldAnchor ?? hunk.parsed?.oldStart ?? 1},${hunk.oldCount} +${hunk.newStart ?? hunk.newAnchor ?? hunk.parsed?.newStart ?? 1},${hunk.newCount} @@`
+        : hunk.header;
+      out.push(header, ...hunk.kept);
+      matchedHunk = true;
+    }
+    hunk = null;
+  };
+  for (const line of lines) {
+    if (line.startsWith('diff --git ')) {
+      flushHunk();
+      hunk = null;
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith('@@')) {
+      flushHunk();
+      sawHunk = true;
+      hunkIndex += 1;
+      const parsed = parseUnifiedHunkHeader(line);
+      hunk = {
+        header: line,
+        parsed,
+        kept: [],
+        oldLine: parsed ? parsed.oldStart : 1,
+        newLine: parsed ? parsed.newStart : 1,
+        oldStart: null,
+        oldCount: 0,
+        newStart: null,
+        newCount: 0,
+        oldAnchor: null,
+        newAnchor: null,
+        bodyLines: 0,
+        keptBodyLines: 0,
+        lastKept: false
+      };
+      continue;
+    }
+    if (!hunk) {
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith('\\')) {
+      if (hunk.lastKept) hunk.kept.push(line);
+      continue;
+    }
+    hunk.bodyLines += 1;
+    // Ranges from splitUnifiedDiffByHunks are new-side coordinates; deleted lines
+    // sit at the current new-side cursor position without advancing it.
+    const isPlus = line.startsWith('+');
+    const isMinus = line.startsWith('-');
+    const end = hunk.parsed ? hunk.parsed.newStart + Math.max(0, hunk.parsed.newCount - 1) : hunk.newLine;
+    const keep = inRanges(isMinus ? Math.max(1, Math.min(end, hunk.newLine)) : hunk.newLine, hunk.bodyLines - 1);
+    if (keep) {
+      hunk.keptBodyLines += 1;
+      if (isPlus) {
+        if (hunk.newStart == null) hunk.newStart = hunk.newLine;
+        if (hunk.oldAnchor == null) hunk.oldAnchor = hunk.oldLine;
+        hunk.newCount += 1;
+      } else if (isMinus) {
+        if (hunk.oldStart == null) hunk.oldStart = hunk.oldLine;
+        if (hunk.newAnchor == null) hunk.newAnchor = hunk.newLine;
+        hunk.oldCount += 1;
+      } else {
+        if (hunk.oldStart == null) hunk.oldStart = hunk.oldLine;
+        if (hunk.newStart == null) hunk.newStart = hunk.newLine;
+        hunk.oldCount += 1;
+        hunk.newCount += 1;
+      }
+      hunk.kept.push(line);
+    }
+    hunk.lastKept = keep;
+    if (isPlus) hunk.newLine += 1;
+    else if (isMinus) hunk.oldLine += 1;
+    else {
+      hunk.oldLine += 1;
+      hunk.newLine += 1;
+    }
+  }
+  flushHunk();
+  if (!sawHunk) {
+    return { text: out.join('\n').trimEnd(), matchedHunk: true };
+  }
+  if (!matchedHunk) {
+    return { text: '', matchedHunk: false };
+  }
+  return { text: out.join('\n').trimEnd(), matchedHunk };
+}
+
+function sliceContentLinesByRanges(text, ranges) {
+  const lines = String(text || '').split(/\r?\n/);
+  const wanted = new Set();
+  for (const r of ranges || []) {
+    const s = Math.max(1, Math.floor(Number(r.startLine) || 1));
+    const e = Math.max(s, Math.floor(Number(r.endLine ?? r.startLine) || s));
+    for (let i = s; i <= Math.min(lines.length, e); i++) wanted.add(i);
+  }
+  return [...wanted].sort((a, b) => a - b).map((n) => lines[n - 1]).join('\n');
+}
+
+const TEXT_SECTION_HEADER_RE = /^=== .* ===\s*$/;
+function extractFileContentHeaderPath(headerLine) {
+  const m = String(headerLine || '').match(/^=== (?:FILE(?: \(diff fallback\)| \(no git diff\))?|NEW FILE \(untracked\)): (.+?) ===$/);
+  return m ? m[1].trim() : '';
+}
+
+function splitTopLevelTextBlocks(text) {
+  const lines = String(text || '').split('\n');
+  const blocks = [];
+  let current = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const startsHeader = i > 0 && TEXT_SECTION_HEADER_RE.test(line) && lines[i - 1] === '';
+    if (startsHeader && current.length > 0) {
+      blocks.push(current);
+      current = [];
+    }
+    current.push(line);
+  }
+  if (current.length > 0) blocks.push(current);
+  return blocks.map((block) => {
+    let headerIdx = -1;
+    for (let i = 0; i < block.length; i++) {
+      if (TEXT_SECTION_HEADER_RE.test(block[i])) { headerIdx = i; break; }
+      if (block[i].trim() !== '') break;
+    }
+    if (headerIdx === -1) {
+      return { hasHeader: false, rawLines: block, replacement: undefined };
+    }
+    const preamble = block.slice(0, headerIdx);
+    const header = block[headerIdx];
+    const rest = block.slice(headerIdx + 1);
+    let end = rest.length;
+    const trailing = [];
+    while (end > 0 && rest[end - 1] === '') {
+      trailing.unshift(rest[end - 1]);
+      end -= 1;
+    }
+    return {
+      hasHeader: true,
+      preamble,
+      header,
+      bodyLines: rest.slice(0, end),
+      trailing,
+      replacement: undefined
+    };
+  });
+}
+
+function renderTextBlocks(blocks) {
+  return blocks.map((block) => {
+    if (!block.hasHeader) {
+      if (block.replacement !== undefined) return String(block.replacement);
+      return block.rawLines.join('\n');
+    }
+    const out = [...block.preamble, block.header];
+    if (block.replacement !== undefined) {
+      if (block.replacement !== '') out.push(...String(block.replacement).split('\n'));
+    } else {
+      out.push(...block.bodyLines);
+    }
+    out.push(...block.trailing);
+    return out.join('\n');
+  }).join('\n');
+}
+
+export function restrictChangesToShard(changes, shard) {
+  if (!changes || typeof changes !== 'object') return changes;
+  const hasPart = Boolean(shard && typeof shard === 'object' && (shard.filePart || (Array.isArray(shard.hunkRanges) && shard.hunkRanges.length > 0)));
+  if (!hasPart) return changes;
+  const shardFiles = Array.isArray(shard.files) ? shard.files.filter(Boolean) : [];
+  const targetFile = normalizeDiffPath(shard.filePart?.file || shardFiles[0] || '');
+  if (!targetFile) return changes;
+  let ranges = (Array.isArray(shard.hunkRanges) ? shard.hunkRanges : [])
+    .filter((r) => r && Number.isFinite(Number(r.startLine)) && (!r.file || diffPathsMatch(r.file, targetFile)))
+    .map((r) => ({
+      ...r,
+      startLine: Math.min(Number(r.startLine), Number(r.endLine ?? r.startLine)),
+      endLine: Math.max(Number(r.startLine), Number(r.endLine ?? r.startLine))
+    }));
+  if (ranges.length === 0 && shard.filePart) {
+    const total = Number(shard.filePart.total) || 0;
+    const part = Number(shard.filePart.part) || 0;
+    const mapEntry = changes.changedFileMap && typeof changes.changedFileMap === 'object'
+      ? (changes.changedFileMap[targetFile] || changes.changedFileMap[shardFiles[0]] || Object.entries(changes.changedFileMap).find(([k]) => diffPathsMatch(k, targetFile))?.[1])
+      : null;
+    if (total > 1 && part >= 1 && mapEntry?.abs) {
+      try {
+        const lineCount = fs.readFileSync(mapEntry.abs, 'utf8').split(/\r?\n/).length;
+        const startLine = Math.floor((lineCount * (part - 1)) / total) + 1;
+        const endLine = Math.max(startLine, Math.floor((lineCount * part) / total));
+        ranges = [{ startLine, endLine }];
+      } catch { /* no content fallback */ }
+    }
+  }
+  const restrictedBase = {
+    ...changes,
+    partial: true,
+    truncated: false,
+    patchPath: null,
+    patchCapped: false
+  };
+  if (ranges.length === 0) return restrictedBase;
+
+  const oldRawDiffText = String(changes.rawDiffText || '');
+  const multiRepo = changes.multiRepo === true;
+  const targetRepoLabel = multiRepo && targetFile.includes('/') ? targetFile.slice(0, targetFile.indexOf('/')) : '';
+  const targetBlockRel = targetRepoLabel ? targetFile.slice(targetRepoLabel.length + 1) : targetFile;
+  const rawDiffMap = extractFileDiffMap(oldRawDiffText);
+  const initialKey = multiRepo ? (Object.hasOwn(rawDiffMap, targetFile) ? targetFile : null) : findMatchingDiffKey(rawDiffMap, targetFile);
+  const initialOldSection = initialKey ? rawDiffMap[initialKey] : null;
+  const initialFiltered = initialOldSection
+    ? filterUnifiedDiffSectionByRanges(initialOldSection, ranges)
+    : null;
+  let filteredDiffSection = initialFiltered?.matchedHunk ? initialFiltered.text : null;
+  let rawDiffTextOut = filteredDiffSection || '';
+  let matchedDiffAny = false;
+  let contentReplaced = false;
+  let contentFallbackNeeded = Boolean(initialOldSection && filteredDiffSection === null);
+
+  const blocks = splitTopLevelTextBlocks(changes.text);
+  for (const block of blocks) {
+    if (!block.hasHeader) continue;
+    const header = String(block.header || '');
+    if (/^=== GIT DIFF\b/.test(header) && !/^=== GIT DIFF STAT/.test(header)) {
+      const body = block.bodyLines.join('\n');
+      if (!body.trim()) continue;
+      if (targetRepoLabel) {
+        const headerLabelMatch = header.match(/^=== GIT DIFF \(([^)]+)\) ===\s*$/);
+        const headerLabel = headerLabelMatch ? headerLabelMatch[1].trim() : '';
+        if (headerLabel !== targetRepoLabel) {
+          block.replacement = '';
+          continue;
+        }
+      }
+      const blockHasTarget = (initialOldSection && body.includes(initialOldSection))
+        || body.replace(/\\/g, '/').includes(multiRepo ? targetBlockRel : targetFile);
+      if (!blockHasTarget) continue;
+      let newBody;
+      if (initialOldSection) {
+        if (filteredDiffSection !== null) {
+          newBody = body.includes(initialOldSection)
+            ? body.replace(initialOldSection, () => filteredDiffSection)
+            : filteredDiffSection;
+          rawDiffTextOut = filteredDiffSection;
+          matchedDiffAny = true;
+        } else {
+          newBody = '';
+        }
+      } else {
+        const bodyMap = extractFileDiffMap(body);
+        const bodyKey = findMatchingDiffKey(bodyMap, multiRepo ? targetBlockRel : targetFile);
+        if (bodyKey) {
+          const filtered = filterUnifiedDiffSectionByRanges(bodyMap[bodyKey], ranges);
+          if (filtered.matchedHunk) {
+            newBody = body.includes(bodyMap[bodyKey])
+              ? body.replace(bodyMap[bodyKey], () => filtered.text)
+              : filtered.text;
+            filteredDiffSection = filtered.text;
+            rawDiffTextOut = filtered.text;
+            matchedDiffAny = true;
+          } else {
+            newBody = '';
+          }
+        }
+      }
+      if (newBody !== undefined) block.replacement = newBody;
+      continue;
+    }
+    const contentTypePath = extractFileContentHeaderPath(header);
+    if (contentTypePath && diffPathsMatch(contentTypePath, targetFile)) {
+      const contentLines = block.bodyLines;
+      const content = contentLines.join('\n');
+      const contentTruncated = (changes.truncated && block === blocks.at(-1)) || contentLines.some((line) => /^\.\.\. \[(?:truncated; file size \d+ bytes|file content truncated; inspect the full file directly|diff truncated; read the full patch file for the complete diff)\]$/.test(String(line).trim()));
+      if (contentTruncated) {
+        contentFallbackNeeded = true;
+        continue;
+      }
+      const sliced = sliceContentLinesByRanges(content, ranges);
+      if (sliced) {
+        const label = ranges.map((r) => `${r.startLine}-${r.endLine}`).join(', ');
+        block.header = `=== FILE (shard lines ${label}): ${contentTypePath} ===`;
+        block.replacement = sliced;
+        contentReplaced = true;
+      }
+    }
+  }
+
+  let newText = renderTextBlocks(blocks);
+  if (!matchedDiffAny && !contentReplaced) {
+    if (filteredDiffSection !== null) {
+      newText = filteredDiffSection;
+      rawDiffTextOut = filteredDiffSection;
+      matchedDiffAny = true;
+    } else if (!initialOldSection && newText.trim().startsWith('diff --git')) {
+      const textMap = extractFileDiffMap(newText);
+      const textKey = findMatchingDiffKey(textMap, targetFile);
+      if (textKey) {
+        const filtered = filterUnifiedDiffSectionByRanges(textMap[textKey], ranges);
+        if (filtered.matchedHunk) {
+          newText = newText.replace(textMap[textKey], () => filtered.text);
+          rawDiffTextOut = filtered.text;
+          matchedDiffAny = true;
+        }
+      }
+    } else if (changes.changedFiles && changes.changedFiles.length === 1 && !newText.includes('diff --git') && !newText.includes('\n=== ') && !newText.trimStart().startsWith('=== ')) {
+      newText = sliceContentLinesByRanges(newText, ranges);
+      contentReplaced = true;
+    }
+  }
+  if (!matchedDiffAny && !contentReplaced) {
+    const mapEntry = changes.changedFileMap && typeof changes.changedFileMap === 'object'
+      ? (changes.changedFileMap[targetFile] || changes.changedFileMap[shardFiles[0]]
+        || Object.entries(changes.changedFileMap).find(([k]) => diffPathsMatch(k, targetFile))?.[1])
+      : null;
+    if (!initialOldSection && mapEntry?.abs) {
+      try {
+        const fileText = fs.readFileSync(mapEntry.abs, 'utf8');
+        const sliced = sliceContentLinesByRanges(fileText, ranges);
+        const lineCount = fileText.split(/\r?\n/).length;
+        if (sliced && ranges.every((r) => r.endLine <= lineCount)) {
+          const label = ranges.map((r) => `${r.startLine}-${r.endLine}`).join(', ');
+          newText = `=== FILE (shard lines ${label}) ===\n${sliced}`;
+          contentReplaced = true;
+        }
+      } catch { /* no content fallback */ }
+    }
+  }
+
+  return {
+    ...restrictedBase,
+    ...(contentFallbackNeeded && !contentReplaced && !matchedDiffAny ? { truncated: true, incompleteRange: true } : {}),
+    rawDiffText: matchedDiffAny ? rawDiffTextOut : '',
+    text: newText
+  };
+}
+
+export function applyCoverageToVerdict(parsedText, { reviewedFiles = [], deferredFiles = [], totalFiles = 0 } = {}) {
+  const deferred = [...new Set((deferredFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
+  if (deferred.length === 0) return { text: parsedText, partial: false, verdict: null };
+  const reviewed = [...new Set((reviewedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
+  const total = Number(totalFiles) > 0 ? Number(totalFiles) : Math.max(reviewed.length + deferred.length, 1);
+  const line = `PARTIAL — reviewed ${reviewed.length}/${total}; deferred: ${deferred.join(', ')}`;
+  const original = String(parsedText || '').trim();
+  const existing = parsePartialCoverage(original);
+  const remainder = original
+    .split(/\r?\n/)
+    .filter((l) => !/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(l.trim()))
+    .filter((l) => !/\bPARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(l))
+    .join('\n')
+    .trim();
+  if (existing && existing.line === line) {
+    return { text: original, partial: true, verdict: line };
+  }
+  return {
+    text: remainder ? `${line}\n\n${remainder}` : line,
+    partial: true,
+    verdict: line
+  };
+}
+
+export function isPartialCoverageVerdict(text) {
+  return /\bPARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(String(text || ''));
+}
+
+export function parsePartialCoverage(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  let m = null;
+  for (const line of lines) {
+    const trimmed = line.trim().replace(/^`+|`+$/g, '');
+    if (!trimmed) continue;
+    const hit = trimmed.match(/^PARTIAL\s*[—–-]\s*reviewed\s+(\d+)\/(\d+);\s*deferred:\s*([^\n]*)/i);
+    if (hit) m = hit;
+  }
+  if (!m) return null;
+  const rawDeferred = m[3].split(',').map((s) => s.trim()).filter(Boolean);
+  const deferred = rawDeferred.filter((s) => !/^(?:none|n\/a|-|—|null)$/i.test(s));
+  if (deferred.length === 0) return null;
+  return {
+    reviewed: Number(m[1]),
+    total: Number(m[2]),
+    deferred,
+    line: `PARTIAL — reviewed ${m[1]}/${m[2]}; deferred: ${deferred.join(', ')}`
+  };
+}
+
+export function buildPriorPartialFindingsBlock(priorCkpt) {
+  if (!Array.isArray(priorCkpt?.coverage?.deferredFiles) || priorCkpt.coverage.deferredFiles.length === 0) return '';
+  const raw = String(priorCkpt?.findings || '').trim();
+  const remainder = raw
+    .split(/\r?\n/)
+    .filter((line) => !/\bPARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(line))
+    .filter((line) => !/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(line.trim()))
+    .join('\n')
+    .trim();
+  const deferred = [...new Set(priorCkpt.coverage.deferredFiles.map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
+  if (!remainder) {
+    return deferred.length > 0 ? `Prior partial review deferred files: ${deferred.join(', ')}` : '';
+  }
+  const verdictLabel = String(priorCkpt?.verdict || 'unknown')
+    .replace(/`?PARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:[^\n]*/ig, '')
+    .replace(/`?OK\s*(?:—|--|-)\s*no issues`?[.!]?/ig, '')
+    .trim() || 'partial';
+  return [
+    `=== PRIOR PARTIAL ROUND FINDINGS (verdict: ${verdictLabel.slice(0, 200)}) ===`,
+    remainder,
+    'Verify every prior finding above is resolved before returning `OK — no issues`.'
+  ].join('\n');
+}
+
+export function buildPartialStopGuidance(coverage = {}, { incomplete = false } = {}) {
+  const reviewed = Number(coverage.reviewed) || 0;
+  const total = Number(coverage.total) || 0;
+  const deferred = (Array.isArray(coverage.deferred) ? coverage.deferred : []).filter(Boolean);
+  const deferredText = deferred.join(', ') || 'unknown';
+  const line = `reviewed ${reviewed}/${total} files; deferred: ${deferredText}`;
+  if (incomplete) {
+    return `[Review Gate] INCOMPLETE — ${line}. Review chưa phủ hết toàn bộ file thay đổi; main agent PHẢI báo rõ cho người dùng phần chưa được review (không được tuyên bố đã review xong toàn bộ).`;
+  }
+  return `[Review Gate] Review chưa phủ hết file thay đổi (PARTIAL — ${line}). Bạn PHẢI chạy review bổ sung cho các file deferred (${deferredText}) rồi mới dừng; KHÔNG được coi PARTIAL là \`OK — no issues\`.`;
+}
+
+function partialStopStatePath({ runner = 'review-gate', sessionKey = '', stateDir = '' } = {}) {
+  const key = crypto.createHash('sha1').update(`${runner}|${sessionKey || 'default'}`).digest('hex').slice(0, 16);
+  const dir = stateDir ? stateDir : getReviewGateCacheDir();
+  return path.join(dir, `review-gate-partial-stop-${key}.json`);
+}
+
+export function evaluatePartialStop({
+  text = '',
+  runner = 'review-gate',
+  sessionKey = '',
+  maxBlocks = 1,
+  env = process.env,
+  stateDir = '',
+  reviewKey = ''
+} = {}) {
+  const coverage = parsePartialCoverage(text);
+  if (!coverage) return { coverage: null, action: 'none' };
+  const envLimit = readFiniteNumber(env?.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS);
+  const cfgLimit = readFiniteNumber(maxBlocks);
+  const limit = Number.isInteger(envLimit) && envLimit >= 0
+    ? envLimit
+    : (Number.isInteger(cfgLimit) && cfgLimit >= 0 ? cfgLimit : 1);
+  if (limit <= 0) {
+    return { coverage, action: 'failopen', count: 0, limit, reason: buildPartialStopGuidance(coverage, { incomplete: true }) };
+  }
+  const statePath = partialStopStatePath({ runner, sessionKey, stateDir });
+  let count = 0;
+  try {
+    if (isOwnedRegularFile(statePath)) {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (parsed && Number.isInteger(parsed.count) && parsed.count >= 0) count = parsed.count;
+    }
+  } catch {}
+  const nextCount = count + 1;
+  if (nextCount <= limit) {
+    const wrote = writeModelCooldownsAtomic(statePath, {
+      count: nextCount,
+      runner,
+      updatedAt: Date.now(),
+      text: coverage.line,
+      reviewKey
+    });
+    if (!wrote) {
+      return { coverage, action: 'failopen', count: 0, limit, reason: buildPartialStopGuidance(coverage, { incomplete: true }) };
+    }
+    return { coverage, action: 'block', count: nextCount, limit, reason: buildPartialStopGuidance(coverage) };
+  }
+  return { coverage, action: 'failopen', count: limit, limit, reason: buildPartialStopGuidance(coverage, { incomplete: true }) };
+}
+
+export function getStoredPartialStopText({ runner = 'review-gate', sessionKey = '', stateDir = '', reviewKey = '' } = {}) {
+  try {
+    const statePath = partialStopStatePath({ runner, sessionKey, stateDir });
+    if (!isOwnedRegularFile(statePath)) return '';
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (!parsed || !Number.isInteger(parsed.count) || parsed.count <= 0 || (reviewKey && parsed.reviewKey !== reviewKey)) return '';
+    return typeof parsed.text === 'string' ? parsed.text : '';
+  } catch {
+    return '';
+  }
+}
+
+export function clearPartialStopState({ runner = 'review-gate', sessionKey = '', stateDir = '' } = {}) {
+  const statePath = partialStopStatePath({ runner, sessionKey, stateDir });
+  if (!fs.existsSync(statePath)) return;
+  writeModelCooldownsAtomic(statePath, { count: 0, runner, updatedAt: Date.now(), text: '' });
 }
 
 const SHARED_CONTRACT_RE = /^(?:manifest\/|core\/lib\/|schema\/|templates\/common\/|package\.json|tsconfig.*\.json)/i;
@@ -1217,6 +2688,146 @@ export function resolvePriorCheckpoint({
   return null;
 }
 
+function checkpointHasOpenFindings(priorCkpt) {
+  const verdict = String(priorCkpt?.verdict || '').trim();
+  const findings = String(priorCkpt?.findings || '');
+  return /^Issues found/i.test(verdict) || /\[(?:Critical|High|Medium)\]/i.test(`${verdict}\n${findings}`);
+}
+
+export function resolvePriorReviewedFiles(priorCkpt, currentSnapshots = null) {
+  if (!priorCkpt || priorCkpt.status !== 'done' || checkpointHasOpenFindings(priorCkpt)) return [];
+  const prevFiles = priorCkpt.files && typeof priorCkpt.files === 'object' ? priorCkpt.files : {};
+  const reviewed = Array.isArray(priorCkpt?.coverage?.reviewedFiles) ? priorCkpt.coverage.reviewedFiles : [];
+  const out = [];
+  for (const raw of reviewed) {
+    const file = String(raw || '').replace(/\\/g, '/');
+    if (!file) continue;
+    const prevHash = prevFiles[file]?.sha256;
+    const curHash = currentSnapshots && typeof currentSnapshots === 'object' ? currentSnapshots[file]?.sha256 : null;
+    if (!prevHash || !curHash || prevHash !== curHash) continue;
+    out.push(file);
+  }
+  return out;
+}
+
+export function adaptiveShardCoverageKeys(shard) {
+  if (!shard || typeof shard !== 'object') return [];
+  if (shard.filePart) {
+    const file = String(shard.filePart.file || '').replace(/\\/g, '/');
+    return [`${file}#${shard.filePart.part}/${shard.filePart.total}:${JSON.stringify(shard.hunkRanges || [])}`];
+  }
+  return (shard.files || []).map((f) => `file:${String(f).replace(/\\/g, '/')}`);
+}
+
+export function snapshotShardPlanCoverage(shardPlan) {
+  if (!shardPlan || typeof shardPlan !== 'object') return null;
+  return {
+    hasReviewedFiles: Array.isArray(shardPlan.reviewedFiles),
+    reviewedFiles: Array.isArray(shardPlan.reviewedFiles) ? [...shardPlan.reviewedFiles] : undefined,
+    hasReviewedParts: Array.isArray(shardPlan.reviewedParts),
+    reviewedParts: Array.isArray(shardPlan.reviewedParts) ? [...shardPlan.reviewedParts] : undefined,
+    hasDeferredFiles: Array.isArray(shardPlan.deferredFiles),
+    deferredFiles: Array.isArray(shardPlan.deferredFiles) ? [...shardPlan.deferredFiles] : undefined,
+    totalFiles: shardPlan.totalFiles,
+    coverage: shardPlan.coverage && typeof shardPlan.coverage === 'object'
+      ? {
+          ...shardPlan.coverage,
+          ...(Array.isArray(shardPlan.coverage.reviewedFiles) ? { reviewedFiles: [...shardPlan.coverage.reviewedFiles] } : {}),
+          ...(Array.isArray(shardPlan.coverage.deferredFiles) ? { deferredFiles: [...shardPlan.coverage.deferredFiles] } : {})
+        }
+      : undefined
+  };
+}
+
+export function restoreShardPlanCoverage(shardPlan, snapshot) {
+  if (!shardPlan || !snapshot) return;
+  if (!snapshot.hasReviewedFiles) delete shardPlan.reviewedFiles;
+  else shardPlan.reviewedFiles = [...snapshot.reviewedFiles];
+  if (!snapshot.hasReviewedParts) delete shardPlan.reviewedParts;
+  else shardPlan.reviewedParts = [...snapshot.reviewedParts];
+  if (!snapshot.hasDeferredFiles) delete shardPlan.deferredFiles;
+  else shardPlan.deferredFiles = [...snapshot.deferredFiles];
+  shardPlan.totalFiles = snapshot.totalFiles;
+  if (snapshot.coverage === undefined) delete shardPlan.coverage;
+  else shardPlan.coverage = {
+    ...snapshot.coverage,
+    ...(Array.isArray(snapshot.coverage.reviewedFiles) ? { reviewedFiles: [...snapshot.coverage.reviewedFiles] } : {}),
+    ...(Array.isArray(snapshot.coverage.deferredFiles) ? { deferredFiles: [...snapshot.coverage.deferredFiles] } : {})
+  };
+}
+
+export function reconcileShardCoverage(shardPlan, shardOutputs = []) {
+  if (!shardPlan || !Array.isArray(shardOutputs)) return { deferredShards: [], completedOutputs: shardOutputs };
+  const deferredShards = shardOutputs.filter((s) => s && s.deferred);
+  if (deferredShards.length === 0) return { deferredShards, completedOutputs: shardOutputs };
+  const adaptivePlan = Array.isArray(shardPlan.reviewedFiles) && Array.isArray(shardPlan.reviewedParts);
+  const deferredKeys = new Set();
+  const deferredFilesSet = new Set();
+  for (const d of deferredShards) {
+    for (const k of adaptiveShardCoverageKeys(d.shard || {})) deferredKeys.add(k);
+    for (const f of d.files || []) deferredFilesSet.add(f);
+  }
+  const reviewedFilesSet = new Set();
+  const reviewedPartsSet = new Set();
+  if (adaptivePlan) {
+    for (const f of shardPlan.reviewedFiles || []) {
+      if (!deferredFilesSet.has(f)) reviewedFilesSet.add(f);
+    }
+    for (const k of shardPlan.reviewedParts || []) {
+      if (!deferredKeys.has(k)) reviewedPartsSet.add(k);
+    }
+  } else {
+    for (const out of shardOutputs) {
+      if (!out || out.deferred || out.failed) continue;
+      const shard = out.shard || (shardPlan.shards || []).find((s) => s.id === out.id) || {};
+      for (const f of new Set([...(out.files || []), ...(shard.files || [])])) reviewedFilesSet.add(f);
+      for (const k of adaptiveShardCoverageKeys(shard)) reviewedPartsSet.add(k);
+    }
+  }
+  const reviewedFiles = [...reviewedFilesSet];
+  const reviewedParts = [...reviewedPartsSet];
+  const deferredCandidates = adaptivePlan
+    ? [...(shardPlan.deferredFiles || []), ...deferredFilesSet]
+    : [...deferredFilesSet];
+  const deferredFiles = [...new Set(deferredCandidates)].filter((f) => !reviewedFiles.includes(f));
+  const allPlanFiles = new Set([
+    ...(shardPlan.reviewedFiles || []),
+    ...(shardPlan.deferredFiles || []),
+    ...reviewedFiles,
+    ...deferredFiles,
+    ...(shardPlan.shards || []).flatMap((s) => s.files || [])
+  ]);
+  shardPlan.reviewedFiles = reviewedFiles;
+  shardPlan.reviewedParts = reviewedParts;
+  shardPlan.deferredFiles = deferredFiles;
+  shardPlan.totalFiles = shardPlan.totalFiles || allPlanFiles.size;
+  shardPlan.coverage = {
+    totalFiles: shardPlan.totalFiles,
+    reviewedFiles,
+    deferredFiles,
+    partial: deferredFiles.length > 0
+  };
+  return { deferredShards, completedOutputs: shardOutputs.filter((s) => s && !s.deferred) };
+}
+
+export function resolvePriorReviewedParts(priorCkpt, currentSnapshots = null) {
+  if (!priorCkpt || priorCkpt.status !== 'done' || checkpointHasOpenFindings(priorCkpt)) return [];
+  const prevFiles = priorCkpt.files && typeof priorCkpt.files === 'object' ? priorCkpt.files : {};
+  const reviewed = Array.isArray(priorCkpt?.coverage?.reviewedParts) ? priorCkpt.coverage.reviewedParts : [];
+  const out = [];
+  for (const raw of reviewed) {
+    const key = String(raw || '');
+    if (!key) continue;
+    const file = (key.startsWith('file:') ? key.slice(5) : key.replace(/#\d+\/\d+:.*$/, '')).replace(/\\/g, '/');
+    if (!file) continue;
+    const prevHash = prevFiles[file]?.sha256;
+    const curHash = currentSnapshots && typeof currentSnapshots === 'object' ? currentSnapshots[file]?.sha256 : null;
+    if (!prevHash || !curHash || prevHash !== curHash) continue;
+    out.push(key);
+  }
+  return out;
+}
+
 export function saveCheckpoint(ckptPath, data) {
   if (!ckptPath) return false;
   const ok = writeAtomicFile(ckptPath, `${JSON.stringify({ version: 1, createdAt: Date.now(), ...data })}\n`);
@@ -1855,7 +3466,8 @@ export function buildDeterministicReviewPrompt(changes, {
   prechecks = null,
   incrementalPlan = null,
   prepackedContext = null,
-  mcpMode = 'readonly'
+  mcpMode = 'readonly',
+  coverage = null
 } = {}) {
   const allowReadOnlyMcp = mcpMode !== 'off';
   const readOnlyRule = allowReadOnlyMcp
@@ -1931,6 +3543,21 @@ export function buildDeterministicReviewPrompt(changes, {
   }
   if (taskNotes) {
     dynamicParts.push('=== REVIEW SCOPE / TASK NOTES ===', taskNotes, '');
+  }
+  if (coverage && (coverage.partial || (Array.isArray(coverage.deferredFiles) && coverage.deferredFiles.length > 0))) {
+    const reviewed = Array.isArray(coverage.reviewedFiles) ? coverage.reviewedFiles : [];
+    const deferred = Array.isArray(coverage.deferredFiles) ? coverage.deferredFiles : [];
+    const total = Number(coverage.totalFiles) > 0 ? Number(coverage.totalFiles) : Math.max(reviewed.length + deferred.length, 1);
+    dynamicParts.push(
+      '=== COVERAGE / PARTIAL SCOPE (FAIL-CLOSED) ===',
+      `scope: partial — reviewed ${reviewed.length}/${total} files`,
+      `reviewedFiles: ${reviewed.join(', ') || '(files in this shard)'}`,
+      `deferredFiles: ${deferred.join(', ')}`,
+      'PARTIAL RULE: Some changed files are deferred to another round. If you find no concrete issue in your reviewed scope, you MUST reply with exactly:',
+      `PARTIAL — reviewed ${reviewed.length}/${total}; deferred: ${deferred.join(', ')}`,
+      'You MUST NOT reply `OK — no issues` while coverage is partial.',
+      ''
+    );
   }
 
   return [...staticParts, '', ...semiStaticParts, ...dynamicParts].filter((s) => s !== undefined).join('\n');
@@ -2116,6 +3743,113 @@ function buildPerspectiveShards(files, maxWorkers, diffLength, minBytes, forcedP
   }));
 }
 
+function planAdaptiveScopeShards({ list = [], diffLength = 0, fileWeights = null, maxWorkers = DEFAULT_MAX_WORKERS, synthesis = true, adaptive = {} } = {}) {
+  const attemptBudgetMs = Number(adaptive.attemptBudgetMs) > 0 ? Number(adaptive.attemptBudgetMs) : DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const shardAttemptTimeoutMs = Number(adaptive.shardAttemptTimeoutMs) > 0 ? Number(adaptive.shardAttemptTimeoutMs) : 0;
+  const fixedOverheadChars = Math.max(0, Number(adaptive.fixedOverheadChars) || 0);
+  const prepackChars = Math.max(0, Number(adaptive.prepackChars) || 0);
+  const observedTokPerSec = Number(adaptive.observedTokPerSec) > 0 ? Number(adaptive.observedTokPerSec) : 0;
+  const diffCharBudget = Number(adaptive.diffCharBudget) > 0
+    ? Number(adaptive.diffCharBudget)
+    : computeAdaptiveDiffCharBudget({ attemptBudgetMs, shardAttemptTimeoutMs, observedTokPerSec, fixedOverheadChars, prepackChars });
+  const exceeds = Number(diffLength) > diffCharBudget;
+  if (!exceeds && adaptive.forceOnExceed !== true) return null;
+  const envMaxBatches = parsePositiveIntEnv(process.env.REVIEW_GATE_MAX_BATCHES_PER_RUN, 0, { min: 1, max: 10 });
+  const configuredBatches = Number(adaptive.maxBatchesPerRun) >= 1 ? Number(adaptive.maxBatchesPerRun) : 0;
+  const maxBatches = configuredBatches || envMaxBatches || 2;
+  const batchLimit = Math.max(1, maxWorkers * maxBatches);
+  const avgWeight = list.length > 0 ? Math.max(1, Math.round((Number(diffLength) || 0) / list.length)) : 1;
+  const normalizedWeights = {};
+  for (const file of list) {
+    const direct = fileWeights && typeof fileWeights === 'object' ? Number(fileWeights[file]) : 0;
+    const alt = fileWeights && typeof fileWeights === 'object' ? Number(fileWeights[file.replace(/\//g, '\\')]) : 0;
+    const picked = Number.isFinite(direct) && direct > 0 ? direct : (Number.isFinite(alt) && alt > 0 ? alt : avgWeight);
+    normalizedWeights[file] = picked;
+  }
+  const totalWeight = Object.values(normalizedWeights).reduce((sum, w) => sum + w, 0);
+  if (totalWeight > 0 && Number(diffLength) > 0) {
+    const scale = Number(diffLength) / totalWeight;
+    if (scale < 0.8 || scale > 1.25) {
+      for (const file of Object.keys(normalizedWeights)) {
+        normalizedWeights[file] = Math.max(1, Math.round(normalizedWeights[file] * scale));
+      }
+    }
+  }
+  const ranked = rankChangedFilesByPriority({
+    changedFiles: list,
+    fileWeights: normalizedWeights,
+    snapshots: adaptive.snapshots || null,
+    userRequest: adaptive.userRequest || '',
+    taskNotes: adaptive.taskNotes || '',
+    priorityFiles: Array.isArray(adaptive.priorDeferredFiles) ? adaptive.priorDeferredFiles : []
+  });
+  if (ranked.length === 0) return null;
+  const listSet = new Set(list);
+  const priorReviewedSet = new Set((Array.isArray(adaptive.priorReviewedFiles) ? adaptive.priorReviewedFiles : [])
+    .map((f) => String(f).replace(/\\/g, '/'))
+    .filter((f) => listSet.has(f)));
+  const pendingRanked = ranked.filter((r) => !priorReviewedSet.has(r.file));
+  const fileDiffs = adaptive.fileDiffs || adaptive.diffByFile || null;
+  const allShards = packFilesByAdaptiveBudget({
+    rankedFiles: pendingRanked,
+    diffCharBudget,
+    maxWorkers,
+    fileDiffs,
+    snapshots: adaptive.snapshots || null,
+    maxParts: batchLimit
+  });
+  if (allShards.length === 0) return null;
+  const priorReviewedParts = new Set((Array.isArray(adaptive.priorReviewedParts) ? adaptive.priorReviewedParts : []).map(String).filter(Boolean));
+  const pendingShards = allShards.filter((s) => !adaptiveShardCoverageKeys(s).some((k) => priorReviewedParts.has(k)));
+  const selected = pendingShards.slice(0, batchLimit);
+  if (selected.length === 0) return null;
+  const selectedKeySet = new Set(selected.flatMap((s) => adaptiveShardCoverageKeys(s)));
+  const totalPartsByFile = new Map();
+  for (const s of allShards) {
+    for (const f of new Set(s.files || [])) totalPartsByFile.set(f, (totalPartsByFile.get(f) || 0) + 1);
+  }
+  const selectedPartsByFile = new Map();
+  for (const s of allShards) {
+    const keys = adaptiveShardCoverageKeys(s);
+    const covered = keys.length === 0 || keys.every((k) => priorReviewedParts.has(k) || selectedKeySet.has(k));
+    if (!covered) continue;
+    for (const f of new Set(s.files || [])) selectedPartsByFile.set(f, (selectedPartsByFile.get(f) || 0) + 1);
+  }
+  const fullySelected = (f) => (selectedPartsByFile.get(f) || 0) > 0
+    && (selectedPartsByFile.get(f) || 0) >= (totalPartsByFile.get(f) || 0);
+  const selectedFiles = list.filter((f) => fullySelected(f));
+  const reviewedSet = new Set([...priorReviewedSet, ...selectedFiles]);
+  const reviewedFiles = list.filter((f) => reviewedSet.has(f));
+  const deferred = list.filter((f) => !reviewedSet.has(f));
+  if (selected.length <= 1 && deferred.length === 0 && priorReviewedSet.size === 0 && priorReviewedParts.size === 0) return null;
+  return {
+    enabled: true,
+    strategy: 'budget',
+    maxWorkers: Math.max(1, Math.min(maxWorkers, Math.max(1, selected.length))),
+    synthesis,
+    shards: selected,
+    deferredFiles: deferred,
+    reviewedFiles,
+    reviewedParts: [...new Set([...priorReviewedParts, ...selectedKeySet])],
+    totalFiles: list.length,
+    priorityFiles: ranked.map((r) => r.file),
+    coverage: {
+      totalFiles: list.length,
+      reviewedFiles,
+      deferredFiles: deferred,
+      partial: deferred.length > 0
+    },
+    adaptive: {
+      diffCharBudget,
+      diffLength: Number(diffLength) || 0,
+      batched: deferred.length > 0,
+      observedTokPerSec,
+      attemptBudgetMs,
+      shardAttemptTimeoutMs
+    }
+  };
+}
+
 export function planReviewShards({
   changedFiles = [],
   diffLength = 0,
@@ -2123,7 +3857,10 @@ export function planReviewShards({
   forceNoShard = false,
   isContinue = false,
   isIncremental = false,
-  parallelConfig = null
+  parallelConfig = null,
+  adaptive = null,
+  shardAttemptTimeoutMs = 0,
+  fileDiffs = null
 } = {}) {
   const cfg = normalizeParallelConfig(parallelConfig);
   const envParallel = String(process.env.REVIEW_GATE_PARALLEL ?? '').trim().toLowerCase();
@@ -2161,6 +3898,20 @@ export function planReviewShards({
   const list = [...new Set((changedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))];
   if (list.length === 0) {
     return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
+  }
+
+  if (adaptive && adaptive.enabled !== false) {
+    const adaptiveInput = { ...adaptive };
+    if (!(Number(adaptiveInput.shardAttemptTimeoutMs) > 0) && Number(shardAttemptTimeoutMs) > 0) {
+      adaptiveInput.shardAttemptTimeoutMs = Number(shardAttemptTimeoutMs);
+    }
+    if (!adaptiveInput.fileDiffs && !adaptiveInput.diffByFile && fileDiffs) {
+      adaptiveInput.fileDiffs = fileDiffs;
+    }
+    const adaptivePlan = planAdaptiveScopeShards({
+      list, diffLength, fileWeights, maxWorkers, synthesis, adaptive: adaptiveInput
+    });
+    if (adaptivePlan) return adaptivePlan;
   }
 
   if (mode === 'perspective') {
@@ -2201,27 +3952,41 @@ export function planReviewShards({
   return { enabled: false, strategy: 'single', maxWorkers: 1, synthesis, shards: [] };
 }
 
-export function buildShardScopeNote(shard, allChangedFiles = []) {
+export function buildShardScopeNote(shard, allChangedFiles = [], { deferredFiles = [] } = {}) {
   if (!shard || typeof shard !== 'object') return '';
   if (shard.focus) {
     return `[Perspective ${shard.id}: ${shard.label}]\n${shard.focus}`;
   }
   const assigned = Array.isArray(shard.files) ? shard.files.filter(Boolean) : [];
   const assignedSet = new Set(assigned);
+  const deferredSet = new Set((deferredFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean));
   const siblings = [...new Set((allChangedFiles || []).map((f) => String(f).replace(/\\/g, '/')).filter(Boolean))]
-    .filter((f) => !assignedSet.has(f));
+    .filter((f) => !assignedSet.has(f) && !deferredSet.has(f));
   const lines = [`[Shard ${shard.id}: ${shard.label}]`];
   if (assigned.length > 0) {
     lines.push(`Assigned shard files (${assigned.length}): ${assigned.join(', ')}`);
+  }
+  if (Array.isArray(shard.hunkRanges) && shard.hunkRanges.length > 0) {
+    const rangesText = shard.hunkRanges
+      .filter((r) => r && r.file)
+      .map((r) => `${r.file}:${r.startLine}-${r.endLine}`)
+      .join(', ');
+    const partText = shard.filePart ? `Part ${shard.filePart.part}/${shard.filePart.total} — ` : '';
+    if (rangesText) lines.push(`${partText}Changed hunks/lines in scope for this shard: ${rangesText}`);
+  } else if (shard.filePart) {
+    lines.push(`Part ${shard.filePart.part}/${shard.filePart.total} of ${shard.filePart.file} (split by diff budget).`);
   }
   if (siblings.length > 0) {
     lines.push(`Other changed files reviewed concurrently by sibling shards (${siblings.length}): ${siblings.join(', ')}`);
     lines.push('Scope rule: Focus on concrete bugs, regressions, and spec compliance within your assigned shard files (still inspect related files/callers read-only as needed). Do NOT report missing deliverables handled by sibling shard files — Cross-Cutting Synthesis verifies cross-module completeness.');
   }
+  if (deferredSet.size > 0) {
+    lines.push(`Deferred files NOT reviewed in this run (will be reported as PARTIAL): ${[...deferredSet].join(', ')}`);
+  }
   return lines.join('\n');
 }
 
-export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], userRequest = '', taskNotes = '', prechecks = null, promptTemplate = null, strategy = 'shard', mcpMode = 'readonly' } = {}) {
+export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], userRequest = '', taskNotes = '', prechecks = null, promptTemplate = null, strategy = 'shard', mcpMode = 'readonly', coverage = null } = {}) {
   const shardBlocks = shardReports.map((s) => `--- ${s.id} (${s.label}: ${s.files.join(', ')}) ---\n${s.text}`).join('\n\n');
   const strategyIntro = strategy === 'perspective'
     ? 'Multiple specialized review perspectives inspected the same change set in parallel below. Deduplicate overlapping findings, verify any conflicting claims read-only against the code if needed, and ensure 100% bug + spec coverage.'
@@ -2239,6 +4004,9 @@ export function buildSynthesisPrompt({ allChangedFiles = [], shardReports = [], 
     taskNotes ? `=== REVIEW SCOPE / TASK NOTES ===\n${taskNotes}` : '',
     prechecks?.summaryText ? `=== LOCAL STATIC PRE-CHECKS ===\n${prechecks.summaryText}` : '',
     `=== ALL CHANGED FILES ===\n${allChangedFiles.join('\n')}`,
+    (coverage && (coverage.partial || (coverage.deferredFiles || []).length > 0))
+      ? `=== COVERAGE / PARTIAL SCOPE (FAIL-CLOSED) ===\nscope: partial — reviewed ${(coverage.reviewedFiles || []).length}/${coverage.totalFiles || allChangedFiles.length} files\ndeferredFiles: ${(coverage.deferredFiles || []).join(', ')}\nPARTIAL RULE: Reply with exactly \`PARTIAL — reviewed ${(coverage.reviewedFiles || []).length}/${coverage.totalFiles || allChangedFiles.length}; deferred: ${(coverage.deferredFiles || []).join(', ')}\` when no concrete issue is found in the reviewed scope; NEVER reply \`OK — no issues\` while coverage is partial.`
+      : '',
     `=== WORKER REPORTS ===\n${shardBlocks}`
   ].filter(Boolean).join('\n\n');
 }
@@ -2516,7 +4284,7 @@ export function normalizeReviewGateConfig(parsed, { defaultModel = 'inherit', va
   const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
   const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' && !Array.isArray(parsed.sessionReuse) ? parsed.sessionReuse : null;
   const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
-  return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
+  return { ...parsed, enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
 }
 
 export function getModelCooldownPath(runner = 'default') {
@@ -2711,7 +4479,13 @@ export function writeWatchdogDiagnostic(runner = 'default', diagnosis = {}, { di
     elapsedMs: Number.isFinite(Number(diagnosis.elapsedMs)) ? Number(diagnosis.elapsedMs) : 0,
     lastActivity: String(diagnosis.lastActivity || '').replace(/\s+/g, ' ').trim().slice(0, 500),
     stderrTail: String(diagnosis.stderrTail || '').replace(/\s+/g, ' ').trim().slice(0, 500),
-    action: String(diagnosis.action || 'killed').slice(0, 80)
+    action: String(diagnosis.action || 'killed').slice(0, 80),
+    ...(Number.isFinite(Number(diagnosis.warningPct)) ? { warningPct: Number(diagnosis.warningPct) } : {}),
+    ...(diagnosis.phase ? { phase: String(diagnosis.phase).slice(0, 80) } : {}),
+    ...(Number.isFinite(Number(diagnosis.coverageReviewed)) ? { coverageReviewed: Number(diagnosis.coverageReviewed) } : {}),
+    ...(Number.isFinite(Number(diagnosis.coverageTotal)) ? { coverageTotal: Number(diagnosis.coverageTotal) } : {}),
+    ...(Number.isFinite(Number(diagnosis.deferredCount)) ? { deferredCount: Number(diagnosis.deferredCount) } : {}),
+    ...(diagnosis.signature ? { signature: String(diagnosis.signature).slice(0, 300) } : {})
   };
   try {
     let prev = [];
@@ -2726,12 +4500,29 @@ export function writeWatchdogDiagnostic(runner = 'default', diagnosis = {}, { di
   return event;
 }
 
-export function recordWatchdogTimeout(runner, diagnosis = {}, { quiet = false } = {}) {
-  const event = writeWatchdogDiagnostic(runner, diagnosis);
+export function recordWatchdogTimeout(runner, diagnosis = {}, { quiet = false, diagnosticPath = '' } = {}) {
+  const event = writeWatchdogDiagnostic(runner, diagnosis, { diagnosticPath });
   if (!quiet) {
     const target = event.pid > 0 ? ` pid=${event.pid}` : '';
     const backend = event.backend ? ` backend=${event.backend}` : '';
     process.stderr.write(`[Review Gate] Watchdog: ${event.runner} review stalled for ${event.stalledAfterMs || '?'}ms${backend}${target} (model=${event.model || 'inherit'}); killed and diagnosed (${event.reason})\n`);
+  }
+  return event;
+}
+
+export function recordWatchdogWarning(runner, diagnosis = {}, { quiet = false, thresholdPct = DEFAULT_WARNING_THRESHOLD_PCT, diagnosticPath = '' } = {}) {
+  const pct = Number.isFinite(Number(diagnosis.warningPct))
+    ? Number(diagnosis.warningPct)
+    : (Number.isFinite(Number(thresholdPct)) ? Number(thresholdPct) : DEFAULT_WARNING_THRESHOLD_PCT);
+  const event = writeWatchdogDiagnostic(runner, {
+    ...diagnosis,
+    warningPct: pct,
+    action: diagnosis.action || 'warning'
+  }, { diagnosticPath });
+  if (!quiet) {
+    const elapsedSec = Math.round((Number(event.elapsedMs) || 0) / 1000);
+    const timeoutSec = Math.round((Number(event.timeoutMs) || 0) / 1000);
+    process.stderr.write(`[Review Gate] Warning: approaching timeout (${pct}%) after ${elapsedSec}s of ${timeoutSec}s (model=${event.model || 'inherit'}) — continuing review\n`);
   }
   return event;
 }

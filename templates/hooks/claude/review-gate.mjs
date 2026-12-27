@@ -225,7 +225,7 @@ const SHELL_TOOLS = new Set([
 
 const NODE_BINS = new Set(['node', 'node.exe']);
 const NODE_ALLOWED_EXEC_FLAGS = new Set(['--no-warnings', '--no-deprecation', '--experimental-vm-modules']);
-const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CLAUDE_CONFIG_DIR|REVIEW_GATE_CLAUDE_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
+const UNSAFE_CLI_ENV_NAMES = 'NODE_OPTIONS|NODE_EXTRA_CA_CERTS|COMSPEC|PATHEXT|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|XDG_CACHE_HOME|XDG_CONFIG_HOME|TMPDIR|TEMP|TMP|CLAUDE_CONFIG_DIR|REVIEW_GATE_CLAUDE_BIN|REVIEW_GATE_AGENT|REVIEW_GATE_CONFIG|REVIEW_GATE_READONLY|REVIEW_GATE_TIMEOUT_MS|REVIEW_GATE_STALL_TIMEOUT_MS|REVIEW_GATE_PROGRESS_STALL_MS|REVIEW_GATE_TTFT_TIMEOUT_MS|REVIEW_GATE_TOOL_GRACE_MS|REVIEW_GATE_TOOL_LOOP_REPEAT|REVIEW_GATE_TOOL_LOOP_WINDOW_MS|REVIEW_GATE_WARNING_THRESHOLD_PCT|REVIEW_GATE_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_SHARD_ATTEMPT_TIMEOUT_MS|REVIEW_GATE_FALLBACK_RESERVE_RATIO|REVIEW_GATE_FALLBACK_RESERVE_FLOOR_MS|REVIEW_GATE_MAX_BATCHES_PER_RUN|REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS|REVIEW_GATE_SHARD_MAX_CHARS|REVIEW_GATE_OBSERVED_TOK_PER_SEC|REVIEW_GATE_PROMPT_FILE|REVIEW_GATE_PACKET_DIR|REVIEW_GATE_TASK|REVIEW_GATE_CHECKPOINT_DIR|REVIEW_GATE_KEEP_MCP|REVIEW_GATE_MCP|REVIEW_GATE_SESSION_PERSISTENCE|REVIEW_GATE_ARCHIVE_SESSIONS|REVIEW_GATE_KEEP_SESSIONS|REVIEW_GATE_WORKER|REVIEW_GATE_ACP_BIN_[A-Z0-9_]+|REVIEW_GATE_ACP_BROKER_STATE|REVIEW_GATE_ORCA_SESSIONS|ORCA_CLI_COMMAND|ORCA_DEV_REPO_ROOT';
 const UNSAFE_CLI_INLINE_ENV_NAMES = `${UNSAFE_CLI_ENV_NAMES}|PATH`;
 const UNSAFE_CLI_ENV_VAR_RE = new RegExp(`\\b(?:${UNSAFE_CLI_ENV_NAMES})\\b`, 'i');
 const UNSAFE_CLI_INLINE_ENV_RE = new RegExp(`(?:\\$\\{?env:|(?:env:|environment::)[\\\\/]*)(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\b|\\b(?:${UNSAFE_CLI_INLINE_ENV_NAMES})\\s*=`, 'i');
@@ -332,7 +332,12 @@ function loadConfig() {
     const backends = Array.isArray(parsed.backends) ? parsed.backends : null;
     const sessionReuse = parsed.sessionReuse && typeof parsed.sessionReuse === 'object' ? parsed.sessionReuse : null;
     const allowUnenforcedOrca = parsed.allowUnenforcedOrca === true;
-    return { enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca };
+    const rawPartialBlocks = parsed.maxPartialStopBlocks;
+    const partialNum = rawPartialBlocks === null || rawPartialBlocks === undefined || (typeof rawPartialBlocks === 'string' && rawPartialBlocks.trim() === '')
+      ? NaN
+      : Number(rawPartialBlocks);
+    const maxPartialStopBlocks = Number.isInteger(partialNum) && partialNum >= 0 ? partialNum : 1;
+    return { ...parsed, enabled, model: models[0], models, cooldownMinutes, parallel, mcp, sessionPersistence, backends, sessionReuse, allowUnenforcedOrca, maxPartialStopBlocks };
   } catch {
     return { ...DEFAULT_CONFIG, models: [...DEFAULT_CONFIG.models], parallel: { ...DEFAULT_PARALLEL_CONFIG }, mcp: null, sessionPersistence: 'none', backends: null, sessionReuse: null, allowUnenforcedOrca: false };
   }
@@ -488,14 +493,40 @@ function extractToolCalls(step) {
   const out = [];
   if (Array.isArray(step?.tool_calls)) {
     for (const c of step.tool_calls) {
-      out.push({ name: c?.name || c?.toolName || '', input: c?.args || c?.arguments || c?.input || {} });
+      out.push({ id: c?.id || c?.toolCallId || '', name: c?.name || c?.toolName || '', input: c?.args || c?.arguments || c?.input || {} });
     }
   }
   const content = step?.message?.content;
   if (Array.isArray(content)) {
     for (const item of content) {
       if (item && item.type === 'tool_use') {
-        out.push({ name: item.name || '', input: item.input || {} });
+        out.push({ id: item.id || '', name: item.name || '', input: item.input || {} });
+      }
+    }
+  }
+  return out;
+}
+
+function extractToolResultText(item) {
+  const raw = item?.content;
+  if (typeof raw === 'string') return raw;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((part) => (typeof part === 'string' ? part : (part && typeof part.text === 'string' ? part.text : '')))
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (raw && typeof raw === 'object' && typeof raw.text === 'string') return raw.text;
+  return '';
+}
+
+function extractToolResults(step) {
+  const out = [];
+  const content = step?.message?.content;
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (item && item.type === 'tool_result') {
+        out.push({ toolUseId: item.tool_use_id || item.toolUseId || '', text: extractToolResultText(item) });
       }
     }
   }
@@ -1942,6 +1973,12 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   let seq = 0;
   const editedPathsAfterReview = [];
   let lastUnknownEditSeq = -1;
+  let lastCliReviewText = '';
+  let hadCliReviewCall = false;
+  let reviewCwd = '';
+  let reviewStartedAt = 0;
+  let reviewKey = '';
+  const cliReviewCallIds = new Set();
   const configModels = getConfigModels(config);
   const hasInherit = configModels.some((m) => stripSameAgentPrefix(m).toLowerCase() === 'inherit');
   const expectedModelsLower = hasInherit
@@ -1952,10 +1989,16 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
 
   for (const step of steps) {
     if (step?.isSidechain === true) continue;
+    for (const res of extractToolResults(step)) {
+      if (res.toolUseId && cliReviewCallIds.has(res.toolUseId)) {
+        lastCliReviewText = res.text || '';
+      }
+    }
     for (const call of extractToolCalls(step)) {
       seq += 1;
       const isReviewTool = REVIEW_TOOLS.has(call.name);
       const isCliReview = !isReviewTool && isCliReviewCall(call, expectedCliModelsLower);
+      if (isCliReview) hadCliReviewCall = true;
       let shellWriteHandled = false;
       if (EDIT_TOOLS.has(call.name)) {
         lastEditSeq = seq;
@@ -1986,15 +2029,22 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
         const modelMatches = !expectedModelsLower || expectedModelsLower.has(subModel);
         if (!requiresCliReview && READONLY_SUBAGENT_TYPES.has(subType) && modelMatches) {
           lastReviewSeq = seq;
+          lastCliReviewText = '';
         }
       } else if (isCliReview && !shellWriteHandled) {
         lastReviewSeq = seq;
+        lastCliReviewText = '';
+        cliReviewCallIds.clear();
+        reviewStartedAt = Date.parse(step.timestamp) || 0;
+        reviewKey = call.id || String(reviewStartedAt);
+        reviewCwd = reviewCommandCwd(call.input);
+        if (call.id) cliReviewCallIds.add(call.id);
       }
     }
   }
 
   if (lastEditSeq === -1 || lastReviewSeq >= lastEditSeq) {
-    return { needsReview: false, files: [] };
+    return { needsReview: false, files: [], lastCliReviewText, hadCliReviewCall, reviewCwd, reviewStartedAt, reviewKey };
   }
 
   const pendingPaths = editedPathsAfterReview
@@ -2005,11 +2055,11 @@ function analyzeTurn(steps, config = DEFAULT_CONFIG) {
   if (lastUnknownEditSeq <= lastReviewSeq && uniqueFiles.length === 1) {
     const ext = path.extname(uniqueFiles[0]).toLowerCase();
     if (DOC_ONLY_EXTS.has(ext)) {
-      return { needsReview: false, files: uniqueFiles };
+      return { needsReview: false, files: uniqueFiles, lastCliReviewText, hadCliReviewCall, reviewCwd, reviewStartedAt, reviewKey };
     }
   }
 
-  return { needsReview: true, files: uniqueFiles };
+  return { needsReview: true, files: uniqueFiles, lastCliReviewText, hadCliReviewCall, reviewCwd, reviewStartedAt, reviewKey };
 }
 
 function runGit(args, cwd) {
@@ -2488,7 +2538,7 @@ function collectChanges({ cwd, files, maxInlineChars = MAX_INLINE_CHARS, accel =
       if (expanded.partial) hasPartialContent = true;
       if (expanded.diffFlags) diffFlagsUsed = expanded.diffFlags;
       if (diffText && diffText.trim()) {
-        rawDiffChunks.push(diffText.trim());
+        rawDiffChunks.push(multiRepo ? `=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}` : diffText.trim());
         sections.push(`=== GIT DIFF${repoSuffix} ===\n${diffText.trim()}`);
         if (isWholeRepo) {
           const nameOut = hasHead
@@ -2853,6 +2903,21 @@ function summarizeTarget(input) {
   return str.length <= 72 ? str : `${str.slice(0, 69)}...`;
 }
 
+function toolSignature(name, input) {
+  if (!input || typeof input !== 'object') return `${name}:`;
+  const parts = [];
+  for (const key of Object.keys(input).sort()) {
+    if (/^(?:content|text|body|patch|raw)$/i.test(key)) continue;
+    const value = input[key];
+    if (value === undefined || value === null || value === '') continue;
+    const str = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : JSON.stringify(value);
+    if (!str) continue;
+    parts.push(`${key}=${str.slice(0, 120)}`);
+    if (parts.join(';').length > 280) break;
+  }
+  return `${name}:${parts.join(';').slice(0, 300)}`;
+}
+
 function resolveHeartbeatMs() {
   const raw = process.env.REVIEW_GATE_HEARTBEAT_MS;
   if (raw === undefined || String(raw).trim() === '') return DEFAULT_HEARTBEAT_MS;
@@ -3123,18 +3188,21 @@ function createLiveStatusTracker({ prefix = LIVE_STATUS_PREFIX, cwd = '', gitRoo
 function summarizeReviewVerdict(parsedText) {
   const trimmed = String(parsedText || '').trim();
   if (!trimmed) return 'Empty output';
-  const countTag = (tag) => (trimmed.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
+  const proseForCounts = trimmed.replace(/`[^`\n]*`/g, ' ');
+  const countTag = (tag) => (proseForCounts.match(new RegExp(`\\[${tag}\\]`, 'gi')) || []).length;
   const critical = countTag('Critical');
   const high = countTag('High');
   const medium = countTag('Medium');
   if (critical + high + medium > 0) {
     return `Issues found (Critical: ${critical}, High: ${high}, Medium: ${medium})`;
   }
+  const partialLine = trimmed.split(/\r?\n/).find((line) => /^\s*`?PARTIAL\s*[—–-]\s*reviewed\s+\d+\/\d+;\s*deferred:/i.test(line));
+  if (partialLine) return partialLine.trim().slice(0, 240);
   if (/^`?OK\s*(?:—|--|-)\s*no issues`?[.!]?$/i.test(trimmed)) return 'OK — no issues';
   return 'Review feedback returned';
 }
 
-function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, liveTracker = null, accel }) {
+function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, model, agentName, heartbeatMs, quiet, liveTracker = null, accel, budget = null, coverageReviewed = undefined, coverageTotal = undefined, deferredCount = undefined }) {
   return new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
@@ -3154,12 +3222,12 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
     let stderr = '';
     let lineBuf = '';
     let hardTimer = null;
-    let stallTimer = null;
     let resultKillTimer = null;
     let heartbeatTimer = null;
     let liveTickTimer = null;
     const startTime = Date.now();
     let readCount = 0;
+    let activeToolSig = '';
     let totalThinkingChars = 0;
     let totalOutputTokens = 0;
     const outputTokensByMsgId = new Map();
@@ -3235,6 +3303,7 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
       cwd,
       env: {
         ...process.env,
+        CLAUDE_CODE_THINKING_DISPLAY: process.env.CLAUDE_CODE_THINKING_DISPLAY || 'summarized',
         REVIEW_GATE_SKIP: '1',
         REVIEW_GATE_READONLY: '1',
         MEMORIX_GATE_ENABLED: '0'
@@ -3247,23 +3316,36 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
     });
     if (child.pid) ACTIVE_REVIEW_CHILDREN.add(child.pid);
 
-    const bumpProgress = () => {
-      if (settled || sawTerminal || !(stallTimeoutMs > 0)) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (settled || sawTerminal) return;
-        stalled = true;
-        timedOut = true;
-        accel.recordWatchdogTimeout('claude', {
-          reason: 'stalled_no_progress', pid: child.pid, model, backend: 'cli',
-          stalledAfterMs: stallTimeoutMs, timeoutMs, elapsedMs: Date.now() - startTime, lastActivity
-        }, { quiet });
-        killProcessTree(child.pid);
-        finish(1);
-      }, stallTimeoutMs);
-      stallTimer.unref?.();
-    };
-    bumpProgress();
+    const progressTracker = accel.createProgressTracker({
+      runner: 'claude',
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      timeoutMs,
+      stallTimeoutMs,
+      ttftTimeoutMs: budget?.ttftTimeoutMs ?? accel.resolveTtftTimeoutMs(),
+      toolGraceMs: budget?.toolGraceMs ?? accel.resolveToolGraceMs(stallTimeoutMs),
+      toolLoopRepeat: budget?.toolLoopRepeat ?? accel.resolveToolLoopRepeat(),
+      toolLoopWindowMs: budget?.toolLoopWindowMs ?? accel.resolveToolLoopWindowMs(),
+      kill: () => { stalled = true; timedOut = true; try { killProcessTree(child.pid); } catch {} },
+      onStall: () => { try { finish(1); } catch {} },
+      quiet,
+      waitForReady: true
+    });
+    const warningWatcher = accel.createTimeoutWarningWatcher({
+      runner: 'claude',
+      timeoutMs,
+      thresholdPct: budget?.warningThresholdPct ?? accel.resolveWarningThresholdPct(),
+      pid: child.pid || 0,
+      model,
+      backend: 'cli',
+      phase: 'cli-pass',
+      coverageReviewed,
+      coverageTotal,
+      deferredCount,
+      quiet,
+      onWarning: () => { try { liveTracker?.update({ warning: 'approaching timeout' }); } catch {} }
+    });
 
     if (liveTracker) {
       liveTickTimer = setInterval(() => {
@@ -3289,8 +3371,9 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
       if (settled) return;
       settled = true;
       clearTimeout(hardTimer);
-      clearTimeout(stallTimer);
       clearTimeout(resultKillTimer);
+      try { progressTracker.stop(); } catch {}
+      try { warningWatcher.stop(); } catch {}
       if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (liveTickTimer) clearInterval(liveTickTimer);
       try { child.stdin?.destroy(); } catch {}
@@ -3345,6 +3428,8 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
         }
         if (obj.type === 'system' && obj.subtype === 'init') {
           lastActivity = 'analyzing / thinking';
+          try { progressTracker.markReady?.(); } catch {}
+          try { progressTracker.note({ kind: 'step', lastActivity }); } catch {}
           const resolvedModel = obj.model || model || 'unknown';
           liveTracker?.update({ model: resolvedModel, lastActivity });
           if (!emittedInit) {
@@ -3365,8 +3450,13 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
                   : (typeof block.text === 'string' ? block.text : '');
                 if (thinkText && !alreadyStreamed) {
                   if (msgId) streamedThinkingMsgIds.add(msgId);
+                  if (activeToolSig) {
+                    try { progressTracker.toolEnd(activeToolSig); } catch {}
+                    activeToolSig = '';
+                  }
                   totalThinkingChars += thinkText.length;
                   lastActivity = 'thinking';
+                  try { progressTracker.note({ kind: 'thinking', thinkingChars: totalThinkingChars, lastActivity }); } catch {}
                   emitThinkingExcerpt(thinkText);
                 }
               } else if (block.type === 'tool_use') {
@@ -3377,6 +3467,12 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
                   readCount += 1;
                   const target = summarizeTarget(block.input);
                   lastActivity = target ? `${block.name || 'tool'} ${target}` : (block.name || 'tool');
+                  const sig = toolSignature(block.name || 'tool', block.input);
+                  if (activeToolSig) {
+                    try { progressTracker.toolEnd(activeToolSig); } catch {}
+                  }
+                  activeToolSig = sig;
+                  try { progressTracker.toolStart(sig, { reads: readCount, lastActivity }); } catch {}
                   emitProgress(`[${formatElapsed(Date.now() - startTime)}] ${lastActivity}`);
                   liveTracker?.update({
                     reads: readCount,
@@ -3387,11 +3483,14 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
                 }
               } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
                 flushThinking(4);
+                if (activeToolSig) {
+                  try { progressTracker.toolEnd(activeToolSig); } catch {}
+                  activeToolSig = '';
+                }
                 msgTexts.push(block.text);
-                const wasWriting = lastActivity === 'writing review';
                 lastActivity = 'writing review';
-                if (!wasWriting) liveTracker?.update({ lastActivity });
-                else liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
+                try { progressTracker.note({ kind: 'text', outputTokens: totalOutputTokens, lastActivity }); } catch {}
+                liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
               }
             }
             if (msgTexts.length > 0) {
@@ -3446,19 +3545,33 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
             if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string' && delta.thinking) {
               if (currentStreamMsgId) streamedThinkingMsgIds.add(currentStreamMsgId);
               streamedThinkingInMsg = true;
+              if (activeToolSig) {
+                try { progressTracker.toolEnd(activeToolSig); } catch {}
+                activeToolSig = '';
+              }
               totalThinkingChars += delta.thinking.length;
+              try { progressTracker.note({ kind: 'thinking', thinkingChars: totalThinkingChars, lastActivity: 'thinking' }); } catch {}
               pushThinking(delta.thinking);
             } else if (delta.type === 'text_delta' && typeof delta.text === 'string') {
               flushThinking(4);
+              if (activeToolSig) {
+                try { progressTracker.toolEnd(activeToolSig); } catch {}
+                activeToolSig = '';
+              }
               streamDeltaTextBlocks.push(delta.text);
               if (delta.text.trim()) lastStreamDeltaSeq = ++textUpdateSeq;
-              const wasWriting = lastActivity === 'writing review';
               lastActivity = 'writing review';
-              if (!wasWriting) liveTracker?.update({ lastActivity });
-              else liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
+              try { progressTracker.note({ kind: 'text', outputTokens: totalOutputTokens, lastActivity }); } catch {}
+              liveTracker?.updateThrottled({ lastActivity, outputTokens: totalOutputTokens });
             }
           } else if (ev.type === 'content_block_stop') {
             flushThinking(4);
+          }
+        } else if (obj.type === 'user') {
+          const content = obj.message?.content ?? obj.content;
+          if (Array.isArray(content) && content.some((c) => c && c.type === 'tool_result') && activeToolSig) {
+            try { progressTracker.toolEnd(activeToolSig); } catch {}
+            activeToolSig = '';
           }
         } else if (obj.type === 'result') {
           flushThinking(4);
@@ -3476,7 +3589,7 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
             finalResponse = obj.result;
           }
           sawTerminal = true;
-          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          try { progressTracker.stop(); warningWatcher.stop(); } catch {}
           if (!resultKillTimer) {
             resultKillTimer = setTimeout(() => { killProcessTree(child.pid); finish(0); }, 1500);
             resultKillTimer.unref();
@@ -3489,7 +3602,7 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
           });
           finalError = accel.appendStreamError(finalError, errText, { priority: true });
           sawTerminal = true;
-          if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          try { progressTracker.stop(); warningWatcher.stop(); } catch {}
           if (!resultKillTimer) {
             resultKillTimer = setTimeout(() => { killProcessTree(child.pid); finish(0); }, 1500);
             resultKillTimer.unref();
@@ -3502,7 +3615,6 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
-      if (chunk && chunk.length > 0) bumpProgress();
       lineBuf += chunk;
       let nlIdx;
       while ((nlIdx = lineBuf.indexOf('\n')) !== -1) {
@@ -3514,7 +3626,6 @@ function spawnClaudeReview(launch, { cwd, input, timeoutMs, stallTimeoutMs = 0, 
 
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => {
-      if (chunk && chunk.length > 0) bumpProgress();
       if (stderr.length < 1024 * 1024) stderr += chunk.slice(0, 1024 * 1024 - stderr.length);
     });
 
@@ -3581,6 +3692,15 @@ async function runCliReview(opts) {
     candidateModels = modelPlan.candidates;
   }
   const rawModel = candidateModels[0];
+  const modelSpecMod = await getBackends();
+  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
+  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
+  const candidateSpecs = candidateModels.map((m) => modelSpecMod.parseAgentModelSpec(m, 'claude'));
+  const anyCrossAgent = candidateSpecs.some((s) => s.isCrossAgent);
+  const routeBackendsRaw = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
+    ? backendCfg.backends
+    : ['cli'];
+  const routeBackends = routeBackendsRaw;
   let packetData = null;
   let resolvedPacketPath = null;
   let packetToCleanup = null;
@@ -3652,8 +3772,18 @@ async function runCliReview(opts) {
   const userRequest = useSeparateTaskNotes
     ? transcriptUserRequest
     : (explicitNotes || transcriptUserRequest || '').trim();
-  const taskNotes = useSeparateTaskNotes ? explicitNotes : '';
+  let taskNotes = useSeparateTaskNotes ? explicitNotes : '';
   const promptTemplate = loadReviewPromptTemplate();
+  const budgetCfg = accel.resolveRunnerBudgetConfig({ cfg, defaultTimeoutMs: DEFAULT_TIMEOUT_MS });
+  const fixedPromptOverheadChars = (promptTemplate?.text?.length || 0) + 4000;
+  const adaptiveReserveMs = accel.computeFallbackReserveMs(budgetCfg.totalTimeoutMs, {
+    hasFallback: candidateSpecs.slice(1).some((s) => routeBackends[0] !== 'cli' || !s.isCrossAgent) || accel.hasRunnableBackendAfter(routeBackends, 0, { candidateSpec: candidateSpecs[0], allowUnenforcedOrca: cfg.allowUnenforcedOrca === true }),
+    reserveRatio: budgetCfg.reserveRatio,
+    reserveFloorMs: budgetCfg.reserveFloorMs,
+    reserveCapRatio: budgetCfg.reserveCapRatio
+  });
+  const adaptiveAttemptBudgetMs = Math.max(30_000, Math.min(budgetCfg.shardAttemptTimeoutMs, budgetCfg.totalTimeoutMs - budgetCfg.safetyMarginMs - adaptiveReserveMs));
+  const adaptivePrepackBudget = accel.computeAdaptivePrepackBudget({ attemptBudgetMs: adaptiveAttemptBudgetMs, fixedOverheadChars: fixedPromptOverheadChars });
   const agentName = resolveReadOnlyAgentName(effectiveCwd, changes.gitRoot);
   const runPrechecks = !opts.noPrecheck && process.env.REVIEW_GATE_NO_PRECHECK !== '1' && process.env.REVIEW_GATE_NO_PRECHECK !== 'true';
   const prechecks = runPrechecks
@@ -3682,6 +3812,10 @@ async function runCliReview(opts) {
     useCache,
     resetCheckpoint: resetCkpt
   });
+  const priorPartialBlock = accel.buildPriorPartialFindingsBlock(priorCkpt);
+  if (priorPartialBlock) {
+    taskNotes = [taskNotes, priorPartialBlock].filter(Boolean).join('\n\n');
+  }
   const currentSnapshots = accel.buildFileSnapshots({
     cwd: effectiveCwd,
     gitRoot: changes.gitRoot,
@@ -3698,7 +3832,7 @@ async function runCliReview(opts) {
     model: rawModel,
     currentSnapshots,
     totalDiffLines,
-    forceFull,
+    forceFull: forceFull || (Array.isArray(priorCkpt?.coverage?.deferredFiles) && priorCkpt.coverage.deferredFiles.length > 0),
     resetCheckpoint: resetCkpt,
     multiRepo: Boolean(changes.multiRepo)
   });
@@ -3711,12 +3845,14 @@ async function runCliReview(opts) {
     changedFiles: prepackedTargets,
     fileMap: changes.changedFileMap,
     repoFilesList: changes.allRepoFiles,
-    skipRelSet: new Set(changes.inlineFullFiles || [])
+    skipRelSet: new Set(changes.inlineFullFiles || []),
+    maxBundleChars: adaptivePrepackBudget
   });
   const wantContinue = opts.cont || process.env.REVIEW_GATE_CONTINUE === '1' || process.env.REVIEW_GATE_CONTINUE === 'true';
   const prevSessionId = (wantContinue && incrementalPlan.mode === 'incremental' && priorCkpt?.sessionId && /^[A-Za-z0-9_-]{4,128}$/.test(String(priorCkpt.sessionId)))
     ? String(priorCkpt.sessionId)
     : '';
+  const fileDiffs = accel.extractFileDiffMap(changes.rawDiffText || '');
   const shardPlan = accel.planReviewShards({
     changedFiles: changes.changedFiles,
     diffLength: (changes.text || '').length,
@@ -3724,7 +3860,23 @@ async function runCliReview(opts) {
     forceNoShard: opts.noShard || process.env.REVIEW_GATE_NO_SHARD === '1' || process.env.REVIEW_GATE_NO_SHARD === 'true',
     isContinue: Boolean(prevSessionId),
     isIncremental: incrementalPlan.mode === 'incremental',
-    parallelConfig: cfg.parallel
+    parallelConfig: cfg.parallel,
+    shardAttemptTimeoutMs: budgetCfg.shardAttemptTimeoutMs,
+    fileDiffs,
+    adaptive: {
+      attemptBudgetMs: adaptiveAttemptBudgetMs,
+      fixedOverheadChars: fixedPromptOverheadChars,
+      prepackChars: (prepackedContext?.text || '').length,
+      snapshots: currentSnapshots,
+      userRequest,
+      taskNotes,
+      maxWorkers: cfg.parallel?.maxWorkers,
+      maxBatchesPerRun: budgetCfg.maxBatchesPerRun,
+      enabled: accel.adaptiveShardingEnabled({ cfg, routeBackends }),
+      priorDeferredFiles: Array.isArray(priorCkpt?.coverage?.deferredFiles) ? priorCkpt.coverage.deferredFiles : [],
+      priorReviewedFiles: accel.resolvePriorReviewedFiles(priorCkpt, currentSnapshots),
+      priorReviewedParts: accel.resolvePriorReviewedParts(priorCkpt, currentSnapshots)
+    }
   });
   const effMcp = accel.resolveEffectiveMcpConfig(cfg.mcp);
   const effSessionPersistence = accel.resolveEffectiveSessionPersistence(cfg.sessionPersistence);
@@ -3732,7 +3884,7 @@ async function runCliReview(opts) {
     ? accel.getFilteredClaudeMcpServers(effMcp, effectiveCwd)
     : {};
   const filteredMcpNames = Object.keys(filteredMcpServers);
-  const prompt = accel.buildDeterministicReviewPrompt(changes, {
+  const baseShardCoverage = accel.snapshotShardPlanCoverage(shardPlan); const prompt = accel.buildDeterministicReviewPrompt(changes, {
     userRequest,
     taskNotes,
     promptTemplate,
@@ -3775,7 +3927,7 @@ async function runCliReview(opts) {
       hasUserRequest: Boolean(userRequest),
       hasTaskNotes: Boolean(taskNotes),
       readOnly: true,
-      timeoutSec: DEFAULT_TIMEOUT_SEC,
+      timeoutSec: accel.resolveDisplayTimeoutSec({ cfg, defaultTimeoutSec: DEFAULT_TIMEOUT_SEC }),
       promptChars: prompt.length,
       accel: {
         diffFlags: changes.diffFlags || ['--unified=3'],
@@ -3806,9 +3958,8 @@ async function runCliReview(opts) {
 
   const claudeBin = process.env.REVIEW_GATE_CLAUDE_BIN || 'claude';
   const target = resolveCliBinary(claudeBin);
-  const rawTimeout = Number(process.env.REVIEW_GATE_TIMEOUT_MS);
-  const timeoutMs = Number.isInteger(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_TIMEOUT_MS;
-  const stallTimeoutMs = accel.resolveStallTimeoutMs(timeoutMs);
+  const timeoutMs = budgetCfg.totalTimeoutMs;
+  const stallTimeoutMs = budgetCfg.stallTimeoutMs;
   const quiet = process.env.REVIEW_GATE_QUIET === '1' || process.env.REVIEW_GATE_QUIET === 'true';
   const runStartedAt = Date.now();
   if (!quiet && modelPlan.skipped.length > 0) {
@@ -3826,7 +3977,7 @@ async function runCliReview(opts) {
     !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || !r.parsedText || !r.parsedText.trim()
   );
 
-  const overallDeadline = runStartedAt + timeoutMs;
+  const overallDeadline = runStartedAt + budgetCfg.executionDeadlineMs;
   if (!effMcp.keepAllServers && effMcp.mode !== 'off' && filteredMcpNames.length > 0) {
     try {
       mcpConfigTempDir = fs.mkdtempSync(path.join(getPacketTempRoot({ create: true }), 'claude-mcp-'));
@@ -3836,14 +3987,6 @@ async function runCliReview(opts) {
       mcpConfigPath = '';
     }
   }
-  const modelSpecMod = await getBackends();
-  const backendsMod = process.env.REVIEW_GATE_WORKER !== '1' ? modelSpecMod : null;
-  const backendCfg = backendsMod ? backendsMod.resolveBackendsConfig(cfg) : null;
-  const candidateSpecs = candidateModels.map((m) => modelSpecMod.parseAgentModelSpec(m, 'claude'));
-  const anyCrossAgent = candidateSpecs.some((s) => s.isCrossAgent);
-  const routeBackends = backendsMod && backendCfg && (anyCrossAgent || (backendCfg.explicitBackends && backendCfg.hasNonCliBackend))
-    ? backendCfg.backends
-    : ['cli'];
   const warmReuseEnabled = Boolean(cfg.sessionReuse && cfg.sessionReuse.enabled !== false);
   const warmIdleMinutes = Math.max(1, Number(cfg.sessionReuse?.idleTimeoutMinutes) || 20);
   let totalAttempts = 0;
@@ -3871,8 +4014,23 @@ async function runCliReview(opts) {
       backendUnavailable = false;
       break;
     }
-    let passTimeoutMs = totalAttempts === 0 ? timeoutMs : Math.max(minFallbackBudgetMs, Math.min(timeoutMs, remainingMs));
-    let passStallTimeoutMs = accel.resolveStallTimeoutMs(passTimeoutMs);
+    const hasFallbackAttempt = candidateSpecs.slice(candIdx + 1).some((s) => routeBackend !== 'cli' || !s.isCrossAgent) || accel.hasRunnableBackendAfter(routeBackends, routeBackends.indexOf(routeBackend), { candidateSpec: candidateSpecs[candIdx], allowUnenforcedOrca: cfg.allowUnenforcedOrca === true });
+    const fallbackReserveMs = accel.computeFallbackReserveMs(Math.max(0, remainingMs), {
+      hasFallback: hasFallbackAttempt,
+      reserveRatio: budgetCfg.reserveRatio,
+      reserveFloorMs: budgetCfg.reserveFloorMs,
+      reserveCapRatio: budgetCfg.reserveCapRatio
+    });
+    const attemptCapMs = (shardPlan.enabled && routeBackend === 'cli') ? budgetCfg.shardAttemptTimeoutMs : budgetCfg.attemptTimeoutMs;
+    let passTimeoutMs = accel.computeAttemptTimeoutMs({
+      remainingMs: overallDeadline - Date.now(),
+      attemptCapMs,
+      reserveMs: fallbackReserveMs,
+      minMs: minFallbackBudgetMs
+    });
+    let passStallTimeoutMs = budgetCfg.stallTimeoutMs > 0 ? Math.min(budgetCfg.stallTimeoutMs, passTimeoutMs) : 0;
+    const minShardBudgetMs = Math.min(5_000, Math.floor(passTimeoutMs / 2));
+    const attemptDeadline = Math.min(overallDeadline, Date.now() + passTimeoutMs);
     const rawCandidateModel = candidateModels[candIdx];
     const spec = candidateSpecs[candIdx];
     activeModel = rawCandidateModel;
@@ -3928,9 +4086,17 @@ async function runCliReview(opts) {
           prompt,
           timeoutMs: passTimeoutMs,
           stallTimeoutMs: passStallTimeoutMs,
+          ttftTimeoutMs: budgetCfg?.ttftTimeoutMs ?? accel.resolveTtftTimeoutMs(),
+          toolLoopRepeat: budgetCfg?.toolLoopRepeat ?? accel.resolveToolLoopRepeat(),
+          toolGraceMs: budgetCfg?.toolGraceMs,
+          toolLoopWindowMs: budgetCfg?.toolLoopWindowMs,
+          coverageReviewed: Array.isArray(shardPlan.reviewedFiles) ? shardPlan.reviewedFiles.length : changes.changedFiles.length,
+          coverageTotal: Number(shardPlan.totalFiles) || changes.changedFiles.length,
+          deferredCount: Array.isArray(shardPlan.deferredFiles) ? shardPlan.deferredFiles.length : 0,
           agentName: spec.isCrossAgent ? undefined : agentName,
           mcpPolicy: effMcp,
           quiet,
+          runner: 'claude',
           onBackendStart: (b) => {
             activeBackend = String(b || '').trim().toLowerCase() || activeBackend;
             lastProgress.reads = 0;
@@ -4079,8 +4245,8 @@ async function runCliReview(opts) {
     const warmResumeId = String(warmEntry?.sessionId || '');
 
     const runSingleClaudePass = async (passPrompt, { resumeId = '', passPatchPath = changes.patchPath, passExtraReadDirs = changes.extraReadDirs, passTracker = liveTracker, timeoutOverrideMs = 0 } = {}) => {
-      const effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
-      const effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? accel.resolveStallTimeoutMs(effectiveTimeoutMs) : passStallTimeoutMs;
+      let effectiveTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : passTimeoutMs;
+      let effectiveStallTimeoutMs = timeoutOverrideMs > 0 ? (budgetCfg.stallTimeoutMs > 0 ? Math.min(budgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0) : passStallTimeoutMs;
       const execPass = async (sid) => {
         const enableClaudeMcpTools = effMcp.mode !== 'off' && (effMcp.keepAllServers || filteredMcpNames.length > 0);
         const claudeArgs = [
@@ -4134,18 +4300,27 @@ async function runCliReview(opts) {
           heartbeatMs: resolveHeartbeatMs(),
           quiet,
           liveTracker: passTracker,
-          accel
+          accel,
+          budget: budgetCfg,
+          coverageReviewed: Array.isArray(shardPlan.reviewedFiles) ? shardPlan.reviewedFiles.length : changes.changedFiles.length,
+          coverageTotal: Number(shardPlan.totalFiles) || changes.changedFiles.length,
+          deferredCount: Array.isArray(shardPlan.deferredFiles) ? shardPlan.deferredFiles.length : 0
         });
       };
       let passRes = await execPass(resumeId);
       if (resumeId && isClaudeResultFailed(passRes)) {
         if (!quiet) process.stderr.write('[Review Gate] Claude session --continue failed; falling back to fresh review...\n');
-        passRes = await execPass('');
+        const retryRemainingMs = attemptDeadline - Date.now();
+        if (retryRemainingMs > minFallbackBudgetMs) {
+          effectiveTimeoutMs = Math.max(minFallbackBudgetMs, Math.min(effectiveTimeoutMs, retryRemainingMs));
+          effectiveStallTimeoutMs = budgetCfg.stallTimeoutMs > 0 ? Math.min(budgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0;
+          passRes = await execPass('');
+        }
       }
       return passRes;
     };
 
-    if (shardPlan.enabled) {
+    if (shardPlan.enabled) { accel.restoreShardPlanCoverage(shardPlan, baseShardCoverage);
       const shardQueue = [...shardPlan.shards];
       const shardOutputs = new Array(shardPlan.shards.length);
       const concurrency = Math.min(shardPlan.maxWorkers || cfg.parallel?.maxWorkers || 3, shardQueue.length);
@@ -4163,6 +4338,7 @@ async function runCliReview(opts) {
           lastActivity: next.lastActivity || prev.lastActivity
         };
         if (next.lastThinking !== undefined) agg.lastThinking = next.lastThinking;
+        if (next.warning !== undefined) agg.warning = next.warning;
         if (next.thinkingStep !== undefined) agg.thinkingStep = next.thinkingStep;
         if (next.model !== undefined) agg.model = next.model;
         for (const st of passStats.values()) {
@@ -4188,6 +4364,19 @@ async function runCliReview(opts) {
           const shard = shardQueue.shift();
           if (!shard) break;
           const shardIdx = shardPlan.shards.indexOf(shard);
+          const remainingMs = attemptDeadline - Date.now();
+          if (remainingMs <= minShardBudgetMs) {
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: false, deferred: true, shard,
+              text: '',
+              error: 'Review budget exhausted',
+              raw: null
+            };
+            continue;
+          }
           const isPerspective = shardPlan.strategy === 'perspective' || Boolean(shard.focus);
           let shardChanges = changes;
           let shardPrepacked = prepackedContext;
@@ -4201,13 +4390,15 @@ async function runCliReview(opts) {
               accel
             });
             if (shardChanges.patchPath) extraTempPatchPaths.push(shardChanges.patchPath);
+            shardChanges = accel.restrictChangesToShard(shardChanges, shard);
             shardPrepacked = accel.collectPrepackedContext({
               cwd: effectiveCwd,
               gitRoot: shardChanges.gitRoot,
               changedFiles: shardChanges.changedFiles,
               fileMap: shardChanges.changedFileMap,
               repoFilesList: shardChanges.allRepoFiles,
-              skipRelSet: new Set(shardChanges.inlineFullFiles || [])
+              skipRelSet: new Set(shardChanges.inlineFullFiles || []),
+              maxBundleChars: adaptivePrepackBudget
             });
             shardPrechecks = runPrechecks
               ? accel.runLocalStaticPrechecks({
@@ -4219,7 +4410,7 @@ async function runCliReview(opts) {
                 })
               : null;
           }
-          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles);
+          const workerScopeNote = accel.buildShardScopeNote(shard, changes.changedFiles, { deferredFiles: shardPlan.deferredFiles || [] });
           const shardPrompt = accel.buildDeterministicReviewPrompt(shardChanges, {
             userRequest,
             taskNotes: `${taskNotes ? `${taskNotes}\n\n` : ''}${workerScopeNote}`,
@@ -4227,12 +4418,35 @@ async function runCliReview(opts) {
             prechecks: shardPrechecks,
             incrementalPlan,
             prepackedContext: shardPrepacked,
-            mcpMode: effMcp.mode
+            mcpMode: effMcp.mode,
+            coverage: (shardPlan?.deferredFiles || []).length
+              ? { partial: true, reviewedFiles: shardPlan.reviewedFiles || shard.files, deferredFiles: shardPlan.deferredFiles, totalFiles: shardPlan.totalFiles || changes.changedFiles.length }
+              : null
+          });
+          if (shardChanges.incompleteRange || attemptDeadline - Date.now() <= minShardBudgetMs) {
+            shardOutputs[shardIdx] = {
+              id: shard.id,
+              label: shard.label,
+              files: shard.files,
+              failed: false, deferred: true, shard,
+              text: '',
+              error: 'Review budget exhausted',
+              raw: null
+            };
+            continue;
+          }
+          const shardRemainingMs = attemptDeadline - Date.now();
+          const shardTimeoutMs = accel.computeAttemptTimeoutMs({
+            remainingMs: shardRemainingMs,
+            attemptCapMs: Math.min(budgetCfg.shardAttemptTimeoutMs, passTimeoutMs),
+            reserveMs: 0,
+            minMs: minShardBudgetMs
           });
           const r = await runSingleClaudePass(shardPrompt, {
             passPatchPath: shardChanges.patchPath,
             passExtraReadDirs: shardChanges.extraReadDirs,
-            passTracker: createPassTracker(shard.id)
+            passTracker: createPassTracker(shard.id),
+            timeoutOverrideMs: shardTimeoutMs
           });
           shardOutputs[shardIdx] = {
             id: shard.id,
@@ -4247,11 +4461,17 @@ async function runCliReview(opts) {
       });
       await Promise.all(workers);
 
-      const okShards = shardOutputs.filter((s) => s && !s.failed);
+      const { deferredShards, completedOutputs } = accel.reconcileShardCoverage(shardPlan, shardOutputs); shardOutputs.splice(0, shardOutputs.length, ...completedOutputs); const okShards = shardOutputs.filter((s) => s && !s.failed);
       let synthRes = null;
-      if (shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
-        const synthRemainingMs = overallDeadline - Date.now();
-        if (synthRemainingMs >= 5_000) {
+      if (deferredShards.length === 0 && shardPlan.synthesis !== false && okShards.length === shardOutputs.length && okShards.length > 1) {
+        const synthRemainingMs = attemptDeadline - Date.now();
+        const synthTimeoutMs = accel.computeAttemptTimeoutMs({
+          remainingMs: synthRemainingMs,
+          attemptCapMs: Math.min(budgetCfg.shardAttemptTimeoutMs, passTimeoutMs),
+          reserveMs: 0,
+          minMs: 1000
+        });
+        if (synthTimeoutMs >= 5_000) {
           const synthPrompt = accel.buildSynthesisPrompt({
             allChangedFiles: changes.changedFiles,
             shardReports: okShards,
@@ -4260,12 +4480,13 @@ async function runCliReview(opts) {
             prechecks,
             promptTemplate,
             strategy: shardPlan.strategy || 'shard',
-            mcpMode: effMcp.mode
+            mcpMode: effMcp.mode,
+            coverage: shardPlan.coverage || null
           });
           synthRes = await runSingleClaudePass(synthPrompt, {
             passPatchPath: null,
             passTracker: createPassTracker('synthesis'),
-            timeoutOverrideMs: Math.min(passTimeoutMs, synthRemainingMs)
+            timeoutOverrideMs: synthTimeoutMs
           });
         } else {
           if (!quiet) {
@@ -4350,6 +4571,9 @@ async function runCliReview(opts) {
     if (finalSuccess || !backendUnavailable) break;
   }
   {
+    if (!failed && !res?.stalled && !res?.timedOut && shardPlan?.deferredFiles?.length && res?.parsedText) {
+      try { res.parsedText = accel.applyCoverageToVerdict(res.parsedText, shardPlan).text; } catch {}
+    }
     const verdict = res.stalled
       ? 'Stalled'
       : (res.timedOut
@@ -4378,7 +4602,18 @@ async function runCliReview(opts) {
         verdict,
         findings: failed ? '' : String(res.parsedText || '').slice(0, 12_000),
         sessionId: (!failed && (wantContinue || effSessionPersistence === 'keep' || warmReuseEnabled)) ? (res.sessionId || '') : '',
-        files: currentSnapshots
+        files: currentSnapshots,
+        ...(!failed && shardPlan?.deferredFiles?.length
+          ? {
+              coverage: {
+                reviewedFiles: shardPlan.reviewedFiles || [],
+                reviewedParts: shardPlan.reviewedParts || [],
+                deferredFiles: shardPlan.deferredFiles,
+                totalFiles: shardPlan.totalFiles || changes.changedFiles.length,
+                round: (Number(priorCkpt?.coverage?.round) || 0) + 1
+              }
+            }
+          : {})
       });
     }
     const fallbackErrText = [res.parsedError, res.error?.message].filter(Boolean).join('\n').trim();
@@ -4518,7 +4753,7 @@ function writePendingReviewReport({ cwd = '', gitRoot = '', sessionId = '', mode
   }
 }
 
-function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matchText = '' } = {}) {
+function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matchText = '', consume = true, since = null } = {}) {
   const dirs = [];
   const cache = new Map();
   for (const d of dirsInput) {
@@ -4552,7 +4787,9 @@ function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matc
         const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
         const list = Array.isArray(parsed?.reports) ? parsed.reports : (parsed?.report ? [parsed.report] : []);
         for (const r of list) {
-          if (!r || r.consumed === true || !Number.isFinite(r.createdAt) || now - r.createdAt > REPORT_TTL_MS) continue;
+          if (!r || !Number.isFinite(r.createdAt) || now - r.createdAt > REPORT_TTL_MS) continue;
+          if (since === null ? r.consumed === true : r.createdAt < since) continue;
+          if (since !== null && (!r.cwd || computeLiveWorkspaceKey(r.cwd) !== computeLiveWorkspaceKey(dirsInput[0]))) continue;
           const rSid = String(r.sessionId || '').trim();
           if (rSid && rSid !== normSession) continue;
           const exactSession = Boolean(normSession && rSid && rSid === normSession);
@@ -4571,7 +4808,8 @@ function consumeRecentPendingReviewReport(dirsInput = [], { sessionId = '', matc
       } catch {}
     }
   }
-  if (chosen) {
+  if (chosen && since !== null && chosen.consumed) return null;
+  if (chosen && consume) {
     for (const reportPath of candidateFiles) {
       try {
         if (!isOwnedRegularFile(reportPath)) continue;
@@ -4681,6 +4919,20 @@ function extractCliCwdFromStatements(stmts) {
   return '';
 }
 
+function reviewCommandCwd(toolInput) {
+  const cmd = toolInput.command ?? toolInput.CommandLine ?? toolInput.cmd ?? '';
+  if (Array.isArray(cmd)) {
+    const argv = cmd.map(String);
+    return extractCliCwdFromStatements([argv.map((text, i) => ({ text, startsQuoted: i > 0, hasSubexpr: false }))]);
+  }
+  for (const mode of ['posix', 'powershell']) {
+    const cwd = extractCliCwdFromStatements(splitShellStatements(String(cmd), mode, true));
+    if (cwd) return cwd;
+  }
+  const match = String(cmd).match(/--cwd(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
+  return match ? (match[1] || match[2] || match[3]) : '';
+}
+
 async function runPostToolReport() {
   const raw = await readStdin();
   if (
@@ -4710,32 +4962,11 @@ async function runPostToolReport() {
   const primaryText = extractToolResponseText(payload.tool_response, { includeStderr: !isCliReview })
     || extractToolResponseText(payload.toolResponse, { includeStderr: !isCliReview })
     || extractToolResponseText(payload.output, { includeStderr: !isCliReview });
-  const rawCmd = toolInput.command ?? toolInput.CommandLine ?? toolInput.cmd ?? '';
-  let cmdCwd = '';
-  if (Array.isArray(rawCmd)) {
-    const argv = rawCmd.map((x) => String(x || ''));
-    for (let i = 0; i < argv.length; i += 1) {
-      if (argv[i] === '--cwd' && i + 1 < argv.length) { cmdCwd = argv[i + 1]; break; }
-      if (argv[i].startsWith('--cwd=')) { cmdCwd = argv[i].slice('--cwd='.length); break; }
-    }
-    if (!cmdCwd && argv.length > 0) {
-      cmdCwd = extractCliCwdFromStatements([argv.map((text, i) => ({ text, startsQuoted: i > 0, hasSubexpr: false }))]);
-    }
-  } else {
-    const cmdStr = String(rawCmd);
-    for (const mode of ['posix', 'powershell']) {
-      cmdCwd = extractCliCwdFromStatements(splitShellStatements(cmdStr, mode, true));
-      if (cmdCwd) break;
-    }
-    if (!cmdCwd) {
-      const cwdMatch = cmdStr.match(/--cwd(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))/);
-      cmdCwd = cwdMatch ? (cwdMatch[1] || cwdMatch[2] || cwdMatch[3]) : '';
-    }
-  }
+  const cmdCwd = reviewCommandCwd(toolInput);
   const baseCwd = payload.cwd || process.cwd();
   const resolvedCmdCwd = cmdCwd ? path.resolve(baseCwd, cmdCwd) : '';
   const payloadSessionId = resolvePayloadSessionId(payload);
-  const pending = isCliReview
+  const pending = isCliReview && !toolInput?.run_in_background && ![payload.tool_response, payload.toolResponse, payload.output].some((r) => r?.status === 'async_launched')
     ? consumeRecentPendingReviewReport([resolvedCmdCwd, baseCwd], { sessionId: payloadSessionId, matchText: primaryText.trim() })
     : null;
   let respText = primaryText;
@@ -4832,6 +5063,53 @@ function formatShellFileArg(filePath) {
   return `"${filePath.replace(/"/g, '\\"')}"`;
 }
 
+async function evaluatePartialStopOutput({ accel, analysis, payload, transcriptPath, config }) {
+  const runner = 'claude';
+  const sessionKey = `${resolvePayloadSessionId(payload, transcriptPath) || ''}|${transcriptPath || ''}`;
+  let text = String(analysis?.lastCliReviewText || '');
+  const trimmedText = text.trim();
+  const isAsyncLaunchText = /^Command running in background\b/i.test(trimmedText) || /"status"\s*:\s*"async_launched"/i.test(trimmedText);
+  let resolvedFromReport = false;
+  if (!analysis?.needsReview && analysis?.hadCliReviewCall === true && isAsyncLaunchText && !accel.parsePartialCoverage(text)) {
+    try {
+      const pending = consumeRecentPendingReviewReport(
+        [path.resolve(payload?.cwd || process.cwd(), analysis.reviewCwd || '.')],
+        { sessionId: resolvePayloadSessionId(payload, transcriptPath) || '', since: analysis.reviewStartedAt }
+      );
+      if (pending?.text) {
+        text = String(pending.text);
+        resolvedFromReport = true;
+      }
+    } catch {}
+  }
+  if (!analysis?.needsReview && analysis?.hadCliReviewCall === true && isAsyncLaunchText && !resolvedFromReport && !accel.parsePartialCoverage(text)) {
+    const stored = typeof accel.getStoredPartialStopText === 'function'
+      ? accel.getStoredPartialStopText({ runner, sessionKey, reviewKey: analysis.reviewKey })
+      : '';
+    if (stored && accel.parsePartialCoverage(stored)) text = stored;
+  }
+  if (analysis?.needsReview) {
+    accel.clearPartialStopState({ runner, sessionKey });
+    return null;
+  }
+  const partial = accel.parsePartialCoverage(text);
+  if (!partial) {
+    accel.clearPartialStopState({ runner, sessionKey });
+    return null;
+  }
+  const budget = accel.resolveRunnerBudgetConfig({ cfg: config, defaultTimeoutMs: DEFAULT_TIMEOUT_MS });
+  const decision = accel.evaluatePartialStop({
+    text,
+    runner,
+    sessionKey,
+    maxBlocks: budget.maxPartialStopBlocks,
+    reviewKey: analysis.reviewKey
+  });
+  if (decision.action === 'block') return { decision: 'block', reason: decision.reason };
+  if (decision.action === 'failopen') return { systemMessage: decision.reason };
+  return null;
+}
+
 async function main() {
   const cliOpts = parseReviewGateCliArgs(process.argv.slice(2));
   if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) + (cliOpts.clearCooldown ? 1 : 0) > 1) {
@@ -4897,13 +5175,24 @@ async function main() {
     return;
   }
 
-  if (payload.stop_hook_active === true) {
+  const config = loadConfig();
+  if (!config.enabled) {
     process.stdout.write('{}\n');
     return;
   }
 
-  const config = loadConfig();
-  if (!config.enabled) {
+  if (payload.stop_hook_active === true) {
+    try {
+      const transcriptPath = payload.transcript_path || payload.transcriptPath;
+      const steps = getCurrentTurnSteps(transcriptPath);
+      const analysis = analyzeTurn(steps, config);
+      const accel = await getAccel();
+      const partialOut = await evaluatePartialStopOutput({ accel, analysis, payload, transcriptPath, config });
+      if (partialOut) {
+        process.stdout.write(`${JSON.stringify(partialOut)}\n`);
+        return;
+      }
+    } catch {}
     process.stdout.write('{}\n');
     return;
   }
@@ -4912,6 +5201,7 @@ async function main() {
     const transcriptPath = payload.transcript_path || payload.transcriptPath;
     const steps = getCurrentTurnSteps(transcriptPath);
     await ensureBackendsForModelKeys();
+    const accel = await getAccel();
     const analysis = analyzeTurn(steps, config);
     const markerCwd = (typeof payload.cwd === 'string' && payload.cwd.trim()) || process.cwd();
     let delegatedContext = '';
@@ -4950,10 +5240,13 @@ async function main() {
       // Marker read failure must not lock the host session.
     }
     if (analysis.needsReview) {
+      accel.clearPartialStopState({
+        runner: 'claude',
+        sessionKey: `${resolvePayloadSessionId(payload, transcriptPath) || ''}|${transcriptPath || ''}`
+      });
       const targetHint = analysis.files.length ? ` (${analysis.files.join(', ')})` : '';
       const delegatedHint = delegatedContext ? `\n\n[Delegated context] ${delegatedContext.slice(0, 4000)}` : '';
       const scriptPath = SELF_SCRIPT.split(path.sep).join('/');
-      const accel = await getAccel();
       const modelPlan = accel.planModelCandidates(getConfigModels(config), 'claude');
       const activePrimary = modelPlan.candidates[0] || config.model;
       const useCliMultiModel = modelPlan.candidates.length > 1 || configRequiresCliReview(getConfigModels(config), config);
@@ -5036,6 +5329,11 @@ async function main() {
           // Marker bookkeeping failure must not undo the review request.
         }
       }
+      return;
+    }
+    const partialOut = await evaluatePartialStopOutput({ accel, analysis, payload, transcriptPath, config });
+    if (partialOut) {
+      process.stdout.write(`${JSON.stringify(partialOut)}\n`);
       return;
     }
   } catch {

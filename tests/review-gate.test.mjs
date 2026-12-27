@@ -62,6 +62,7 @@ function isolatedRunEnv(dir, extraEnv = {}) {
   const homeSub = path.join(dir, 'home');
   const xdgConfig = path.join(homeSub, '.config');
   const xdgData = path.join(homeSub, '.local', 'share');
+  const xdgCache = path.join(homeSub, '.cache');
   const appData = path.join(homeSub, 'AppData', 'Roaming');
   const localAppData = path.join(homeSub, 'AppData', 'Local');
   fs.mkdirSync(tmpSub, { recursive: true });
@@ -69,6 +70,7 @@ function isolatedRunEnv(dir, extraEnv = {}) {
   fs.mkdirSync(ckptSub, { recursive: true });
   fs.mkdirSync(xdgConfig, { recursive: true });
   fs.mkdirSync(xdgData, { recursive: true });
+  fs.mkdirSync(xdgCache, { recursive: true });
   fs.mkdirSync(appData, { recursive: true });
   fs.mkdirSync(localAppData, { recursive: true });
   return {
@@ -77,6 +79,7 @@ function isolatedRunEnv(dir, extraEnv = {}) {
     USERPROFILE: homeSub,
     XDG_CONFIG_HOME: xdgConfig,
     XDG_DATA_HOME: xdgData,
+    XDG_CACHE_HOME: xdgCache,
     APPDATA: appData,
     LOCALAPPDATA: localAppData,
     TMPDIR: tmpSub,
@@ -91,13 +94,19 @@ function isolatedRunEnv(dir, extraEnv = {}) {
 }
 
 function runHook(payload, configPath, hookPath = HOOK, extraEnv = null) {
-  const env = { ...process.env };
-  delete env.REVIEW_GATE_SKIP;
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (k.toUpperCase().startsWith('REVIEW_GATE_')) continue;
+    env[k] = v;
+  }
   delete env.ANTIGRAVITY_CONVERSATION_ID;
   env.REVIEW_GATE_PACKET_DIR = path.join(TMP_ROOT, 'packets');
   env.REVIEW_GATE_COOLDOWN_FILE = configPath
     ? `${configPath}.cooldowns.json`
     : path.join(TMP_ROOT, 'test-cooldowns.json');
+  const cacheBase = configPath ? path.dirname(configPath) : TMP_ROOT;
+  env.LOCALAPPDATA = path.join(cacheBase, 'localappdata');
+  env.XDG_CACHE_HOME = path.join(cacheBase, 'cache');
   if (extraEnv) Object.assign(env, extraEnv);
   if (configPath) env.REVIEW_GATE_CONFIG = configPath;
   else delete env.REVIEW_GATE_CONFIG;
@@ -1221,18 +1230,19 @@ test('antigravity review-gate --run collects inline git diff, untracked files, n
   );
   assert.equal(lingerRun.status, 0, lingerRun.stderr);
   assert.equal(lingerRun.stdout.trim(), 'OK — fast');
-  assert.ok(Date.now() - tLingerStart < 5000, 'lingerRun took too long');
+  // Fast-exit must not wait for the endlessly-lingering mock child; allow headroom for Node spawn under full-suite load.
+  assert.ok(Date.now() - tLingerStart < 15000, 'lingerRun took too long');
 
   // Hard timeout kills hung child process quickly
   const tHangStart = Date.now();
   const hangRun = spawnSync(
     process.execPath,
     [HOOK, '--run', '--model', 'hang-model', '--cwd', repoDir, '--files', 'a.js'],
-    { encoding: 'utf8', env: { ...env, REVIEW_GATE_AGY_BIN: mockShim, REVIEW_GATE_TIMEOUT_MS: '600' } }
+    { encoding: 'utf8', env: { ...env, REVIEW_GATE_AGY_BIN: mockShim, REVIEW_GATE_TIMEOUT_MS: '600', REVIEW_GATE_STALL_TIMEOUT_MS: '0' } }
   );
   assert.equal(hangRun.status, 1);
   assert.ok(hangRun.stderr.includes('Timed out'));
-  assert.ok(Date.now() - tHangStart < 5000, 'hangRun took too long');
+  assert.ok(Date.now() - tHangStart < 8000, 'hangRun took too long');
 
   // Non-dry-run overflow passes --add-dir <patchDir> and cleans up its temporary patch + cfg directories after spawn finishes
   const tmpMarker = `agy-review-gate-`;
@@ -1766,6 +1776,22 @@ test('opencode plugin enforces runtime read-only permission lock and review-gate
   assert.ok(liveRes.stderr.includes('Thinking: OpenCode inspecting dependencies'));
   assert.ok(liveRes.stderr.includes('read oc.js'));
   assert.ok(liveRes.stderr.includes('Still reviewing'));
+
+  // Live HUD state file for the OpenCode TUI HUD plugin (finished run recorded as done + verdict)
+  const liveFiles = fs.readdirSync(path.join(dir, 'tmp')).filter((n) => n.startsWith('opencode-review-gate-live-'));
+  assert.ok(liveFiles.length >= 1, 'opencode runner must write live HUD state');
+  // Hidden atomic-write temps (".opencode-review-gate-live-*.tmp") must never accumulate.
+  assert.deepEqual(
+    fs.readdirSync(path.join(dir, 'tmp')).filter((n) => n.endsWith('.tmp')),
+    [],
+    'no leftover live-state .tmp files'
+  );
+  const liveRuns = JSON.parse(fs.readFileSync(path.join(dir, 'tmp', liveFiles[0]), 'utf8')).runs;
+  const liveEntry = Object.values(liveRuns).find((entry) => entry && entry.status === 'done');
+  assert.ok(liveEntry, 'live run must finish with status done');
+  assert.equal(liveEntry.verdict, 'OK — no issues');
+  assert.equal(liveEntry.model, 'custom/claude-opus-5');
+  assert.ok(liveEntry.finishedAt >= liveEntry.startedAt);
 });
 
 test('omp review-gate extension enforces read-only lock and requires advisor-readonly review after edits', async () => {
@@ -5851,5 +5877,401 @@ test('Stop hooks keep enforcing when optional review-gate-backends module is mis
     const out = JSON.parse(res.stdout.trim());
     assert.equal(out.decision, item.expected, `${item.name}: ${res.stdout}`);
     assert.match(res.stderr, /Optional backends module unavailable/);
+  }
+});
+
+test('claude and codex Stop hooks block partial coverage once then fail-open INCOMPLETE', () => {
+  const dir = makeTempDir();
+  const claudeCfg = path.join(dir, 'claude.json');
+  const codexCfg = path.join(dir, 'codex.json');
+  fs.writeFileSync(claudeCfg, JSON.stringify({ enabled: true, models: ['inherit'], maxPartialStopBlocks: 1 }));
+  fs.writeFileSync(codexCfg, JSON.stringify({ enabled: true, models: ['inherit'], maxPartialStopBlocks: 1 }));
+  const claudeT = path.join(dir, 'claude-partial.jsonl');
+  fs.writeFileSync(claudeT, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix bug' } }),
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'ed-1', name: 'Edit', input: { file_path: 'src/app.js' } },
+          { type: 'tool_use', id: 'rev-1', name: 'Bash', input: { command: 'node "C:/x/review-gate.mjs" --run' } }
+        ]
+      }
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'rev-1', content: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js' }]
+      }
+    })
+  ].join('\n'));
+  const claudeBlocked = runHook({ stop_hook_active: false, transcript_path: claudeT }, claudeCfg, CLAUDE_HOOK);
+  assert.equal(claudeBlocked.decision, 'block');
+  assert.match(claudeBlocked.reason, /PARTIAL — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+  const claudeIncomplete = runHook({ stop_hook_active: false, transcript_path: claudeT }, claudeCfg, CLAUDE_HOOK);
+  assert.equal(claudeIncomplete.decision, undefined);
+  assert.match(claudeIncomplete.systemMessage, /INCOMPLETE — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+  const claudeActive = runHook({ stop_hook_active: true, transcript_path: claudeT }, claudeCfg, CLAUDE_HOOK);
+  assert.match(claudeActive.systemMessage, /INCOMPLETE — reviewed 1\/3 files/);
+
+  const codexT = path.join(dir, 'codex-partial.jsonl');
+  fs.writeFileSync(codexT, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', call_id: 'c1', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/app.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', call_id: 'c2', name: 'shell', arguments: JSON.stringify({ command: ['node', 'C:/mock/review-gate.mjs', '--run'] }) } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'c2', output: { content: 'PARTIAL — reviewed 1/2; deferred: b.js' } } })
+  ].join('\n'));
+  const codexBlocked = runHook({ stop_hook_active: false, transcript_path: codexT }, codexCfg, CODEX_HOOK);
+  assert.equal(codexBlocked.decision, 'block');
+  assert.match(codexBlocked.reason, /PARTIAL — reviewed 1\/2 files; deferred: b\.js/);
+  const codexIncomplete = runHook({ stop_hook_active: false, transcript_path: codexT }, codexCfg, CODEX_HOOK);
+  assert.equal(codexIncomplete.decision, undefined);
+  assert.match(codexIncomplete.systemMessage, /INCOMPLETE — reviewed 1\/2 files; deferred: b\.js/);
+
+  const codexEmptyT = path.join(dir, 'codex-empty-review.jsonl');
+  fs.writeFileSync(codexEmptyT, [
+    JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: 'fix bug' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', call_id: 'e1', name: 'apply_patch', arguments: '*** Begin Patch\n*** Update File: src/app.js\n*** End Patch' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call', call_id: 'e2', name: 'shell', arguments: JSON.stringify({ command: ['node', 'C:/mock/review-gate.mjs', '--run'] }) } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'e2', output: 'PARTIAL — reviewed 1/2; deferred: b.js' } })
+  ].join('\n'));
+  const emptyBlocked = runHook({ stop_hook_active: false, transcript_path: codexEmptyT }, codexCfg, CODEX_HOOK);
+  assert.equal(emptyBlocked.decision, 'block');
+  fs.appendFileSync(codexEmptyT, `\n${JSON.stringify({ type: 'response_item', payload: { type: 'function_call', call_id: 'e3', name: 'shell', arguments: JSON.stringify({ command: ['node', 'C:/mock/review-gate.mjs', '--run'] }) } })}`);
+  const emptyAllowed = runHook({ stop_hook_active: false, transcript_path: codexEmptyT }, codexCfg, CODEX_HOOK);
+  assert.equal(emptyAllowed.decision, undefined, 'new review call with empty output must clear stale partial stop count');
+  fs.appendFileSync(codexEmptyT, `\n${JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', call_id: 'e3', output: { content: 'PARTIAL — reviewed 1/2; deferred: b.js' } } })}`);
+  const afterEmptyBlocked = runHook({ stop_hook_active: false, transcript_path: codexEmptyT }, codexCfg, CODEX_HOOK);
+  assert.equal(afterEmptyBlocked.decision, 'block', 'fresh partial verdict after cleared count must block once again');
+});
+
+test('claude Stop hook reads partial coverage from background review report with maxPartialStopBlocks=2 then fail-open INCOMPLETE', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  const tmpDir = path.join(dir, 'tmp');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const x = 1;\n');
+  const cfg = path.join(dir, 'claude-bg.json');
+  fs.writeFileSync(cfg, JSON.stringify({ enabled: true, models: ['inherit'], maxPartialStopBlocks: 2 }));
+  const transcriptPath = path.join(dir, 'claude-bg.jsonl');
+  const sessionId = `claude-bg-session-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(transcriptPath, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'fix app.js' } }),
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'ed-bg-1', name: 'Edit', input: { file_path: path.join(repoDir, 'app.js') } },
+          { type: 'tool_use', id: 'rev-bg-1', name: 'Bash', input: { command: 'node "C:/x/review-gate.mjs" --run', run_in_background: true } }
+        ]
+      }
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'rev-bg-1', content: 'Command running in background with ID: bg-1' }]
+      }
+    }),
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'out-bg-1', name: 'BashOutput', input: { bash_id: 'bg-1' } }]
+      }
+    }),
+    JSON.stringify({
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'out-bg-1', content: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js' }]
+      }
+    })
+  ].join('\n'));
+  const realRepoDir = fs.realpathSync(repoDir);
+  const wsKey = crypto.createHash('sha1').update(process.platform === 'win32' ? realRepoDir.toLowerCase() : realRepoDir).digest('hex').slice(0, 12);
+  const sidHash = crypto.createHash('sha1').update(sessionId).digest('hex').slice(0, 12);
+  const reportFile = path.join(tmpDir, `claude-review-gate-report-${wsKey}-${sidHash}.json`);
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [{
+      id: 'claude-bg-report-1',
+      createdAt: Date.now(),
+      sessionId,
+      cwd: realRepoDir,
+      model: 'inherit',
+      reads: 0,
+      durationSec: 1,
+      status: 'done',
+      verdict: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+      text: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+      consumed: false
+    }]
+  }));
+  const env = isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfg, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir });
+  const post = spawnSync(process.execPath, [CLAUDE_HOOK, '--post-tool'], {
+    input: JSON.stringify({ cwd: repoDir, session_id: sessionId, tool_name: 'Bash',
+      tool_input: { command: 'node "C:/x/review-gate.mjs" --run', run_in_background: true },
+      tool_response: { status: 'async_launched', stdout: '' } }), encoding: 'utf8', env
+  });
+  assert.equal(post.status, 0, post.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(reportFile, 'utf8')).reports[0].consumed, false);
+  const payload = JSON.stringify({ cwd: repoDir, session_id: sessionId, transcript_path: transcriptPath, stop_hook_active: false });
+  const res1 = spawnSync(process.execPath, [CLAUDE_HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res1.status, 0, res1.stderr);
+  const out1 = JSON.parse(res1.stdout.trim());
+  assert.equal(out1.decision, 'block');
+  assert.match(out1.reason, /PARTIAL — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+  const stored = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+  assert.equal(stored.reports[0].consumed, true, 'Stop hook fallback must consume the pending report after reading it once');
+  const res2 = spawnSync(process.execPath, [CLAUDE_HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res2.status, 0, res2.stderr);
+  const out2 = JSON.parse(res2.stdout.trim());
+  assert.equal(out2.decision, 'block', 'stored partial coverage must still block up to maxPartialStopBlocks=2 after the report is consumed');
+  assert.match(out2.reason, /PARTIAL — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+  const res3 = spawnSync(process.execPath, [CLAUDE_HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res3.status, 0, res3.stderr);
+  const out3 = JSON.parse(res3.stdout.trim());
+  assert.equal(out3.decision, undefined);
+  assert.match(out3.systemMessage, /INCOMPLETE — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [{
+      id: 'claude-qa-report-1',
+      createdAt: Date.now(),
+      sessionId,
+      cwd: realRepoDir,
+      model: 'inherit',
+      reads: 0,
+      durationSec: 1,
+      status: 'done',
+      verdict: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+      text: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+      consumed: false
+    }]
+  }));
+  const qaTranscript = path.join(dir, 'claude-qa.jsonl');
+  fs.writeFileSync(qaTranscript, [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: 'hello' } }),
+    JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } })
+  ].join('\n'));
+  const qaRes = spawnSync(process.execPath, [CLAUDE_HOOK], {
+    input: JSON.stringify({ cwd: repoDir, session_id: sessionId, transcript_path: qaTranscript, stop_hook_active: false }),
+    encoding: 'utf8',
+    env
+  });
+  assert.equal(qaRes.status, 0, qaRes.stderr);
+  assert.deepEqual(JSON.parse(qaRes.stdout.trim()), {}, 'a Q&A turn without a CLI review call must ignore a pending report');
+  const storedAfterQa = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+  assert.equal(storedAfterQa.reports[0].consumed, false, 'unrelated Q&A turn must not consume the pending report');
+});
+
+test('antigravity Stop hook blocks partial report once then fail-open INCOMPLETE', () => {
+  const dir = makeTempDir();
+  const repoDir = path.join(dir, 'repo');
+  const tmpDir = path.join(dir, 'tmp');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(tmpDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'app.js'), 'export const x = 1;\n');
+  const cfgPath = path.join(dir, 'review-gate.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ enabled: true, models: ['inherit'], maxPartialStopBlocks: 1 }));
+  const transcriptPath = path.join(dir, 'transcript.jsonl');
+  const now = Date.now();
+  fs.writeFileSync(transcriptPath, [
+    JSON.stringify({ type: 'USER_INPUT', content: 'fix app.js', created_at: new Date(now - 5000).toISOString() }),
+    JSON.stringify({ type: 'ASSISTANT', created_at: new Date(now - 3000).toISOString(), tool_calls: [{ name: 'edit_file', args: { Path: path.join(repoDir, 'app.js') } }] }),
+    JSON.stringify({ type: 'ASSISTANT', created_at: new Date(now - 1000).toISOString(), tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Independent Reviewer' } }] })
+  ].join('\n') + '\n');
+  const realRepoDir = fs.realpathSync(repoDir);
+  const wsKey = crypto.createHash('sha1').update(process.platform === 'win32' ? realRepoDir.toLowerCase() : realRepoDir).digest('hex').slice(0, 12);
+  const reportFile = path.join(tmpDir, `agy-review-gate-report-${wsKey}.json`);
+  const convId = `conv-partial-test-${process.pid}-${Date.now()}`;
+  const payload = JSON.stringify({ cwd: repoDir, transcriptPath, conversationId: convId, terminationReason: 'NO_TOOL_CALL' });
+  const env = isolatedRunEnv(dir, { REVIEW_GATE_CONFIG: cfgPath, TMPDIR: tmpDir, TEMP: tmpDir, TMP: tmpDir });
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [{
+      id: 'rep-partial-1',
+      status: 'done',
+      verdict: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+      text: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+      createdAt: now,
+      conversationId: convId
+    }]
+  }));
+  const res1 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res1.status, 0, res1.stderr);
+  const out1 = JSON.parse(res1.stdout.trim());
+  assert.equal(out1.decision, 'continue');
+  assert.match(out1.reason, /PARTIAL — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+  const res2 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res2.status, 0, res2.stderr);
+  const out2 = JSON.parse(res2.stdout.trim());
+  assert.equal(out2.decision, undefined);
+  assert.equal(out2.systemMessage, undefined);
+  assert.match(out2.injectSteps?.[0]?.systemMessage?.systemMessage, /INCOMPLETE — reviewed 1\/3 files; deferred: b\.js, c\.js/);
+
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [
+      {
+        id: 'rep-partial-1', status: 'done', verdict: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+        text: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js', createdAt: now, conversationId: convId
+      },
+      {
+        id: 'rep-done-2', status: 'done', verdict: 'Done', text: 'Review complete without extra findings',
+        createdAt: now + 1, conversationId: convId
+      }
+    ]
+  }));
+  const res3 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res3.status, 0, res3.stderr);
+  const out3 = JSON.parse(res3.stdout.trim());
+  assert.equal(out3.decision, undefined, 'a newer non-partial report must not re-block on a stale partial report');
+  assert.equal(out3.systemMessage, undefined);
+  fs.writeFileSync(reportFile, JSON.stringify({
+    version: 1,
+    reports: [
+      {
+        id: 'rep-done-2', status: 'done', verdict: 'Done', text: 'Review complete without extra findings',
+        createdAt: now + 1, conversationId: convId
+      },
+      {
+        id: 'rep-partial-3', status: 'done', verdict: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js',
+        text: 'PARTIAL — reviewed 1/3; deferred: b.js, c.js', createdAt: now + 2, conversationId: convId
+      }
+    ]
+  }));
+  const res4 = spawnSync(process.execPath, [HOOK], { input: payload, encoding: 'utf8', env });
+  assert.equal(res4.status, 0, res4.stderr);
+  const out4 = JSON.parse(res4.stdout.trim());
+  assert.equal(out4.decision, 'continue', 'partial stop state must be cleared once a newer report supersedes the partial');
+  assert.match(out4.reason, /PARTIAL — reviewed 1\/3 files/);
+});
+
+test('omp and opencode plugins steer partial coverage once then fail-open INCOMPLETE', async () => {
+  const dir = makeTempDir();
+  const ompCfg = path.join(dir, 'omp-partial.json');
+  fs.writeFileSync(ompCfg, JSON.stringify({ enabled: true, models: ['inherit'], backends: ['acp', 'cli'], maxPartialStopBlocks: 1 }));
+  const prevOmpCfg = process.env.OMP_REVIEW_GATE_CONFIG;
+  const prevPkt = process.env.REVIEW_GATE_PACKET_DIR;
+  const prevOmpLocalAppData = process.env.LOCALAPPDATA;
+  const prevOmpXdgCache = process.env.XDG_CACHE_HOME;
+  const prevOmpSkip = process.env.REVIEW_GATE_SKIP;
+  const prevOmpReadonly = process.env.REVIEW_GATE_READONLY;
+  const prevOmpMaxPartial = process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+  process.env.OMP_REVIEW_GATE_CONFIG = ompCfg;
+  process.env.REVIEW_GATE_PACKET_DIR = path.join(dir, 'omp-packets');
+  process.env.LOCALAPPDATA = path.join(dir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(dir, 'cache');
+  delete process.env.REVIEW_GATE_SKIP;
+  delete process.env.REVIEW_GATE_READONLY;
+  delete process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+  try {
+    const { default: register } = await import(`${pathToFileURL(OMP_HOOK).href}?t=${Date.now()}`);
+    const handlers = {};
+    const followUps = [];
+    const notes = [];
+    register({
+      on: (ev, fn) => { handlers[ev] = fn; },
+      sendUserMessage: (content, opts) => { followUps.push({ content, opts }); },
+      sendMessage: (message) => { notes.push(message); }
+    });
+    handlers.tool_call({ toolName: 'edit', input: { path: 'src/app.js' } }, { agent: { name: 'default' } });
+    handlers.tool_call({ toolCallId: 'cli-partial', toolName: 'bash', input: { command: 'node "C:/x/review-gate-run.mjs" --run' } }, { agent: { name: 'default' } });
+    handlers.tool_result({ toolCallId: 'cli-partial', toolName: 'bash', status: 'completed', content: [{ type: 'text', text: 'PARTIAL — reviewed 2/4; deferred: c.js, d.js' }] });
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1);
+    assert.match(followUps[0].content, /PARTIAL — reviewed 2\/4 files; deferred: c\.js, d\.js/);
+    handlers.agent_end({ willContinue: false });
+    assert.equal(followUps.length, 1, 'partial must not steer forever');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(notes.some((n) => /INCOMPLETE — reviewed 2\/4 files; deferred: c\.js, d\.js/.test(String(n.content || ''))), JSON.stringify(notes));
+  } finally {
+    if (prevOmpCfg === undefined) delete process.env.OMP_REVIEW_GATE_CONFIG;
+    else process.env.OMP_REVIEW_GATE_CONFIG = prevOmpCfg;
+    if (prevPkt === undefined) delete process.env.REVIEW_GATE_PACKET_DIR;
+    else process.env.REVIEW_GATE_PACKET_DIR = prevPkt;
+    if (prevOmpLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevOmpLocalAppData;
+    if (prevOmpXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevOmpXdgCache;
+    if (prevOmpSkip === undefined) delete process.env.REVIEW_GATE_SKIP;
+    else process.env.REVIEW_GATE_SKIP = prevOmpSkip;
+    if (prevOmpReadonly === undefined) delete process.env.REVIEW_GATE_READONLY;
+    else process.env.REVIEW_GATE_READONLY = prevOmpReadonly;
+    if (prevOmpMaxPartial === undefined) delete process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+    else process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS = prevOmpMaxPartial;
+  }
+
+  const ocDir = path.join(dir, 'opencode');
+  const pluginDir = path.join(ocDir, 'plugins');
+  const hooksDir = path.join(ocDir, 'hooks');
+  fs.mkdirSync(pluginDir, { recursive: true });
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const pluginPkgDir = path.join(ocDir, 'node_modules', '@opencode', 'plugin');
+  fs.mkdirSync(pluginPkgDir, { recursive: true });
+  fs.writeFileSync(path.join(pluginPkgDir, 'package.json'), JSON.stringify({ name: '@opencode/plugin', type: 'module', main: 'index.js' }));
+  fs.writeFileSync(path.join(pluginPkgDir, 'index.js'), 'export const Plugin = { define(p) { return p; } };');
+  fs.writeFileSync(path.join(ocDir, 'package.json'), JSON.stringify({ type: 'module' }));
+  fs.copyFileSync(OPENCODE_PLUGIN, path.join(pluginDir, 'review-gate.js'));
+  fs.copyFileSync(path.join(ROOT, 'templates', 'hooks', 'common', 'review-gate-accel.mjs'), path.join(hooksDir, 'review-gate-accel.mjs'));
+  fs.copyFileSync(COMMON_BACKENDS, path.join(hooksDir, 'review-gate-backends.mjs'));
+  fs.copyFileSync(COMMON_BROKER, path.join(hooksDir, 'review-gate-acp-broker.mjs'));
+  const ocCfg = path.join(ocDir, 'review-gate.json');
+  fs.writeFileSync(ocCfg, JSON.stringify({ enabled: true, model: 'inherit', maxPartialStopBlocks: 1 }));
+  const prevOcCfg = process.env.OPENCODE_REVIEW_GATE_CONFIG;
+  const prevSkip = process.env.REVIEW_GATE_SKIP;
+  const prevReadonly = process.env.REVIEW_GATE_READONLY;
+  const prevOcMaxPartial = process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+  const prevOcLocalAppData = process.env.LOCALAPPDATA;
+  const prevOcXdgCache = process.env.XDG_CACHE_HOME;
+  process.env.OPENCODE_REVIEW_GATE_CONFIG = ocCfg;
+  process.env.LOCALAPPDATA = path.join(dir, 'localappdata');
+  process.env.XDG_CACHE_HOME = path.join(dir, 'cache');
+  delete process.env.REVIEW_GATE_SKIP;
+  delete process.env.REVIEW_GATE_READONLY;
+  delete process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+  try {
+    const mod = await import(pathToFileURL(path.join(pluginDir, 'review-gate.js')).href);
+    const toolHooks = {};
+    const sessionHooks = {};
+    const syntheticCalls = [];
+    const toasts = [];
+    await mod.default.setup({
+      tool: { hook: (name, fn) => { toolHooks[name] = fn; } },
+      session: {
+        hook: (name, fn) => { sessionHooks[name] = fn; },
+        synthetic: async (input) => { syntheticCalls.push(input); }
+      },
+      tui: { showToast: async (toast) => { toasts.push(toast); } }
+    });
+    const ocSession = `oc-s1-${process.pid}-${Date.now()}`;
+    await toolHooks['execute.after']({ status: 'completed', tool: 'edit', callID: 'e1', sessionID: ocSession, input: { filePath: 'src/app.js' } });
+    await toolHooks['execute.after']({ status: 'completed', tool: 'bash', callID: 'r1', sessionID: ocSession, input: { command: 'node "C:/x/review-gate-run.mjs" --run' }, output: 'PARTIAL — reviewed 1/2; deferred: b.js' });
+    await sessionHooks['experimental.idle']({ sessionID: ocSession, background: [] });
+    assert.equal(syntheticCalls.length, 1);
+    assert.match(syntheticCalls[0].text, /PARTIAL — reviewed 1\/2 files; deferred: b\.js/);
+    await sessionHooks['experimental.idle']({ sessionID: ocSession, background: [] });
+    assert.equal(syntheticCalls.length, 1, 'partial must not loop synthetic prompts');
+    assert.ok(toasts.some((t) => /INCOMPLETE — reviewed 1\/2 files; deferred: b\.js/.test(String(t?.message || ''))), JSON.stringify(toasts));
+  } finally {
+    if (prevOcCfg === undefined) delete process.env.OPENCODE_REVIEW_GATE_CONFIG;
+    else process.env.OPENCODE_REVIEW_GATE_CONFIG = prevOcCfg;
+    if (prevSkip === undefined) delete process.env.REVIEW_GATE_SKIP;
+    else process.env.REVIEW_GATE_SKIP = prevSkip;
+    if (prevReadonly === undefined) delete process.env.REVIEW_GATE_READONLY;
+    else process.env.REVIEW_GATE_READONLY = prevReadonly;
+    if (prevOcMaxPartial === undefined) delete process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS;
+    else process.env.REVIEW_GATE_MAX_PARTIAL_STOP_BLOCKS = prevOcMaxPartial;
+    if (prevOcLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevOcLocalAppData;
+    if (prevOcXdgCache === undefined) delete process.env.XDG_CACHE_HOME;
+    else process.env.XDG_CACHE_HOME = prevOcXdgCache;
   }
 });

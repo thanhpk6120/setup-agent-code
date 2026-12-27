@@ -1825,6 +1825,7 @@ function readJobMonitorJobs(workspacePath, sessionScope = null) {
 
     const meta = readJsonSafe(filePath);
     if (!meta || typeof meta !== "object" || !meta.jobId || !meta.cwd) continue;
+    if (/review-gate(?:-run|-acp-broker)?\.(?:mjs|js)\b/i.test(String(meta.command || ""))) continue;
 
     let liveStatus = null;
     if (meta.status === "running") {

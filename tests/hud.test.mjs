@@ -16,6 +16,18 @@ function stripAnsi(str) {
   return String(str).replace(/\x1b\[[0-9;]*m/g, '');
 }
 
+function extractReqSeconds(out) {
+  const m = String(out).match(/req:((?:\d+h)?(?:\d+m)?(?:\d+s)?)/);
+  if (!m || !m[1]) return null;
+  let sec = 0;
+  for (const [, num, unit] of m[1].matchAll(/(\d+)([hms])/g)) {
+    if (unit === 'h') sec += Number(num) * 3600;
+    else if (unit === 'm') sec += Number(num) * 60;
+    else sec += Number(num);
+  }
+  return sec;
+}
+
 function runHud(scriptPath, payload, homeDir, extraEnv = {}) {
   const tmpDir = path.join(homeDir, 'tmp');
   fs.mkdirSync(tmpDir, { recursive: true });
@@ -1373,7 +1385,190 @@ test('claude hud unfreezes req duration during Stop-hook continuation and update
   }
 });
 
-test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refreshInterval config', () => {
+test('claude hud: req timer tracks the current request, resets on each new request, and includes tool/RG waits', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-hud-current-req-'));
+  try {
+    const projDir = path.join(tmpHome, '.claude', 'projects', 'proj-current-req');
+    fs.mkdirSync(projDir, { recursive: true });
+    const payloadFor = (sid, transcriptPath) => ({
+      session_id: sid,
+      transcript_path: transcriptPath,
+      model: { display_name: 'Claude Sonnet 4.5' },
+      workspace: { current_dir: ROOT },
+    });
+    const writeEntries = (file, entries) => fs.writeFileSync(
+      file,
+      entries.map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8',
+    );
+    const appendEntries = (file, entries) => fs.appendFileSync(
+      file,
+      entries.map((e) => JSON.stringify(e)).join('\n') + '\n',
+      'utf8',
+    );
+
+    // 1) A new human request resets the timer; tool/script waits inside the current request keep counting.
+    const sid1 = 'sess-current-req-reset';
+    const t1 = path.join(projDir, `${sid1}.jsonl`);
+    const now1 = Date.now();
+    const iso1 = (offsetMs) => new Date(now1 + offsetMs).toISOString();
+    writeEntries(t1, [
+      { type: 'user', timestamp: iso1(-400_000), message: { role: 'user', content: 'old request' } },
+      { type: 'api-request', timestamp: iso1(-395_000) },
+      { type: 'assistant', timestamp: iso1(-380_000), message: { role: 'assistant', id: 'old-a', stop_reason: 'end_turn', content: [{ type: 'text', text: 'old done' }] } },
+      { type: 'user', timestamp: iso1(-120_000), message: { role: 'user', content: 'new request' } },
+    ]);
+
+    // The new request resets req to 0 and starts from its own prompt (api-request entries are ignored).
+    let out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 118 && extractReqSeconds(out) <= 140, `New request must reset and count live: ${extractReqSeconds(out)} ${out}`);
+
+    appendEntries(t1, [{ type: 'api-request', timestamp: iso1(-119_000) }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 118 && extractReqSeconds(out) <= 140, `api-request must not restart or pause the timer: ${extractReqSeconds(out)} ${out}`);
+
+    // Tool/script gaps count while the current request is still processing.
+    appendEntries(t1, [
+      { type: 'user', timestamp: iso1(-100_000), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] } },
+      { type: 'assistant', timestamp: iso1(-90_000), message: { role: 'assistant', id: 'a1', stop_reason: 'tool_use', content: [{ type: 'tool_use', id: 'tu2', name: 'Read', input: { file_path: 'a' } }] } },
+      { type: 'api-request', timestamp: iso1(-80_000) },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 118 && extractReqSeconds(out) <= 140, `Current request stays active across tool waits: ${extractReqSeconds(out)} ${out}`);
+
+    // Turn end freezes the elapsed duration of the current request (prompt -> end_turn = 50s).
+    appendEntries(t1, [{
+      type: 'assistant',
+      timestamp: iso1(-70_000),
+      message: { role: 'assistant', id: 'a2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] },
+    }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.equal(extractReqSeconds(out), 50, `Current request duration includes tool waits until end_turn: ${extractReqSeconds(out)} ${out}`);
+
+    appendEntries(t1, [{ type: 'system', subtype: 'turn_duration', durationMs: 50_000, timestamp: iso1(-69_000) }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.equal(extractReqSeconds(out), 50, `turn_duration keeps the same current-request duration: ${extractReqSeconds(out)} ${out}`);
+
+    out = runHud(
+      CLAUDE_HUD,
+      { ...payloadFor(sid1, t1), turn_started_at: new Date(now1 - 200_000).toISOString() },
+      tmpHome,
+    );
+    assert.equal(extractReqSeconds(out), 50, `Stale payload turn_started_at must not override the finished turn: ${extractReqSeconds(out)} ${out}`);
+
+    // 1b) The next request resets the timer; >512KB scroll keeps the active start via cache.
+    appendEntries(t1, [
+      { type: 'user', timestamp: iso1(-50_000), message: { role: 'user', content: 'next request' } },
+      { type: 'api-request', timestamp: iso1(-49_000) },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 48 && extractReqSeconds(out) <= 70, `Next request resets req to its own elapsed time: ${extractReqSeconds(out)} ${out}`);
+
+    const fillerLine = JSON.stringify({
+      type: 'system',
+      subtype: 'stop_hook_summary',
+      timestamp: iso1(-48_000),
+      pad: 'x'.repeat(1024),
+    });
+    fs.appendFileSync(t1, `${Array(600).fill(fillerLine).join('\n')}\n`, 'utf8');
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 48 && extractReqSeconds(out) <= 70, `Cached request start survives >512KB scroll: ${extractReqSeconds(out)} ${out}`);
+
+    appendEntries(t1, [{
+      type: 'assistant',
+      timestamp: iso1(-45_000),
+      message: { role: 'assistant', id: 'a3', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] },
+    }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid1, t1), tmpHome);
+    assert.equal(extractReqSeconds(out), 5, `Second request ends at 5s (prompt -50s to end -45s): ${extractReqSeconds(out)} ${out}`);
+
+    // 2) api-request without assistant is finalized by turn_duration and then stays frozen.
+    const sid2 = 'sess-current-req-abort';
+    const t2 = path.join(projDir, `${sid2}.jsonl`);
+    const now2 = Date.now();
+    const iso2 = (offsetMs) => new Date(now2 + offsetMs).toISOString();
+    writeEntries(t2, [
+      { type: 'user', timestamp: iso2(-100_000), message: { role: 'user', content: 'abort turn' } },
+      { type: 'api-request', timestamp: iso2(-95_000) },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid2, t2), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 98 && extractReqSeconds(out) <= 120, `Request counts while in flight: ${extractReqSeconds(out)} ${out}`);
+
+    appendEntries(t2, [{ type: 'system', subtype: 'turn_duration', durationMs: 60_000, timestamp: iso2(-40_000) }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid2, t2), tmpHome);
+    assert.equal(extractReqSeconds(out), 60, `Current request finalized at turn_duration: ${extractReqSeconds(out)} ${out}`);
+    appendEntries(t2, [{ type: 'system', subtype: 'stop_hook_summary', timestamp: iso2(-1_000) }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid2, t2), tmpHome);
+    assert.equal(extractReqSeconds(out), 60, `Finished request stays frozen: ${extractReqSeconds(out)} ${out}`);
+
+    // 3) Interrupt freezes the current-request duration instead of continuing to count.
+    const sid3 = 'sess-current-req-interrupt';
+    const t3 = path.join(projDir, `${sid3}.jsonl`);
+    const now3 = Date.now();
+    const iso3 = (offsetMs) => new Date(now3 + offsetMs).toISOString();
+    writeEntries(t3, [
+      { type: 'user', timestamp: iso3(-80_000), message: { role: 'user', content: 'interrupt me' } },
+      { type: 'api-request', timestamp: iso3(-75_000) },
+      { type: 'user', timestamp: iso3(-50_000), message: { role: 'user', content: '[Request interrupted by user]' } },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid3, t3), tmpHome);
+    assert.equal(extractReqSeconds(out), 30, `Interrupted request freezes at elapsed time: ${extractReqSeconds(out)} ${out}`);
+    out = runHud(CLAUDE_HUD, payloadFor(sid3, t3), tmpHome);
+    assert.equal(extractReqSeconds(out), 30, `Interrupted request stays frozen: ${extractReqSeconds(out)} ${out}`);
+
+    // Late tool_result / assistant entries after interrupt must not unfreeze the timer.
+    appendEntries(t3, [
+      { type: 'user', timestamp: iso3(-45_000), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'late-tu', content: 'done' }] } },
+      { type: 'assistant', timestamp: iso3(-40_000), message: { role: 'assistant', id: 'late-a', stop_reason: 'tool_use', content: [{ type: 'text', text: 'late' }] } },
+      { type: 'assistant', timestamp: iso3(-35_000), message: { role: 'assistant', id: 'late-end', stop_reason: 'end_turn', content: [{ type: 'text', text: 'late end' }] } },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid3, t3), tmpHome);
+    assert.equal(extractReqSeconds(out), 30, `Late entries must not unfreeze an interrupted request: ${extractReqSeconds(out)} ${out}`);
+
+    // 4) Compaction does not reset or freeze the current request.
+    const sid4 = 'sess-current-req-compact';
+    const t4 = path.join(projDir, `${sid4}.jsonl`);
+    const now4 = Date.now();
+    const iso4 = (offsetMs) => new Date(now4 + offsetMs).toISOString();
+    writeEntries(t4, [
+      { type: 'user', timestamp: iso4(-70_000), message: { role: 'user', content: 'compact turn' } },
+      { type: 'api-request', timestamp: iso4(-65_000) },
+      { type: 'assistant', timestamp: iso4(-60_000), message: { role: 'assistant', id: 'c1', stop_reason: 'tool_use', content: [{ type: 'text', text: 'partial' }] } },
+      { type: 'system', subtype: 'compact_boundary', timestamp: iso4(-50_000) },
+      { type: 'user', isCompactSummary: true, timestamp: iso4(-48_000), message: { role: 'user', content: 'compaction summary' } },
+      { type: 'assistant', timestamp: iso4(-40_000), message: { role: 'assistant', id: 'c2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid4, t4), tmpHome);
+    assert.equal(extractReqSeconds(out), 30, `Compaction does not reset or freeze the current request: ${extractReqSeconds(out)} ${out}`);
+
+    // 5) Stop-hook continuation belongs to the same request; its RG wait is included in the final duration.
+    const sid5 = 'sess-current-req-cont';
+    const t5 = path.join(projDir, `${sid5}.jsonl`);
+    const now5 = Date.now();
+    const iso5 = (offsetMs) => new Date(now5 + offsetMs).toISOString();
+    writeEntries(t5, [
+      { type: 'user', timestamp: iso5(-90_000), message: { role: 'user', content: 'implement feature' } },
+      { type: 'api-request', timestamp: iso5(-85_000) },
+      { type: 'assistant', timestamp: iso5(-70_000), message: { role: 'assistant', id: 'm1', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } },
+      { type: 'user', timestamp: iso5(-65_000), message: { role: 'user', content: '[Review Gate] continue' } },
+      { type: 'api-request', timestamp: iso5(-60_000) },
+    ]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid5, t5), tmpHome);
+    assert.ok(extractReqSeconds(out) >= 88 && extractReqSeconds(out) <= 110, `Continuation resumes the current request from its original start: ${extractReqSeconds(out)} ${out}`);
+
+    appendEntries(t5, [{
+      type: 'assistant',
+      timestamp: iso5(-50_000),
+      message: { role: 'assistant', id: 'm2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'fixed' }] },
+    }]);
+    out = runHud(CLAUDE_HUD, payloadFor(sid5, t5), tmpHome);
+    assert.equal(extractReqSeconds(out), 40, `Final duration includes the RG wait (-70s -> -65s): ${extractReqSeconds(out)} ${out}`);
+  } finally {
+    U.trash(tmpHome);
+  }
+});
+
+test('hud account/email/host display, 3-line/2-line/compact layouts, and 1s refreshInterval config', () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hud-account-host-'));
   try {
     const agyDir = path.join(tmpHome, '.gemini', 'antigravity-cli');
@@ -1542,11 +1737,11 @@ test('hud account/email/host display, 3-line/2-line/compact layouts, and 5s refr
     assert.match(claudeTwoLine.split('\n')[0], /RG:opus-4-6/);
     assert.doesNotMatch(claudeTwoLine, /thanh@company\.com|192\.168\.1\.68/);
 
-    // 3) Claude settings template configures 5s auto-refreshInterval; OMP & Codex templates configure unified statusLine
+    // 3) Claude settings template configures 1s auto-refreshInterval (per-second HUD timer); OMP & Codex templates configure unified statusLine
     const claudeSettingsTpl = JSON.parse(
       fs.readFileSync(path.join(ROOT, 'templates', 'claude', 'settings.json'), 'utf8'),
     );
-    assert.equal(claudeSettingsTpl?.statusLine?.refreshInterval, 5);
+    assert.equal(claudeSettingsTpl?.statusLine?.refreshInterval, 1);
 
     const ompConfigTpl = fs.readFileSync(path.join(ROOT, 'templates', 'omp', 'config.yml'), 'utf8');
     assert.match(ompConfigTpl, /statusLine:\s*\r?\n\s*preset:\s*custom/);
@@ -1804,6 +1999,34 @@ test('antigravity & claude hud: display active and recently finished job-monitor
       assert.match(outNoSession, /● IDLE/);
       assert.doesNotMatch(outNoSession, /jobs:/);
       assert.doesNotMatch(outNoSession, /job-run1-abc123/);
+    }
+
+    // Review Gate has its own HUD badge; its process-tool job line must not duplicate it.
+    const jobsDirReviewGate = path.join(tmpHome, 'jobs-review-gate');
+    fs.mkdirSync(jobsDirReviewGate, { recursive: true });
+    fs.writeFileSync(
+      path.join(jobsDirReviewGate, 'job-rg0001-abc123.meta.json'),
+      JSON.stringify({
+        jobId: 'job-rg0001-abc123',
+        sessionId: 'sess-job-1',
+        pid: process.pid,
+        command: 'node review-gate.mjs --run --packet .review-gate-final/packet.json',
+        cwd: wsDir,
+        status: 'running',
+        exitCode: null,
+        startedAt: now - 10_000,
+        finishedAt: null,
+      }),
+    );
+    for (const hudScript of [AGY_HUD, CLAUDE_HUD]) {
+      const outReviewGateJob = runHud(
+        hudScript,
+        payloadFor(hudScript, 'sess-job-1'),
+        tmpHome,
+        { JOB_MONITOR_DIR: jobsDirReviewGate },
+      );
+      assert.doesNotMatch(outReviewGateJob, /job-rg0001-abc123/);
+      assert.doesNotMatch(outReviewGateJob, /jobs:/);
     }
 
     // Once no running job remains (only finished jobs), idle state returns to ● IDLE while still showing finished job

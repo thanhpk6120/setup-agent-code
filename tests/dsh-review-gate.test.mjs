@@ -53,8 +53,9 @@ function withEnv(overrides, fn) {
 
 function makeHarness(repoDir, runBackendChain) {
   const handlers = new Map();
+  const logs = [];
   const ctx = {
-    logger: { info() {}, warn() {} },
+    logger: { info(m) { logs.push(String(m)); }, warn(m) { logs.push(String(m)); } },
     get(name) {
       if (name === 'workingDirectory') return { get: () => repoDir };
       return undefined;
@@ -68,7 +69,7 @@ function makeHarness(repoDir, runBackendChain) {
   const emit = async (event, ...args) => {
     for (const handler of handlers.get(event) || []) await handler(...args);
   };
-  return { ctx, emit, handlers };
+  return { ctx, emit, handlers, logs };
 }
 
 function makeAgent(id = 'session-1') {
@@ -312,6 +313,79 @@ test('dsh review-gate tries all models per backend and only falls back backend o
   assert.equal(backendThenModels.steered.length, 0);
 });
 
+test('dsh review-gate reserves fallback budget for the next runnable backend with a single model', async () => {
+  const repo = makeRepo();
+  const configPath = writeConfig(repo, {
+    enabled: true,
+    models: ['dsh:model-a'],
+    maxAttempts: 2,
+    timeoutSec: 30,
+    backends: ['acp', 'orca'],
+    allowUnenforcedOrca: true
+  });
+  const timeouts = [];
+  const harness = makeHarness(repo, async (opts) => {
+    const backend = Array.isArray(opts.config?.backends) ? opts.config.backends[0] : 'acp';
+    timeouts.push({ backend, timeoutMs: opts.timeoutMs });
+    if (backend === 'acp') return { handled: false, attempts: [{ backend: 'acp', ok: false, reason: 'No ACP binary found for agent "dsh"' }] };
+    return { handled: true, backend: 'orca', text: 'OK — no issues' };
+  });
+  const { agent, steered } = makeAgent('dsh-backend-reserve');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'dsh-backend-reserve-cooldown.json'),
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit app');
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 12;\n');
+    await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.deepEqual(timeouts.map((t) => t.backend), ['acp', 'orca']);
+  assert.ok(timeouts[0].timeoutMs < 30_000, `first backend attempt must reserve next-backend budget, got ${timeouts[0].timeoutMs}`);
+  assert.ok(timeouts[1].timeoutMs > timeouts[0].timeoutMs, 'fallback backend attempt gets the reserved remaining budget');
+  assert.equal(steered.length, 0);
+});
+
+test('dsh review-gate does not reserve fallback budget for an unrunnable orca backend', async () => {
+  const repo = makeRepo();
+  const configPath = writeConfig(repo, {
+    enabled: true,
+    models: ['dsh:model-a'],
+    maxAttempts: 2,
+    timeoutSec: 30,
+    backends: ['acp', 'orca']
+  });
+  const timeouts = [];
+  const harness = makeHarness(repo, async (opts) => {
+    const backend = Array.isArray(opts.config?.backends) ? opts.config.backends[0] : 'acp';
+    timeouts.push({ backend, timeoutMs: opts.timeoutMs });
+    return { handled: false, attempts: [{ backend, ok: false, reason: 'offline' }] };
+  });
+  const { agent } = makeAgent('dsh-orca-gate');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'dsh-orca-gate-cooldown.json'),
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit app');
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 15;\n');
+    await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.ok(timeouts.length >= 1);
+  assert.equal(timeouts[0].backend, 'acp');
+  assert.ok(timeouts[0].timeoutMs > 25_000, `disabled orca fallback must not reserve budget, got ${timeouts[0].timeoutMs}`);
+});
+
 test('dsh review-gate plugin fail-opens when reviewer is unavailable', async () => {
   const repo = makeRepo();
   const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 2, timeoutSec: 30 });
@@ -331,5 +405,457 @@ test('dsh review-gate plugin fail-opens when reviewer is unavailable', async () 
     await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
     await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
     assert.equal(steered.length, 0, 'reviewer failure does not trap the turn');
+  });
+});
+
+test('dsh review-gate adaptive partial scope downgrades OK to PARTIAL and steers with deferred files', async () => {
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, 'core'), { recursive: true });
+  for (let i = 1; i <= 3; i++) fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), 'base\n');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'base files']);
+  const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 3, timeoutSec: 30, backends: ['acp'] });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues\n- extra note: inspect edge case' };
+  });
+  const { agent, steered } = makeAgent('session-partial');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown.json'),
+    REVIEW_GATE_SHARD_MAX_CHARS: '8000',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit core files');
+    for (let i = 1; i <= 3; i++) {
+      fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), `base\n${'x'.repeat(9000)}\n`);
+      await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: `core/f${i}.txt` } }, { isError: false });
+    }
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 1, 'reviewer runs once');
+    assert.match(calls[0].prompt, /COVERAGE \/ PARTIAL SCOPE/);
+    assert.equal(steered.length, 1, 'partial coverage must not be treated as OK / must steer');
+    assert.match(steered[0].content[0].text, /PARTIAL — reviewed 0\/3; deferred: core\/f\d\.txt/);
+    assert.match(steered[0].content[0].text, /extra note: inspect edge case/, 'partial-only steer must preserve unlabeled reviewer notes');
+
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 2, 'partial coverage is re-reviewed within maxAttempts');
+    assert.equal(steered.length, 2, 'partial coverage without findings steers again while attempts remain');
+    assert.match(steered[1].content[0].text, /PARTIAL — reviewed/);
+    assert.doesNotMatch(steered[1].content[0].text, /INCOMPLETE/);
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 3, 'maxAttempts 3 allows three shard review rounds');
+    assert.equal(steered.length, 3, 'INCOMPLETE must be surfaced to the agent instead of only logged');
+    assert.match(steered[2].content[0].text, /INCOMPLETE — reviewed \d+\/3 files; deferred:/);
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(steered.length, 3, 'INCOMPLETE notice must be sent only once before allowing stop');
+    assert.equal(calls.length, 3, 'fail-open INCOMPLETE must not start another review round');
+    const deferredLine = (steered[0].content[0].text.match(/deferred: ([^\n]+)/) || [])[1] || '';
+    const deferredFiles = deferredLine.split(',').map((s) => s.trim()).filter(Boolean);
+    assert.ok(deferredFiles.some((f) => calls[1].prompt.includes(f)), `round 2 must cover a deferred file from ${deferredLine}`);
+    assert.ok(harness.logs.some((line) => /INCOMPLETE — reviewed \d+\/3 files; deferred:/.test(line)), harness.logs.join('\n'));
+  });
+});
+
+test('dsh review-gate honors explicit maxPartialStopBlocks=0 by failing open INCOMPLETE immediately', async () => {
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, 'core'), { recursive: true });
+  for (let i = 1; i <= 3; i++) fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), 'base\n');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'base files']);
+  const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 3, timeoutSec: 30, backends: ['acp'], maxPartialStopBlocks: 0 });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent, steered } = makeAgent('session-partial-zero');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-zero.json'),
+    REVIEW_GATE_SHARD_MAX_CHARS: '8000',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit core files');
+    for (let i = 1; i <= 3; i++) {
+      fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), `base\n${'x'.repeat(9000)}\n`);
+      await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: `core/f${i}.txt` } }, { isError: false });
+    }
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.equal(calls.length, 1, 'explicit 0 must not steer a partial review round');
+  assert.equal(steered.length, 1, 'INCOMPLETE notice is surfaced once');
+  assert.match(steered[0].content[0].text, /INCOMPLETE — reviewed \d+\/3 files; deferred:/);
+});
+
+test('dsh review-gate adaptive coverage weights per-file diff lengths and prioritizes deferred files', async () => {
+  const repo = makeRepo();
+  for (const rel of ['src/huge.txt', 'src/small1.txt', 'src/small2.txt']) {
+    fs.writeFileSync(path.join(repo, rel), 'base\n');
+  }
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'base files']);
+  const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 2, timeoutSec: 30, backends: ['acp'] });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent, steered } = makeAgent('session-weighted');
+  const edits = [
+    ['src/huge.txt', `HUGE_DIFF_MARKER\n${'x'.repeat(12_000)}\n`],
+    ['src/small1.txt', 'SMALL_ONE\n'],
+    ['src/small2.txt', 'SMALL_TWO\n']
+  ];
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown.json'),
+    REVIEW_GATE_SHARD_MAX_CHARS: '8000',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit files');
+    for (const [rel, content] of edits) {
+      fs.writeFileSync(path.join(repo, rel), content);
+      await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: rel } }, { isError: false });
+    }
+    const files = edits.map(([rel]) => path.join(repo, rel));
+    const changes = __testing.buildChanges({ cwd: repo, gitRoot: repo, files });
+    const weights = __testing.computeFileWeightsFromChangesText(
+      changes.rawText,
+      ['src/huge.txt', 'src/small1.txt', 'src/small2.txt']
+    );
+    assert.ok(weights['src/huge.txt'] > weights['src/small1.txt'] * 10, `huge diff must outweigh small files: ${JSON.stringify(weights)}`);
+    assert.ok(weights['src/huge.txt'] > weights['src/small2.txt'] * 10, `huge diff must outweigh small files: ${JSON.stringify(weights)}`);
+
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 1, 'reviewer runs once');
+    assert.equal(steered.length, 1, 'partial coverage steers');
+    assert.match(steered[0].content[0].text, /PARTIAL — reviewed 0\/3; deferred: src\/huge\.txt, src\/small1\.txt, src\/small2\.txt/);
+    assert.ok(calls[0].prompt.includes('HUGE_DIFF_MARKER'), 'huge-diff file is reviewed first');
+    assert.ok((calls[0].prompt.match(/x/g) || []).length < 10_500, 'huge diff is split/restricted to the shard budget instead of inlined whole');
+    assert.ok(!calls[0].prompt.includes('SMALL_ONE'), 'small files are deferred behind the huge diff');
+    assert.ok(!calls[0].prompt.includes('SMALL_TWO'), 'small files are deferred behind the huge diff');
+
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 2, 'deferred files are reviewed in the next round');
+    assert.equal(steered.length, 2, 'INCOMPLETE is surfaced once for remaining deferred files');
+    assert.match(steered[1].content[0].text, /INCOMPLETE — reviewed 2\/3 files; deferred: src\/huge\.txt/);
+    assert.ok(calls[1].prompt.includes('SMALL_ONE'), 'deferred small file is prioritized in round 2');
+    assert.ok(calls[1].prompt.includes('SMALL_TWO'), 'deferred small file is prioritized in round 2');
+    assert.match(calls[1].prompt, /deferred: src\/huge\.txt/, 'huge file becomes deferred once small files are prioritized');
+    assert.ok(harness.logs.some((line) => /INCOMPLETE — reviewed 2\/3 files; deferred: src\/huge\.txt/.test(line)), harness.logs.join('\n'));
+  });
+});
+
+test('dsh review-gate runReview forwards budget, stall, and TTFT settings with fallback reserve', async () => {
+  const repo = makeRepo();
+  const configPath = writeConfig(repo, {
+    enabled: true,
+    models: ['dsh:model-a', 'dsh:model-b'],
+    maxAttempts: 2,
+    timeoutSec: 30,
+    backends: ['acp']
+  });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    if (calls.length === 1) {
+      return { handled: false, attempts: [{ backend: 'acp', ok: false, reason: 'model quota exceeded' }] };
+    }
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent } = makeAgent('session-budget-opts');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-budget-opts.json'),
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit app');
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 11;\n');
+    await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.equal(calls.length, 2, 'both candidate models are attempted');
+  assert.equal(calls[0].runner, 'dsh');
+  assert.ok(calls[0].timeoutMs > 0 && calls[0].timeoutMs < 30_000, `first attempt must reserve fallback budget: ${calls[0].timeoutMs}`);
+  assert.ok(calls[0].stallTimeoutMs > 0, 'stall timeout is forwarded');
+  assert.ok(calls[0].ttftTimeoutMs > 0, 'TTFT timeout is forwarded');
+  assert.ok(calls[1].timeoutMs > 0 && calls[1].timeoutMs <= 30_000, `fallback attempt stays within total budget: ${calls[1].timeoutMs}`);
+});
+
+test('dsh review-gate stops starting attempts after overall timeout budget is exhausted', async () => {
+  const repo = makeRepo();
+  const configPath = writeConfig(repo, {
+    enabled: true,
+    models: ['dsh:model-a', 'dsh:model-b'],
+    maxAttempts: 2,
+    timeoutSec: 30,
+    backends: ['acp']
+  });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    return { handled: false, attempts: [{ backend: 'acp', ok: false, reason: 'slow model failure' }] };
+  });
+  const { agent, steered } = makeAgent('session-budget-deadline');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-budget-deadline.json'),
+    REVIEW_GATE_TIMEOUT_MS: '1500',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit app');
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 12;\n');
+    await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.equal(calls.length, 1, 'no second attempt is started once the overall deadline is exhausted');
+  assert.equal(steered.length, 0, 'budget exhaustion fail-opens without trapping the turn');
+  assert.ok(harness.logs.some((line) => /timeout budget exhausted|reviewer unavailable/.test(line)), harness.logs.join('\n'));
+});
+
+test('dsh review-gate advances to the next split part of a single oversized file', async () => {
+  const repo = makeRepo();
+  fs.writeFileSync(path.join(repo, 'src', 'huge.mjs'), 'base\n');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'base huge']);
+  const configDir = fs.mkdtempSync(path.join(TMP_ROOT, 'cfg-'));
+  const configPath = writeConfig(configDir, { enabled: true, models: ['dsh:inherit'], maxAttempts: 3, timeoutSec: 30, shardAttemptTimeoutSec: 20, backends: ['acp'] });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent, steered } = makeAgent('session-split-part');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-split-part.json'),
+    REVIEW_GATE_SHARD_MAX_CHARS: '8000',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit huge file');
+    fs.writeFileSync(path.join(repo, 'src', 'huge.mjs'), `HUGE_DIFF_MARKER\n${'x'.repeat(12_000)}\n`);
+    await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: 'src/huge.mjs' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].timeoutMs <= 20_000, `shardAttemptTimeoutSec must cap shard attempts, got ${calls[0].timeoutMs}`);
+    assert.ok(calls[0].prompt.includes('HUGE_DIFF_MARKER'), 'round 1 reviews the first part');
+    assert.equal(steered.length, 1, 'partial part coverage steers once');
+
+    await harness.emit('tools/result', { agent, name: 'bash', arguments: { command: 'git diff' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 2, 'round 2 reviews the remaining part');
+    assert.notEqual(calls[1].prompt, calls[0].prompt, 'next part must have different content');
+    assert.ok(!calls[1].prompt.includes('HUGE_DIFF_MARKER'), 'round 2 skips the already reviewed first part');
+    assert.equal(steered.length, 1, 'complete coverage accepts OK');
+  });
+});
+
+test('dsh legacy timeoutSec 300 template value migrates to the 30-minute budget', async () => {
+  const repo = makeRepo();
+  const configPath = writeConfig(repo, {
+    enabled: true,
+    models: ['dsh:inherit'],
+    maxAttempts: 2,
+    timeoutSec: 300,
+    backends: ['acp']
+  });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent } = makeAgent('session-legacy-timeout');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-legacy-timeout.json'),
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit app');
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 13;\n');
+    await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].timeoutMs > 300_000, `legacy 300s config must use the 30m budget, got ${calls[0].timeoutMs}`);
+  assert.ok(calls[0].timeoutMs <= 1_800_000);
+});
+
+test('dsh explicit timeoutSec 300 alongside new budget keys is not migrated', async () => {
+  const repo = makeRepo();
+  const configPath = writeConfig(repo, {
+    enabled: true,
+    models: ['dsh:inherit'],
+    maxAttempts: 2,
+    timeoutSec: 300,
+    progressStallSec: 120,
+    backends: ['acp']
+  });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent } = makeAgent('session-explicit-300');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-explicit-300.json'),
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit app');
+    fs.writeFileSync(path.join(repo, 'src', 'app.js'), 'export const value = 14;\n');
+    await harness.emit('tools/result', { agent, name: 'write', arguments: { file_path: 'src/app.js' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+  });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].timeoutMs <= 300_000, `explicit 300s config must stay 300s, got ${calls[0].timeoutMs}`);
+});
+
+test('dsh partial rounds with concrete findings do not consume the partial stop allowance', async () => {
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, 'core'), { recursive: true });
+  for (let i = 1; i <= 3; i++) fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), 'base\n');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'base core']);
+  const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 3, timeoutSec: 30, backends: ['acp'] });
+  let callNo = 0;
+  const harness = makeHarness(repo, async () => {
+    callNo += 1;
+    if (callNo === 1) {
+      return { handled: true, backend: 'acp', text: '[Medium] fix the reported bug\nPARTIAL — reviewed 0/3; deferred: core/f2.txt, core/f3.txt' };
+    }
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent, steered } = makeAgent('session-partial-findings');
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, 'cooldown-partial-findings.json'),
+    REVIEW_GATE_SHARD_MAX_CHARS: '8000',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit core files');
+    for (let i = 1; i <= 3; i++) {
+      fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), `base\n${'y'.repeat(9000)}\n`);
+      await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: `core/f${i}.txt` } }, { isError: false });
+    }
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(steered.length, 1, 'findings steer in round 1');
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(steered.length, 2, 'partial coverage without findings still consumes the extension steer');
+  });
+});
+
+async function runPartialShardCase(tag, afterInitialRound) {
+  const repo = makeRepo();
+  fs.mkdirSync(path.join(repo, 'core'), { recursive: true });
+  for (let i = 1; i <= 3; i++) fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), 'base\n');
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'base core']);
+  const configPath = writeConfig(repo, { enabled: true, models: ['dsh:inherit'], maxAttempts: 5, timeoutSec: 30, backends: ['acp'] });
+  const calls = [];
+  const harness = makeHarness(repo, async (opts) => {
+    calls.push(opts);
+    return { handled: true, backend: 'acp', text: 'OK — no issues' };
+  });
+  const { agent, steered } = makeAgent(`session-${tag}`);
+  const markers = [1, 2, 3].map((i) => `MARKER_F${i}`);
+  await withEnv({
+    REVIEW_GATE_CONFIG: configPath,
+    REVIEW_GATE_PROMPT_FILE: path.join(repo, 'missing-prompt.md'),
+    REVIEW_GATE_COOLDOWN_FILE: path.join(repo, `cooldown-${tag}.json`),
+    REVIEW_GATE_SHARD_MAX_CHARS: '8000',
+    REVIEW_GATE_WORKER: undefined,
+    REVIEW_GATE_SKIP: undefined,
+    REVIEW_GATE_READONLY: undefined,
+    REVIEW_GATE_TIMEOUT_MS: undefined
+  }, async () => {
+    await startTurn(harness, agent, 1, 'edit core files');
+    for (let i = 1; i <= 3; i++) {
+      fs.writeFileSync(path.join(repo, 'core', `f${i}.txt`), `MARKER_F${i}\n${'x'.repeat(9000)}\n`);
+      await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: `core/f${i}.txt` } }, { isError: false });
+    }
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 1, 'initial partial shard review runs');
+    assert.equal(steered.length, 1, 'initial partial shard review steers');
+    const reviewedIndex = markers.findIndex((m) => calls[0].prompt.includes(m));
+    assert.ok(reviewedIndex >= 0, `round 1 must review one of ${markers.join(', ')}`);
+    await afterInitialRound({
+      repo, calls, harness, agent, markers, reviewedIndex,
+      rel: `core/f${reviewedIndex + 1}.txt`, marker: markers[reviewedIndex]
+    });
+  });
+}
+
+test('dsh errored edit invalidates reviewed partial coverage so the file is reviewed again', async () => {
+  await runPartialShardCase('err-edit', async ({ repo, calls, harness, agent, reviewedIndex, rel, marker }) => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fs.writeFileSync(path.join(repo, rel), `${marker}\nREVIEWED_AGAIN_MARKER\n${'z'.repeat(8978)}\n`);
+    await harness.emit('tools/result', { agent, name: 'edit', arguments: { file_path: rel } }, { isError: true });
+    for (let i = 0; i < 3; i += 1) {
+      await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    }
+    assert.ok(calls.slice(1).length > 0, 'next rounds run after errored edit');
+    assert.ok(calls.slice(1).some((c) => c.prompt.includes('REVIEWED_AGAIN_MARKER')), `errored edit on ${rel} (file ${reviewedIndex + 1}) must require re-review`);
+  });
+});
+
+test('dsh shell result with isError still invalidates reviewed coverage when file fingerprint changes', async () => {
+  await runPartialShardCase('err-shell', async ({ repo, calls, harness, agent, reviewedIndex, rel, marker }) => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    fs.writeFileSync(path.join(repo, rel), `${marker}\nSHELL_ERROR_CHANGE\n${'z'.repeat(8980)}\n`);
+    await harness.emit('tools/result', { agent, name: 'bash', arguments: { command: 'node -e "process.exit(1)"' } }, { isError: true });
+    for (let i = 0; i < 3; i += 1) {
+      await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    }
+    assert.ok(calls.slice(1).length > 0, 'next rounds run after errored shell');
+    assert.ok(calls.slice(1).some((c) => c.prompt.includes('SHELL_ERROR_CHANGE')), `errored shell changing ${rel} (file ${reviewedIndex + 1}) must require re-review`);
+  });
+});
+
+test('dsh shell result without file changes keeps reviewed partial coverage and reviews the next shard', async () => {
+  await runPartialShardCase('clean-shell', async ({ calls, harness, agent, markers, reviewedIndex }) => {
+    await harness.emit('tools/result', { agent, name: 'bash', arguments: { command: 'git diff' } }, { isError: false });
+    await harness.emit('agent/turn-stopping', { agent, turn: 1, signal: new AbortController().signal });
+    assert.equal(calls.length, 2, 'next shard review runs after no-op shell');
+    assert.ok(!calls[1].prompt.includes(markers[reviewedIndex]), 'already reviewed shard must not be reviewed again after a no-op shell');
+    assert.ok(markers.some((m, idx) => idx !== reviewedIndex && calls[1].prompt.includes(m)), 'round 2 must still review a deferred shard');
   });
 });

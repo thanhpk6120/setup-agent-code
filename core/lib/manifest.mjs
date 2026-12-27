@@ -46,6 +46,12 @@ export function validateManifests(m) {
     if (!Array.isArray(agent.binary?.installGuidance) || agent.binary.installGuidance.length === 0) {
       errors.push(`${agent.id}: binary can installGuidance (huong dan khi cai that bai)`);
     }
+    if (agent.acpAdapter) {
+      if (!agent.acpAdapter.command) errors.push(`${agent.id}: acpAdapter thieu command`);
+      if (!Array.isArray(agent.acpAdapter.installGuidance) || agent.acpAdapter.installGuidance.length === 0) {
+        errors.push(`${agent.id}: acpAdapter can installGuidance (huong dan khi cai that bai)`);
+      }
+    }
     if (!agent.dir?.win || !agent.dir?.unix) errors.push(`${agent.id}: dir phai co win+unix`);
     for (const file of agent.instructionFiles || []) {
       if (!file.dest) errors.push(`${agent.id}: instructionFile thieu dest`);

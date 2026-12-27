@@ -13,7 +13,7 @@ function setup({ mode = 'doctor', configured = [], selected = [], servers = [], 
   const ctx = { mode, selectedMcp: new Set(selected), blockedMcp: new Set(), opts: { 'skip-install': true }, manifests: { mcp: { servers } } };
   const V = {
     result: (check, status, detail) => ({ check, status, detail }),
-    verifyFiles: () => [], verifyBinary: () => [], verifyConfigEntries: () => [],
+    verifyFiles: () => [], verifyBinary: () => [], verifyAcpAdapter: () => [], verifyConfigEntries: () => [],
     formatTable: () => '', summarize: () => ({ PASS: 0, WARN: 0, FAIL: 0, SKIP: 0 })
   };
   const context = vm.createContext({

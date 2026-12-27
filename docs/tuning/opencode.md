@@ -5,7 +5,7 @@
 - **Global config:** `~/.config/opencode/opencode.json` (hoặc `opencode.jsonc`)
 - **Project-level config:** `.opencode/opencode.json` (override rule, plugin, model riêng cho dự án)
 - **Instructions:** `~/.config/opencode/AGENTS.md`
-- **Plugins / Hooks:** `~/.config/opencode/plugins/*.js`
+- **Plugins / Hooks:** `~/.config/opencode/plugins/*.js` (server plugins) và plugin directory `~/.config/opencode/plugins/<name>/` — `tui.tsx` cho TUI plugin (vd `plugins/hud-activity/tui.tsx` + `live-core.mjs` hiển thị RG live trên `session.composer.top`)
 - **Agents & Skills:** `~/.config/opencode/agents/advisor-readonly.md`, `~/.config/opencode/skills/`
 - **MCP config:** Khai báo trong mục `mcp` của `opencode.json`.
 
@@ -22,7 +22,7 @@
 **Điểm mạnh đã có:**
 - Khai báo đầy đủ `providers.custom` (`@opencode/ai/providers/openai-compatible`) với giới hạn `context`/`output` chính xác cho các model (`claude-sonnet-5`, `claude-opus-5`, `claude-fable-5`, `claude-haiku-4-5`, `deepseek-v4-pro`, `deepseek-flash`).
 - Rule `permissions` chặn lệnh xóa cứng (`rm *`, `rmdir *`, `del *`, `Remove-Item *`, `unlink *`, `shred *`...).
-- Bộ plugin/hook đầy đủ: `no-hard-delete.js`, `check-in-guard.js`, `review-gate.js`, `workspace-snapshot.js`, `memorix-gate.js`.
+- Bộ plugin/hook đầy đủ: `no-hard-delete.js`, `check-in-guard.js`, `review-gate.js`, `workspace-snapshot.js`, `memorix-gate.js`, và TUI plugin `hud-activity/tui.tsx` (+ `live-core.mjs`) hiển thị trạng thái Review Gate live với timer từng giây.
 - Lưu ý trong `manifest/agents.json`: có `stripKeys: ["plugin", "permission"]` khi sync.
 
 **Trước khi tinh chỉnh (đã bổ sung):**

@@ -30,6 +30,12 @@ curl -fsSL https://raw.githubusercontent.com/thanhpk6120/setup-agent-code/main/i
 
 > Yêu cầu: **Node.js >= 22.18.0** (launcher sẽ thử cài nếu thiếu). Các MCP server dùng Node/uv nên đây cũng là yêu cầu runtime của agent.
 
+### Cập nhật máy đã cài / setup máy khác
+
+- Pull code mới nhất rồi chạy lại installer với cùng `-Target`/`--target` và MCP đã chọn. Ví dụ tương tác: `./install.sh --target all` (PowerShell: `.\install.ps1 -Target all`); hoặc non-interactive phải truyền rõ MCP, vd `./install.sh --target all --mcp all --yes` (`.\install.ps1 -Target all -Mcp all -Yes`). Nếu agent/MCP/deps đã cài đủ, thêm `--skip-install` (`-SkipInstall`) để chỉ đồng bộ config + hooks/plugins/HUD. Lưu ý: `--yes`/`-Yes` không đọc lại lựa chọn MCP cũ mà dùng bộ mặc định, nên thiếu `--mcp`/`--memorix` có thể gỡ việc chọn MCP không mặc định trước đó. Installer merge config theo cơ chế giữ giá trị user, không cần sửa tay `review-gate.json`/`settings.json`.
+- Khởi động lại agent/DSH sau khi cập nhật; nếu còn ACP broker cũ đang chạy nền, restart agent hoặc chờ broker hết idle (20–60 phút) để dọn tiến trình cũ. Broker quá cũ thiếu capability (protocol <8 hoặc thiếu `progressTrackerConfig`) được `ensureBroker()` tự nhận diện và thay bằng broker mới.
+- Kiểm tra lại bằng `./install.sh --target all --doctor --json` (Windows: `.\install.ps1 -Target all -Doctor -Json`). Agent chưa cài (`goose`, `roo-code`) sẽ báo thiếu file/binary cho tới khi cài chúng. Chi tiết Review Gate/HUD: [docs/review-gate.md](docs/review-gate.md).
+
 ---
 
 ## 2. Kiến Trúc
@@ -238,7 +244,7 @@ Chạy lại sau khi gián đoạn: installer hỏi **một lần** có dùng l�
 
 ```bash
 node scripts/validate.mjs          # kiểm tra manifest
-node --test tests/engine.test.mjs  # 20 unit + integration tests
+npm test                           # toàn bộ test suite
 node core/engine.mjs --target all --dry-run --json   # xem kế hoạch chạy
 ```
 
