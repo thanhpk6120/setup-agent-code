@@ -190,6 +190,87 @@ export function getRoles(config) {
   return config?.roles || config?.roleWorkers || {};
 }
 
+const AGENT_ALIASES = Object.freeze({
+  agy: 'antigravity',
+  'antigravity-cli': 'antigravity',
+  'claude-code': 'claude',
+  'codex-cli': 'codex'
+});
+
+export function agentFamily(raw) {
+  const lower = String(raw || '').trim().toLowerCase();
+  return AGENT_ALIASES[lower] || lower;
+}
+
+export function resolveAgentKey(config, raw) {
+  const name = String(raw || '').trim();
+  if (!name) return '';
+  if (config?.agents?.[name]) return name;
+  const lower = name.toLowerCase();
+  if (config?.agents?.[lower]) return lower;
+  const family = agentFamily(lower);
+  if (config?.agents?.[family]) return family;
+  const keys = Object.keys(config?.agents || {});
+  const match = keys.find((key) => key.toLowerCase() === family || agentFamily(key) === family);
+  if (match) return match;
+  return name;
+}
+
+export function resolveAgentMode(agentKey, agentCfg = {}, { readonly = false, workerAgent = '' } = {}) {
+  const explicit = agentCfg?.mode || agentCfg?.sessionMode;
+  const family = agentFamily(agentKey);
+  if (family === 'codex') return readonly ? 'read-only' : (explicit || 'workspace-write');
+  if (family === 'opencode') {
+    if (readonly) return workerAgent || 'orchestrator-researcher';
+    return explicit || workerAgent || 'build';
+  }
+  if (explicit) return String(explicit);
+  return agentCfg?.trustedAuto === true ? 'acceptEdits' : 'default';
+}
+
+function replaceFlagValue(args, flag, value) {
+  const next = [...args];
+  let found = false;
+  for (let i = 0; i < next.length; i += 1) {
+    if (next[i] === flag) {
+      if (i + 1 < next.length) next[i + 1] = value;
+      else next.push(value);
+      found = true;
+    } else if (typeof next[i] === 'string' && next[i].startsWith(`${flag}=`)) {
+      next[i] = `${flag}=${value}`;
+      found = true;
+    }
+  }
+  if (!found) next.push(flag, value);
+  return next;
+}
+
+export function resolveRoleRuntime(roleInfo) {
+  const agentKey = roleInfo.agent;
+  const family = agentFamily(agentKey);
+  const agentCfg = roleInfo.agentCfg || {};
+  const readonly = String(roleInfo.permissionProfile || '').toLowerCase() === 'readonly';
+  let args = Array.isArray(agentCfg.acp?.args) ? [...agentCfg.acp.args] : [];
+  const env = { ...(agentCfg.env || {}) };
+  if (family === 'omp') {
+    args = replaceFlagValue(args, '--agent-name', roleInfo.workerAgent);
+    if (readonly) args = replaceFlagValue(args, '--tools', 'read,grep,glob');
+  } else if (family === 'antigravity') {
+    args = replaceFlagValue(args, '--agent', roleInfo.workerAgent);
+  } else if (family === 'codex') {
+    const sandbox = readonly ? 'read-only' : 'workspace-write';
+    let codexCfg = {};
+    try { codexCfg = env.CODEX_CONFIG ? JSON.parse(env.CODEX_CONFIG) : {}; } catch { codexCfg = {}; }
+    env.CODEX_CONFIG = JSON.stringify({ ...codexCfg, approval_policy: 'on-request', sandbox_mode: sandbox });
+    env.INITIAL_AGENT_MODE = sandbox;
+  }
+  return {
+    args,
+    env,
+    mode: resolveAgentMode(agentKey, agentCfg, { readonly, workerAgent: roleInfo.workerAgent })
+  };
+}
+
 export function resolveRoleWorker(config, role, agentOverride = '') {
   const roles = getRoles(config);
   if (!Object.prototype.hasOwnProperty.call(roles, role)) {
@@ -198,8 +279,9 @@ export function resolveRoleWorker(config, role, agentOverride = '') {
   const roleCfg = roles[role] || {};
   let agentKey;
   if (agentOverride) {
-    if (!config.agents?.[agentOverride]) throw new Error(`Agent "${agentOverride}" is not configured`);
-    agentKey = agentOverride;
+    const resolvedKey = resolveAgentKey(config, agentOverride);
+    if (!config.agents?.[resolvedKey]) throw new Error(`Agent "${agentOverride}" is not configured`);
+    agentKey = resolvedKey;
   } else {
     agentKey = Object.keys(config.agents || {}).find((k) => config.agents[k]?.enabled !== false) || 'claude';
   }

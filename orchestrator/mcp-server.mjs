@@ -107,7 +107,7 @@ const TOOLS = [
         context: { type: 'string', description: 'Extra context or file hints.' },
         hostSessionToken: { type: 'string', description: 'Must match the current Claude host session; auto-filled and validated when omitted.' },
         clientRequestId: { type: 'string', description: 'Idempotency key for safe retry.' },
-        agent: { type: 'string', description: 'Optional agent name (MVP: claude).' },
+        agent: { type: 'string', description: 'Optional configured agent name (claude, omp, antigravity/agy, codex, opencode).' },
         model: { type: 'string' },
         effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max'] }
       },

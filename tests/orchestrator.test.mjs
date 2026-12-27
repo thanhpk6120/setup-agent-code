@@ -7,7 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 import { createPermissionPolicy } from '../orchestrator/permission-policy.mjs';
-import { canonicalSessionKey, canonicalWorkspaceRoot, getRoles, loadConfig, sha256 } from '../orchestrator/config.mjs';
+import { canonicalSessionKey, canonicalWorkspaceRoot, getRoles, loadConfig, resolveAgentKey, resolveAgentMode, resolveRoleRuntime, sha256 } from '../orchestrator/config.mjs';
 import * as markers from '../templates/hooks/common/review-gate-delegated.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -142,6 +142,124 @@ test('permission policy allows workspace writes and denies sensitive paths/shell
   assert.equal((await readonly(permMsg({ tool: 'write', input: { file_path: 'a.txt' } }))).allow, false);
   assert.equal((await readonly(permMsg({ tool: 'bash', kind: 'execute', input: { command: 'node --version' } }))).allow, false);
   assert.equal((await readonly(permMsg({ tool: 'read', kind: 'read', input: { file_path: 'src/a.txt' } }))).allow, true);
+});
+
+test('permission policy handles OMP ACP permission payloads without tool names', async () => {
+  const workspace = tempDir('policy-omp-workspace');
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'src', 'a.txt'), 'x', 'utf8');
+  fs.writeFileSync(path.join(workspace, '.env'), 'SECRET=1', 'utf8');
+  const policy = createPermissionPolicy({ workspaceRoot: workspace, permissionProfile: 'workspace-write' });
+  const ompWrite = (target, content = 'x') => ({
+    method: 'session/request_permission',
+    params: { toolCall: { toolCallId: 'tc-omp-write', status: 'pending', rawInput: { path: target, content } } }
+  });
+  const ompEdit = (target) => ({
+    method: 'session/request_permission',
+    params: { toolCall: { toolCallId: 'tc-omp-edit', status: 'pending', rawInput: { input: '@@:open src/a.txt' }, locations: [{ path: target }] } }
+  });
+  const ompShell = (command) => ({
+    method: 'session/request_permission',
+    params: { toolCall: { toolCallId: 'tc-omp-bash', status: 'pending', title: command, kind: 'execute', rawInput: { command } } }
+  });
+  const ompRead = (target) => ({
+    method: 'session/request_permission',
+    params: { toolCall: { toolCallId: 'tc-omp-read', status: 'pending', kind: 'read', rawInput: { path: target } } }
+  });
+  assert.equal((await policy(ompRead(path.join(workspace, 'src', 'a.txt')))).allow, true);
+  assert.equal((await policy(ompRead(path.join(workspace, '.env')))).allow, false);
+  assert.equal((await policy(ompRead(path.join(workspace, '..', 'outside.txt')))).allow, false);
+  assert.equal((await policy(ompWrite(path.join(workspace, 'src', 'omp.txt')))).allow, true);
+  assert.equal((await policy(ompWrite(path.join(workspace, '.env')))).allow, false);
+  assert.equal((await policy(ompWrite(path.join(workspace, '..', 'outside.txt')))).allow, false);
+  assert.equal((await policy(ompEdit(path.join(workspace, 'src', 'a.txt')))).allow, true);
+  assert.equal((await policy(ompEdit(path.join(workspace, '.env')))).allow, false);
+  assert.equal((await policy(ompShell('node --version'))).allow, true);
+  assert.equal((await policy(ompShell('rm -rf .'))).allow, false);
+  assert.equal((await policy(permMsg({ tool: 'write_file', kind: 'edit', input: { path: 'src/a.txt' } }))).allow, true);
+  assert.equal((await policy(permMsg({ tool: 'write_file', kind: 'edit', input: { path: '.env' } }))).allow, false);
+  assert.equal((await policy(permMsg({ tool: 'run_command', kind: 'execute', input: { command: 'node --version' } }))).allow, true);
+  assert.equal((await policy(permMsg({ tool: 'run_command', kind: 'execute', input: { command: 'rm -rf .' } }))).allow, false);
+
+  const base = { version: 1, agents: { antigravity: { enabled: true } } };
+  assert.equal(resolveAgentKey(base, 'agy'), 'antigravity');
+  assert.equal(resolveAgentKey(base, 'antigravity'), 'antigravity');
+  assert.equal(resolveAgentKey(base, 'missing'), 'missing');
+  const aliasConfig = { version: 1, agents: { 'codex-cli': { enabled: true, mode: 'workspace-write' }, 'claude-code': { enabled: true }, 'antigravity-cli': { enabled: true } } };
+  assert.equal(resolveAgentKey(aliasConfig, 'codex'), 'codex-cli');
+  assert.equal(resolveAgentKey(aliasConfig, 'codex-cli'), 'codex-cli');
+  assert.equal(resolveAgentKey(aliasConfig, 'claude'), 'claude-code');
+  assert.equal(resolveAgentKey(aliasConfig, 'agy'), 'antigravity-cli');
+  assert.equal(resolveAgentMode('codex-cli', aliasConfig.agents['codex-cli']), 'workspace-write');
+  const aliasCodexResearch = resolveRoleRuntime({ agent: 'codex-cli', agentCfg: aliasConfig.agents['codex-cli'], workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.equal(aliasCodexResearch.mode, 'read-only');
+  assert.equal(JSON.parse(aliasCodexResearch.env.CODEX_CONFIG).sandbox_mode, 'read-only');
+});
+
+test('permission policy handles Antigravity PascalCase payloads', async () => {
+  const workspace = tempDir('policy-agy-workspace');
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'src', 'a.txt'), 'x', 'utf8');
+  fs.writeFileSync(path.join(workspace, '.env'), 'SECRET=1', 'utf8');
+  const policy = createPermissionPolicy({ workspaceRoot: workspace, permissionProfile: 'workspace-write' });
+  const agyMsg = (tool, kind, rawInput, title = '') => ({
+    method: 'session/request_permission',
+    params: { toolCall: { toolCallId: 'tc-agy', ...(tool ? { name: tool } : {}), title, kind, rawInput } }
+  });
+  assert.equal((await policy(agyMsg('read_file', 'read', { AbsolutePath: path.join(workspace, 'src', 'a.txt') }))).allow, true);
+  assert.equal((await policy(agyMsg('read_file', 'read', { AbsolutePath: path.join(workspace, '.env') }))).allow, false);
+  assert.equal((await policy(agyMsg('write_file', 'edit', { Path: path.join(workspace, 'src', 'agy.txt'), Content: 'x' }))).allow, true);
+  assert.equal((await policy(agyMsg('write_file', 'edit', { Path: path.join(workspace, '.env'), Content: 'x' }))).allow, false);
+  assert.equal((await policy(agyMsg('replace_file_content', 'edit', { TargetFile: path.join(workspace, 'src', 'a.txt') }))).allow, true);
+  assert.equal((await policy(agyMsg('replace_file_content', 'edit', { TargetFile: path.join(workspace, '..', 'outside.txt') }))).allow, false);
+  assert.equal((await policy(agyMsg('grep_search', 'search', { SearchPath: path.join(workspace, 'src'), Query: 'x' }))).allow, true);
+  assert.equal((await policy(agyMsg('run_command', 'execute', { CommandLine: 'node --version' }))).allow, true);
+  assert.equal((await policy(agyMsg('run_command', 'execute', { CommandLine: 'rm -rf .' }))).allow, false);
+  assert.equal((await policy(agyMsg('', 'edit', { Path: path.join(workspace, 'src', 'title-fallback.txt') }, 'write_file: src/title-fallback.txt'))).allow, true);
+});
+
+test('orchestrator worker templates and role runtime preserve policy invariants', () => {
+  const opencode = fs.readFileSync(path.join(ROOT, 'templates', 'opencode', 'agents', 'orchestrator-worker.md'), 'utf8');
+  assert.match(opencode, /action: shell\n    resource: "\*"\n    effect: ask/);
+  assert.match(opencode, /action: edit\n    resource: "\*"\n    effect: ask/);
+  assert.match(opencode, /action: write\n    resource: "\*"\n    effect: ask/);
+  for (const pattern of ['rm *', 'rmdir *', 'del *', 'erase *', 'rd *', 'ri *', 'Remove-Item *', 'unlink *', 'shred *']) {
+    const askIdx = opencode.indexOf('action: shell\n    resource: "*"\n    effect: ask');
+    const denyIdx = opencode.indexOf(`resource: "${pattern}"\n    effect: deny`);
+    assert.ok(askIdx >= 0 && denyIdx > askIdx, `destructive shell deny for ${pattern} must come after wildcard ask`);
+  }
+  const agy = fs.readFileSync(path.join(ROOT, 'templates', 'antigravity', 'agents', 'orchestrator-worker', 'agent.md'), 'utf8');
+  assert.match(agy, /^tools:\n/m);
+  assert.match(agy, /- write_file\n/);
+  assert.match(agy, /- run_command\n/);
+  assert.match(agy, /^commandExecutionPolicy:\s*(?!off\s*$)\S+/m);
+
+  const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'orchestrator', 'orchestrator.json'), 'utf8'));
+  const codexRuntime = resolveRoleRuntime({ agent: 'codex', agentCfg: config.agents.codex, workerAgent: 'orchestrator-worker', permissionProfile: 'workspace-write' });
+  assert.notEqual(JSON.parse(codexRuntime.env.CODEX_CONFIG).approval_policy, 'never');
+  assert.equal(JSON.parse(codexRuntime.env.CODEX_CONFIG).approval_policy, 'on-request');
+  assert.equal(codexRuntime.mode, 'workspace-write');
+  const codexResearch = resolveRoleRuntime({ agent: 'codex', agentCfg: config.agents.codex, workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.equal(codexResearch.mode, 'read-only');
+  assert.equal(codexResearch.env.INITIAL_AGENT_MODE, 'read-only');
+  assert.equal(JSON.parse(codexResearch.env.CODEX_CONFIG).sandbox_mode, 'read-only');
+  const ompResearch = resolveRoleRuntime({ agent: 'omp', agentCfg: config.agents.omp, workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.equal(ompResearch.mode, 'default');
+  assert.equal(ompResearch.args[ompResearch.args.indexOf('--agent-name') + 1], 'orchestrator-researcher');
+  assert.equal(ompResearch.args[ompResearch.args.indexOf('--tools') + 1], 'read,grep,glob');
+  const agyResearch = resolveRoleRuntime({ agent: 'antigravity', agentCfg: config.agents.antigravity, workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.equal(agyResearch.args[agyResearch.args.indexOf('--agent') + 1], 'orchestrator-researcher');
+  const opencodeResearch = resolveRoleRuntime({ agent: 'opencode', agentCfg: config.agents.opencode, workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.equal(opencodeResearch.mode, 'orchestrator-researcher');
+  assert.equal(resolveAgentMode('codex', config.agents.codex), 'workspace-write');
+  assert.equal(resolveAgentMode('opencode', config.agents.opencode), 'orchestrator-worker');
+  const ompMissingFlags = resolveRoleRuntime({ agent: 'omp', agentCfg: { acp: { args: [] } }, workerAgent: 'orchestrator-worker', permissionProfile: 'workspace-write' });
+  assert.deepEqual(ompMissingFlags.args, ['--agent-name', 'orchestrator-worker']);
+  const ompEqualsFlags = resolveRoleRuntime({ agent: 'omp', agentCfg: { acp: { args: ['--agent-name=orchestrator-worker', '--tools=read,edit'] } }, workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.ok(ompEqualsFlags.args.includes('--agent-name=orchestrator-researcher'));
+  assert.ok(ompEqualsFlags.args.includes('--tools=read,grep,glob'));
+  const agyMissingFlag = resolveRoleRuntime({ agent: 'antigravity-cli', agentCfg: { acp: { args: [] } }, workerAgent: 'orchestrator-researcher', permissionProfile: 'readonly' });
+  assert.deepEqual(agyMissingFlag.args, ['--agent', 'orchestrator-researcher']);
 });
 
 test('canonical session key is stable and sensitive to identity fields', () => {
@@ -788,6 +906,113 @@ test('daemon runs async jobs, reuses session, denies unsafe writes, cancels and 
     if (prevOrchestratorConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
     else process.env.ORCHESTRATOR_CONFIG = prevOrchestratorConfig;
     try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
+  }
+});
+
+test('daemon health probe resolves aliases, env roots, and non-Claude session config', async () => {
+  const workspace = tempDir('daemon-health-workspace');
+  const cache = tempDir('daemon-health-cache');
+  const logPath = path.join(cache, 'fake-acp.log');
+  const configPath = path.join(cache, 'orchestrator.json');
+  const codexHome = tempDir('daemon-health-codex-home');
+  const ompHome = tempDir('daemon-health-omp-home');
+  const xdgConfig = tempDir('daemon-health-xdg');
+  const geminiConfig = tempDir('daemon-health-gemini');
+  for (const worker of ['orchestrator-worker', 'orchestrator-researcher']) {
+    fs.mkdirSync(path.join(codexHome, 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(codexHome, 'agents', `${worker}.toml`), 'name = "test"\n', 'utf8');
+    fs.mkdirSync(path.join(ompHome, 'agent', 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(ompHome, 'agent', 'agents', `${worker}.md`), `name: ${worker}\n`, 'utf8');
+    fs.mkdirSync(path.join(xdgConfig, 'opencode', 'agents'), { recursive: true });
+    fs.writeFileSync(path.join(xdgConfig, 'opencode', 'agents', `${worker}.md`), `name: ${worker}\n`, 'utf8');
+    fs.mkdirSync(path.join(geminiConfig, 'agents', worker), { recursive: true });
+    fs.writeFileSync(path.join(geminiConfig, 'agents', worker, 'agent.md'), `name: ${worker}\n`, 'utf8');
+  }
+  fs.writeFileSync(path.join(workspace, 'a.txt'), 'a', 'utf8');
+  const agentEntry = (extra = {}) => ({
+    enabled: true,
+    acp: { bin: process.execPath, args: [FAKE_ACP] },
+    env: { FAKE_ACP_WORKSPACE: workspace, FAKE_ACP_LOG: logPath },
+    workerAgent: 'orchestrator-worker',
+    permissionProfile: 'workspace-write',
+    mcp: { mode: 'off' },
+    ...extra
+  });
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    enabled: true,
+    agents: {
+      claude: agentEntry(),
+      'codex-cli': agentEntry({ mode: 'workspace-write' }),
+      omp: agentEntry({ mode: 'default', acp: { bin: process.execPath, args: [FAKE_ACP, '--agent-name', 'orchestrator-worker', '--tools', 'read,grep,glob,edit,write,bash', '--approval-mode', 'always-ask'] } }),
+      opencode: agentEntry({ mode: 'orchestrator-worker' }),
+      'antigravity-cli': agentEntry({ mode: 'default' })
+    },
+    roles: {
+      implement: { agent: 'orchestrator-worker', permissionProfile: 'workspace-write' },
+      research: { agent: 'orchestrator-researcher', permissionProfile: 'readonly' },
+      plan: { agent: 'orchestrator-researcher', permissionProfile: 'readonly' }
+    },
+    permissions: { workspaceOnly: true, denyPaths: ['.env', '**/*.pem'], denyShellPatterns: ['rm\\s+-rf'] },
+    timeouts: { initMs: 15000, taskMs: 30000, stallMs: 15000, waitMaxMs: 5000, cancelGraceMs: 1000 },
+    sessionReuse: { enabled: true, maxRounds: 20, idleTimeoutMinutes: 30 }
+  }, null, 2), 'utf8');
+  const envKeys = ['ORCHESTRATOR_CACHE_DIR', 'ORCHESTRATOR_CONFIG', 'CODEX_HOME', 'OMP_HOME', 'OMP_PROFILE', 'OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME', 'GEMINI_CONFIG_DIR', 'ANTIGRAVITY_CONFIG_DIR'];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.ORCHESTRATOR_CACHE_DIR = cache;
+  process.env.ORCHESTRATOR_CONFIG = configPath;
+  process.env.CODEX_HOME = codexHome;
+  process.env.OMP_HOME = ompHome;
+  delete process.env.OMP_PROFILE;
+  delete process.env.OPENCODE_CONFIG_DIR;
+  process.env.XDG_CONFIG_HOME = xdgConfig;
+  process.env.GEMINI_CONFIG_DIR = geminiConfig;
+  delete process.env.ANTIGRAVITY_CONFIG_DIR;
+  const { daemonRequest } = await import('../orchestrator/daemon-client.mjs');
+  const W = ['done', 'failed', 'cancelled', 'stalled', 'interrupted', 'expired'];
+  async function waitTerminal(taskId, hostSessionToken) {
+    for (let i = 0; i < 30; i++) {
+      const s = await daemonRequest('/wait', { taskId, hostSessionToken, waitMs: 1000 });
+      if (W.includes(s.state)) return s;
+    }
+    throw new Error('job did not finish');
+  }
+  try {
+    const probe = await daemonRequest('/health', { action: 'probe' });
+    for (const [name, expectedMode] of [['claude', 'default'], ['codex-cli', 'workspace-write'], ['omp', 'default'], ['opencode', 'orchestrator-worker'], ['antigravity-cli', 'default']]) {
+      assert.equal(probe.agents[name].workerAgentsAvailable, true, `${name} worker definitions should be found via env root`);
+      assert.equal(probe.agents[name].modeDefault, expectedMode, `${name} modeDefault`);
+      assert.ok(probe.agents[name].requiredWorkers.includes('orchestrator-worker'));
+      assert.ok(probe.agents[name].requiredWorkers.includes('orchestrator-researcher'));
+    }
+    const probeAlias = await daemonRequest('/health', { action: 'probe', agent: 'codex' });
+    assert.deepEqual(Object.keys(probeAlias.agents), ['codex-cli']);
+    const statusAgy = await daemonRequest('/health', { action: 'status', agent: 'agy' });
+    assert.deepEqual(Object.keys(statusAgy.agents), ['antigravity-cli']);
+    const resetAlias = await daemonRequest('/health', { action: 'reset', agent: 'codex' });
+    assert.equal(resetAlias.agent, 'codex-cli');
+
+    const claudeJob = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'host-health' });
+    const claudeDone = await waitTerminal(claudeJob.taskId, 'host-health');
+    assert.equal(claudeDone.state, 'done');
+    const codexJob = await daemonRequest('/dispatch', { task: 'just reply', role: 'research', agent: 'codex', cwd: workspace, hostSessionToken: 'host-health' });
+    const codexDone = await waitTerminal(codexJob.taskId, 'host-health');
+    assert.equal(codexDone.state, 'done');
+    assert.equal(codexDone.agent, 'codex-cli');
+    const ompJob = await daemonRequest('/dispatch', { task: 'just reply', role: 'research', agent: 'omp', cwd: workspace, hostSessionToken: 'host-health' });
+    const ompDone = await waitTerminal(ompJob.taskId, 'host-health');
+    assert.equal(ompDone.state, 'done');
+    assert.equal(ompDone.agent, 'omp');
+
+    const sessionLogs = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line)).filter((entry) => entry.type === 'session_new');
+    assert.ok(sessionLogs.some((entry) => entry.agent === 'orchestrator-worker'), 'Claude must receive session config agent');
+    assert.ok(sessionLogs.filter((entry) => entry.agent === 'default' && entry.mode === 'default').length >= 2, 'non-Claude agents must not receive Claude session agent config');
+  } finally {
+    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
   }
 });
 

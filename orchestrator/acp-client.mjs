@@ -30,6 +30,7 @@ const WORKER_ENV_ALLOWLIST = [
   'AWS_*', 'GOOGLE_*', 'AZURE_*', 'VERTEX_*', 'CLOUD_ML_*',
   'CLAUDE_CODE_EXECUTABLE', 'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
   'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY', 'CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT',
+  'AGY_*', 'ANTIGRAVITY_*', 'GEMINI_*', 'CLOUD_CODE_URL', 'OPENAI_*', 'OPENCODE_*', 'CODEX_*', 'OMP_*', 'PI_*',
   'ORCHESTRATOR_CONFIG', 'ORCHESTRATOR_CACHE_DIR', 'ORCHESTRATOR_AGENTS_DIR'
 ];
 
@@ -92,7 +93,19 @@ export function ensureWorkerClaudeConfigDir() {
     } catch { /* best effort copy; agent check below still fails closed */ }
   }
   const guardPath = path.join(_SELF_DIR, 'worker-guard.mjs');
+  const workerEnv = {};
+  try {
+    const originalSettings = JSON.parse(fs.readFileSync(path.join(originalClaudeDir, 'settings.json'), 'utf8'));
+    const rawEnv = originalSettings?.env && typeof originalSettings.env === 'object' ? originalSettings.env : {};
+    for (const [key, value] of Object.entries(rawEnv)) {
+      if (typeof value !== 'string') continue;
+      if (/^(?:ANTHROPIC_.+|API_TIMEOUT_MS|CLAUDE_CODE_SUBAGENT_MODEL|CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY|CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT|CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_EXECUTABLE)$/.test(key)) {
+        workerEnv[key] = value;
+      }
+    }
+  } catch { /* missing/invalid original settings: rely on inherited allowlisted env */ }
   const settings = {
+    env: workerEnv,
     permissions: { defaultMode: 'default', deny: WORKER_DENY_PERMS },
     hooks: {
       PreToolUse: [
@@ -213,14 +226,22 @@ export class OrchestratorAcpClient extends AcpStdioClient {
       throw new Error(`Worker agent "${this.expectedAgent}" is not available in the isolated worker config (actual: "${currentAgent || 'default'}")`);
     }
     if (model && !this.modelAppliedViaCli) {
-      const currentModelId = result?.models?.currentModelId || result?.modelId || '';
+      const configOptions = Array.isArray(result?.configOptions) ? result.configOptions : [];
+      const modelOption = configOptions.find((o) => o?.id === 'model' || o?.category === 'model');
+      const currentModelId = result?.models?.currentModelId || result?.modelId || modelOption?.currentValue || '';
       if (currentModelId !== model) {
         try {
           await this.request('session/set_model', { sessionId: newSessionId, modelId: model }, stepCap(this.initTimeoutMs));
         } catch (err) {
-          const isMethodNotFound = /\(-32601\)|method not found/i.test(err?.message || '');
-          if (isMethodNotFound) {
-            await this.request('session/set_config_option', { sessionId: newSessionId, configId: 'model', value: model }, stepCap(this.initTimeoutMs));
+          const msg = String(err?.message || '');
+          const canUseConfigOption = Boolean(modelOption) && (/\(-32601\)|method not found|unknown model id|\(-32602\)/i.test(msg));
+          if (canUseConfigOption) {
+            try {
+              await this.request('session/set_config_option', { sessionId: newSessionId, configId: modelOption.id || 'model', value: model }, stepCap(this.initTimeoutMs));
+            } catch (configErr) {
+              if (this.closed || /ACP quota\/429 fail-fast/i.test(configErr?.message || '')) throw configErr;
+              throw err;
+            }
           } else {
             throw err;
           }

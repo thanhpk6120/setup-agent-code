@@ -1,8 +1,10 @@
 # Orchestrator đa-agent qua ACP — Phân tích thiết kế & tính khả thi
 
-> Trạng thái: **ĐÃ TRIỂN KHAI MỘT PHẦN — Claude-only (WIP)** (cập nhật 2026-12-24). Lõi `orchestrator/`, installer `scripts/orchestrator-install-claude.mjs`, template worker/researcher, skill `orchestrate` và hook `orchestrator-host-token.mjs` đã có trong repo; các host khác và tích hợp installer chính vẫn là thiết kế.
+> Trạng thái: **ĐÃ TRIỂN KHAI MỘT PHẦN — Claude host + worker ACP đa agent (WIP)** (cập nhật 2026-12-24). Lõi `orchestrator/`, installer `scripts/orchestrator-install-claude.mjs`, template worker/researcher cho Claude, OMP, Antigravity (`agy`), Codex và OpenCode, skill `orchestrate` và hook `orchestrator-host-token.mjs` đã có trong repo; các host bridge khác (OMP/agy/codex/opencode làm host) và tích hợp installer chính vẫn là thiết kế.
 >
-> **Cài đặt Claude-only:** `npm run install:orchestrator` (hoặc `node scripts/orchestrator-install-claude.mjs [--dry-run]`). Installer chính (`install.ps1`/`install.sh`/engine) chưa cài orchestrator; chạy lệnh này sau khi cài Claude Code.
+> **Đã kiểm chứng thực tế (2026-12-24):** Claude host gọi MCP `orchestrator` điều phối thành công 4 worker ACP `omp`, `antigravity`/`agy`, `codex`, `opencode` (tạo file trong workspace, nhận `changedFiles`, session reuse). Cấu hình mẫu ở `orchestrator/orchestrator.json`; worker definitions nằm trong `templates/*/agents/orchestrator-*` và manifest.
+>
+> **Cài đặt Claude-only:** `npm run install:orchestrator` (hoặc `node scripts/orchestrator-install-claude.mjs [--dry-run]`). Installer chính (`install.ps1`/`install.sh`/engine) chưa cài orchestrator; chạy lệnh này sau khi cài Claude Code. Worker definitions cho các agent khác được đồng bộ qua manifest (`manifest/agents.json`); riêng installer orchestrator hiện chỉ cài bridge Claude host.
 >
 > Phạm vi: hệ thống điều phối (Orchestrator) cho phép một phiên agent host (Claude Code, Antigravity CLI, Codex CLI, DSH, OMP, OpenCode…) nhận yêu cầu của người dùng, tự xử lý việc đơn giản, còn việc cần thiết thì giao cho agent code khác qua **ACP-only** (giữ phiên + cache), nhận kết quả về, và chạy **Review Gate** khi cần.
 

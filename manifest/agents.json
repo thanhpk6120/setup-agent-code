@@ -114,6 +114,18 @@
           "preserve": false
         },
         {
+          "template": "omp/agents/orchestrator-worker.md",
+          "dest": "<dir>/agents/orchestrator-worker.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "omp/agents/orchestrator-researcher.md",
+          "dest": "<dir>/agents/orchestrator-researcher.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
           "template": "common/review-prompt.md",
           "dest": "<dir>/review-prompt.md",
           "kind": "markdown",
@@ -192,6 +204,8 @@
           "<dir>/config.yml",
           "<dir>/review-gate.json",
           "<dir>/agents/advisor-readonly.md",
+          "<dir>/agents/orchestrator-worker.md",
+          "<dir>/agents/orchestrator-researcher.md",
           "<dir>/review-prompt.md",
           "<dir>/extensions/hud-activity.ts",
           "<ompExt>/review-gate.ts",
@@ -313,6 +327,18 @@
         {
           "template": "claude/agents/advisor-readonly.md",
           "dest": "<dir>/agents/advisor-readonly.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "claude/agents/orchestrator-worker.md",
+          "dest": "<dir>/agents/orchestrator-worker.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "claude/agents/orchestrator-researcher.md",
+          "dest": "<dir>/agents/orchestrator-researcher.md",
           "kind": "markdown",
           "preserve": false
         },
@@ -535,6 +561,8 @@
           "<dir>/settings.json",
           "<dir>/review-gate.json",
           "<dir>/agents/advisor-readonly.md",
+          "<dir>/agents/orchestrator-worker.md",
+          "<dir>/agents/orchestrator-researcher.md",
           "<dir>/review-prompt.md",
           "<dir>/hooks/review-gate.mjs",
           "<dir>/hooks/review-gate-accel.mjs",
@@ -658,6 +686,18 @@
           "preserve": false
         },
         {
+          "template": "opencode/agents/orchestrator-worker.md",
+          "dest": "<dir>/agents/orchestrator-worker.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "opencode/agents/orchestrator-researcher.md",
+          "dest": "<dir>/agents/orchestrator-researcher.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
           "template": "common/review-prompt.md",
           "dest": "<dir>/review-prompt.md",
           "kind": "markdown",
@@ -719,6 +759,8 @@
           "<dir>/package.json",
           "<dir>/review-gate.json",
           "<dir>/agents/advisor-readonly.md",
+          "<dir>/agents/orchestrator-worker.md",
+          "<dir>/agents/orchestrator-researcher.md",
           "<dir>/review-prompt.md",
           "<dir>/plugins/no-hard-delete.js",
           "<dir>/plugins/check-in-guard.js",
@@ -823,6 +865,18 @@
         {
           "template": "codex/agents/advisor-readonly.toml",
           "dest": "<dir>/agents/advisor-readonly.toml",
+          "kind": "toml-plain",
+          "preserve": false
+        },
+        {
+          "template": "codex/agents/orchestrator-worker.toml",
+          "dest": "<dir>/agents/orchestrator-worker.toml",
+          "kind": "toml-plain",
+          "preserve": false
+        },
+        {
+          "template": "codex/agents/orchestrator-researcher.toml",
+          "dest": "<dir>/agents/orchestrator-researcher.toml",
           "kind": "toml-plain",
           "preserve": false
         },
@@ -1023,6 +1077,8 @@
           "<dir>/config.toml",
           "<dir>/review-gate.json",
           "<dir>/agents/advisor-readonly.toml",
+          "<dir>/agents/orchestrator-worker.toml",
+          "<dir>/agents/orchestrator-researcher.toml",
           "<dir>/review-prompt.md",
           "<dir>/hooks/pre-tool.mjs",
           "<dir>/hooks/check-in-guard.mjs",
@@ -1394,6 +1450,18 @@
           "preserve": false
         },
         {
+          "template": "antigravity/agents/orchestrator-worker/agent.md",
+          "dest": "<geminiConfig>/agents/orchestrator-worker/agent.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
+          "template": "antigravity/agents/orchestrator-researcher/agent.md",
+          "dest": "<geminiConfig>/agents/orchestrator-researcher/agent.md",
+          "kind": "markdown",
+          "preserve": false
+        },
+        {
           "template": "common/review-prompt.md",
           "dest": "<dir>/review-prompt.md",
           "kind": "markdown",
@@ -1621,6 +1689,8 @@
           "<geminiConfig>/mcp_config.json",
           "<geminiConfig>/skills/advisor/SKILL.md",
           "<geminiConfig>/agents/advisor-readonly/agent.md",
+          "<geminiConfig>/agents/orchestrator-worker/agent.md",
+          "<geminiConfig>/agents/orchestrator-researcher/agent.md",
           "<dir>/review-prompt.md",
           "<dir>/hooks/pre-tool.mjs",
           "<dir>/hooks/check-in-guard.mjs",

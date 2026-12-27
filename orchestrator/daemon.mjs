@@ -3,11 +3,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import {
   CONTRACT_VERSION,
   TERMINAL_STATES,
+  agentFamily,
   canonicalSessionKey,
   getDaemonStatePath,
   getJobsPath,
@@ -15,6 +17,9 @@ import {
   getRoles,
   mcpHash,
   policyHash,
+  resolveAgentKey,
+  resolveAgentMode,
+  resolveRoleRuntime,
   resolveRoleWorker,
   sha256
 } from './config.mjs';
@@ -33,6 +38,60 @@ const TERMINAL = TERMINAL_STATES;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function nowIso() { return new Date().toISOString(); }
+
+function agentSupportsSessionAgent(agentKey, agentCfg) {
+  if (agentCfg?.sessionAgentConfig === true) return true;
+  if (agentCfg?.sessionAgentConfig === false) return false;
+  return agentFamily(agentKey) === 'claude';
+}
+
+function workerDefinitionCandidates(agentKey, worker) {
+  const home = os.homedir();
+  const family = agentFamily(agentKey);
+  if (family === 'omp') {
+    const roots = [];
+    if (process.env.OMP_HOME) roots.push(path.join(process.env.OMP_HOME, 'agent', 'agents'));
+    if (process.env.OMP_PROFILE) roots.push(path.join(home, '.omp', 'profiles', process.env.OMP_PROFILE, 'agent', 'agents'));
+    roots.push(path.join(home, '.omp', 'agent', 'agents'));
+    return roots.map((root) => path.join(root, `${worker}.md`));
+  }
+  if (family === 'opencode') {
+    const roots = [];
+    if (process.env.OPENCODE_CONFIG_DIR) roots.push(path.join(process.env.OPENCODE_CONFIG_DIR, 'agents'));
+    roots.push(path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode', 'agents'));
+    return roots.map((root) => path.join(root, `${worker}.md`));
+  }
+  if (family === 'antigravity') {
+    const roots = [];
+    if (process.env.GEMINI_CONFIG_DIR) roots.push(path.join(process.env.GEMINI_CONFIG_DIR, 'agents'));
+    if (process.env.ANTIGRAVITY_CONFIG_DIR) roots.push(path.join(process.env.ANTIGRAVITY_CONFIG_DIR, 'agents'));
+    roots.push(path.join(home, '.gemini', 'config', 'agents'));
+    return roots.map((root) => path.join(root, worker, 'agent.md'));
+  }
+  if (family === 'codex') {
+    const root = process.env.CODEX_HOME || path.join(home, '.codex');
+    return [path.join(root, 'agents', `${worker}.toml`)];
+  }
+  return [];
+}
+
+function agentWorkerDefinitionsAvailable(agentKey, workers) {
+  const family = agentFamily(agentKey);
+  const list = Array.isArray(workers) ? workers : [];
+  if (list.length === 0) return true;
+  if (family === 'claude') {
+    try {
+      const dir = ensureWorkerClaudeConfigDir();
+      return list.every((w) => fs.existsSync(path.join(dir, 'agents', `${w}.md`)));
+    } catch { return false; }
+  }
+  for (const worker of list) {
+    const candidates = workerDefinitionCandidates(agentKey, worker);
+    if (candidates.length === 0) return false;
+    if (!candidates.some((candidate) => fs.existsSync(candidate))) return false;
+  }
+  return true;
+}
 
 function execFileAsync(file, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -429,6 +488,7 @@ async function main() {
         available: Boolean(binary),
         workerAgent: agentCfg?.workerAgent || 'orchestrator-worker',
         permissionProfile: agentCfg?.permissionProfile || 'workspace-write',
+        mode: resolveAgentMode(name, agentCfg),
         trustedAuto: agentCfg?.trustedAuto === true,
         warnings,
         hint,
@@ -480,21 +540,27 @@ async function main() {
       },
       log: (line) => { if (process.env.ORCHESTRATOR_DEBUG === '1') console.error(line); }
     });
+    const runtime = resolveRoleRuntime(roleInfo);
+    const expectedMode = runtime.mode;
+    const useSessionAgent = agentSupportsSessionAgent(roleInfo.agent, roleInfo.agentCfg);
     const client = new OrchestratorAcpClient({
       command: binary,
-      args: Array.isArray(roleInfo.agentCfg?.acp?.args) ? roleInfo.agentCfg.acp.args : [],
+      args: runtime.args,
       cwd: job.workspaceRoot,
       initTimeoutMs: Math.max(5_000, Number(config.timeouts?.initMs) || 180_000),
-      env: roleInfo.agentCfg?.env || {},
+      env: runtime.env,
       permissionPolicy,
       permissionProfile: roleInfo.permissionProfile,
-      expectedMode: roleInfo.agentCfg?.trustedAuto === true ? 'acceptEdits' : 'default',
-      expectedAgent: roleInfo.workerAgent,
-      sessionConfig: [
-        { configId: 'mode', value: roleInfo.agentCfg?.trustedAuto === true ? 'acceptEdits' : 'default' },
-        { configId: 'agent', value: roleInfo.workerAgent }
-      ],
-      systemPrompt: WORKER_CONTRACT
+      expectedMode,
+      expectedAgent: useSessionAgent ? roleInfo.workerAgent : '',
+      sessionConfig: useSessionAgent
+        ? [
+            { configId: 'mode', value: expectedMode },
+            { configId: 'agent', value: roleInfo.workerAgent }
+          ]
+        : [],
+      systemPrompt: WORKER_CONTRACT,
+      isolateClaudeConfig: agentFamily(roleInfo.agent) === 'claude'
     });
     const entry = {
       key,
@@ -796,9 +862,9 @@ async function main() {
     if (!Object.prototype.hasOwnProperty.call(getRoles(config), role)) {
       return { status: 400, data: { ok: false, error: `unsupported role: ${role}` } };
     }
-    const agentOverride = body.agent ? String(body.agent).trim() : '';
+    const agentOverride = body.agent ? resolveAgentKey(config, body.agent) : '';
     if (agentOverride && !config.agents?.[agentOverride]) {
-      return { status: 400, data: { ok: false, error: `unknown agent: ${agentOverride}` } };
+      return { status: 400, data: { ok: false, error: `unknown agent: ${body.agent}` } };
     }
     const dupAfterAwaits = findDuplicateJob(hostSessionToken, body.clientRequestId);
     if (dupAfterAwaits) return { status: 200, data: { ok: true, taskId: dupAfterAwaits.taskId, state: dupAfterAwaits.state, deduped: true } };
@@ -889,7 +955,7 @@ async function main() {
     try { body = raw.trim() ? JSON.parse(raw) : {}; } catch { send(400, { ok: false, error: 'invalid JSON' }); return; }
     if (urlPath === '/health') {
       const action = String(body.action || 'status').toLowerCase();
-      const requestedAgent = typeof body.agent === 'string' ? body.agent.trim() : '';
+      const requestedAgent = typeof body.agent === 'string' && body.agent.trim() ? resolveAgentKey(config, body.agent) : '';
       if (action === 'reset') {
         const resetOne = (name) => {
           const h = agentHealth[name];
@@ -919,8 +985,6 @@ async function main() {
           return;
         }
         const probeAgents = {};
-        let workerConfigDir = '';
-        try { workerConfigDir = ensureWorkerClaudeConfigDir(); } catch { workerConfigDir = ''; }
         for (const [name, agentCfg] of Object.entries(config.agents || {})) {
           if (requestedAgent && name !== requestedAgent) continue;
           const binary = getAgentBinary(agentCfg);
@@ -928,7 +992,7 @@ async function main() {
           for (const roleCfg of Object.values(getRoles(config))) {
             if (roleCfg?.agent) requiredWorkers.add(roleCfg.agent);
           }
-          const workerAgentsAvailable = Boolean(workerConfigDir) && [...requiredWorkers].every((w) => fs.existsSync(path.join(workerConfigDir, 'agents', `${w}.md`)));
+          const workerAgentsAvailable = agentWorkerDefinitionsAvailable(name, [...requiredWorkers]);
           agentHealth[name] = { ...(agentHealth[name] || {}), lastProbeAt: nowIso() };
           probeAgents[name] = {
             available: Boolean(binary),
@@ -936,7 +1000,7 @@ async function main() {
             enabled: agentCfg?.enabled !== false,
             workerAgentsAvailable,
             requiredWorkers: [...requiredWorkers],
-            modeDefault: agentCfg?.trustedAuto === true ? 'acceptEdits' : 'default'
+            modeDefault: resolveAgentMode(name, agentCfg)
           };
         }
         const summary = buildAgentHealthSummary();

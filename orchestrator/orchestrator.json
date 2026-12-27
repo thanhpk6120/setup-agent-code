@@ -12,6 +12,57 @@
       "effort": "",
       "env": {},
       "mcp": { "mode": "off", "allowServers": [] }
+    },
+    "omp": {
+      "enabled": true,
+      "acp": { "bin": "omp", "args": ["--mode", "acp", "--agent-name", "orchestrator-worker", "--tools", "read,grep,glob,edit,write,bash", "--approval-mode", "always-ask"] },
+      "workerAgent": "orchestrator-worker",
+      "permissionProfile": "workspace-write",
+      "trustedAuto": false,
+      "mode": "default",
+      "model": "",
+      "effort": "",
+      "env": {},
+      "mcp": { "mode": "off", "allowServers": [] }
+    },
+    "antigravity": {
+      "enabled": true,
+      "acp": { "bin": "agy", "args": ["acp", "--stdio", "--agent", "orchestrator-worker"] },
+      "workerAgent": "orchestrator-worker",
+      "permissionProfile": "workspace-write",
+      "trustedAuto": false,
+      "mode": "default",
+      "model": "byom/claude-sonnet-5",
+      "effort": "",
+      "env": {},
+      "mcp": { "mode": "off", "allowServers": [] }
+    },
+    "codex": {
+      "enabled": true,
+      "acp": { "bin": "codex-acp", "args": [] },
+      "workerAgent": "orchestrator-worker",
+      "permissionProfile": "workspace-write",
+      "trustedAuto": false,
+      "mode": "workspace-write",
+      "model": "",
+      "effort": "",
+      "env": {
+        "INITIAL_AGENT_MODE": "workspace-write",
+        "CODEX_CONFIG": "{\"approval_policy\":\"on-request\",\"sandbox_mode\":\"workspace-write\"}"
+      },
+      "mcp": { "mode": "off", "allowServers": [] }
+    },
+    "opencode": {
+      "enabled": true,
+      "acp": { "bin": "opencode", "args": ["acp"] },
+      "workerAgent": "orchestrator-worker",
+      "permissionProfile": "workspace-write",
+      "trustedAuto": false,
+      "mode": "orchestrator-worker",
+      "model": "",
+      "effort": "",
+      "env": {},
+      "mcp": { "mode": "off", "allowServers": [] }
     }
   },
   "roles": {

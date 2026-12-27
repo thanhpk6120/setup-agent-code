@@ -93,7 +93,7 @@ Ví dụ:
 ./install.sh --target all --preset full --overwrite-all
 ```
 
-### Orchestrator (Claude-only, optional)
+### Orchestrator (Claude host, optional)
 
 Installer chính chưa cài orchestrator. Cài thủ công sau khi cài Claude Code:
 
@@ -102,7 +102,7 @@ npm run install:orchestrator
 # hoặc: node scripts/orchestrator-install-claude.mjs --dry-run
 ```
 
-Xem thiết kế và trạng thái hiện tại tại [docs/orchestrator-design.md](docs/orchestrator-design.md). Installer này thêm MCP server `orchestrator`, hook `orchestrator-host-token.mjs`, các agent `orchestrator-worker`/`orchestrator-researcher` và skill `orchestrate` vào Claude Code.
+Xem thiết kế và trạng thái hiện tại tại [docs/orchestrator-design.md](docs/orchestrator-design.md). Installer này thêm MCP server `orchestrator`, hook `orchestrator-host-token.mjs`, các agent `orchestrator-worker`/`orchestrator-researcher` và skill `orchestrate` vào Claude Code. Cấu hình mẫu `orchestrator/orchestrator.json` đã bật worker ACP cho Claude, OMP, Antigravity (`agy`), Codex và OpenCode; worker definitions tương ứng nằm trong manifest để đồng bộ sang cấu hình từng agent.
 
 ---
 

@@ -2,11 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CONFIG } from './config.mjs';
 
-const READ_TOOLS = new Set(['read', 'read_file', 'view', 'glob', 'grep', 'ls', 'list', 'list_dir', 'todowrite', 'tasklist']);
-const WRITE_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit', 'str_replace', 'create_file']);
-const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'exec', 'terminal']);
+const READ_TOOLS = new Set(['read', 'read_file', 'view', 'glob', 'grep', 'grep_search', 'find_by_name', 'ls', 'list', 'list_dir', 'todowrite', 'tasklist']);
+const WRITE_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit', 'str_replace', 'create_file', 'write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'write_to_file', 'str_replace_editor']);
+const SHELL_TOOLS = new Set(['bash', 'powershell', 'shell', 'exec', 'terminal', 'run_command', 'shell_command', 'exec_command', 'pwsh', 'cmd']);
 const DELETE_TOOLS = new Set(['delete', 'remove', 'rm', 'unlink', 'rmdir', 'move', 'rename']);
-const DENY_TOOLS = new Set(['webfetch', 'websearch', 'agent', 'task', 'skill', 'skills', 'mcp', 'mcp__*']);
+const DENY_TOOLS = new Set(['webfetch', 'websearch', 'read_url', 'execute_url', 'execute_javascript', 'fetch_mcp_resource', 'agent', 'task', 'skill', 'skills', 'mcp', 'mcp__*']);
 
 function globToRegExp(glob) {
   const raw = String(glob || '').replace(/\\/g, '/');
@@ -50,15 +50,55 @@ export function extractPermissionTool(msg) {
   const kind = String(tc.kind || params.kind || '').trim().toLowerCase();
   if (!name && title) {
     const head = title.split(/\s*[:\-]\s*/)[0].trim();
-    if (/^(read|write|edit|multiedit|notebookedit|bash|powershell|glob|grep|ls|webfetch|websearch|todowrite|task|skill|mcp)$/i.test(head)) name = head;
+    if (/^(read|read_file|grep_search|find_by_name|list_dir|write|write_file|write_to_file|edit|edit_file|replace_file_content|multi_replace_file_content|str_replace_editor|multiedit|notebookedit|bash|powershell|run_command|shell_command|exec_command|glob|grep|ls|webfetch|websearch|read_url|execute_url|execute_javascript|todowrite|task|skill|mcp)$/i.test(head)) name = head;
   }
-  const normalized = String(name || '').trim().toLowerCase();
+  let normalized = String(name || '').trim().toLowerCase();
+  let effectiveKind = kind;
   let rawInput = tc.rawInput ?? tc.raw_input ?? params.rawInput ?? params.arguments ?? {};
   if (typeof rawInput === 'string') {
     try { rawInput = JSON.parse(rawInput); } catch { rawInput = { raw: rawInput }; }
   }
   if (!rawInput || typeof rawInput !== 'object') rawInput = {};
-  return { name: normalized, title, kind, rawInput, meta };
+  else rawInput = { ...rawInput };
+  const canonicalPath = [
+    rawInput.file_path, rawInput.filePath, rawInput.FilePath, rawInput.path, rawInput.Path,
+    rawInput.AbsolutePath, rawInput.absolutePath, rawInput.TargetFile, rawInput.targetFile, rawInput.target_file,
+    rawInput.File, rawInput.NotebookPath, rawInput.notebook_path, rawInput.SearchPath, rawInput.DirectoryPath,
+    rawInput.searchPath, rawInput.directoryPath, rawInput.directory, rawInput.Directory
+  ].find((v) => typeof v === 'string' && v.trim()) || '';
+  if (canonicalPath && typeof rawInput.path !== 'string') rawInput.path = canonicalPath;
+  if (canonicalPath && typeof rawInput.file_path !== 'string' && (rawInput.AbsolutePath || rawInput.absolutePath || rawInput.TargetFile || rawInput.targetFile || rawInput.File || rawInput.FilePath || rawInput.filePath || rawInput.Path)) {
+    rawInput.file_path = canonicalPath;
+  }
+  if (typeof rawInput.command !== 'string' && typeof rawInput.cmd !== 'string') {
+    const command = rawInput.CommandLine ?? rawInput.Command ?? rawInput.commandLine;
+    if (typeof command === 'string') rawInput.command = command;
+  }
+  if (!Object.prototype.hasOwnProperty.call(rawInput, 'content') && Object.prototype.hasOwnProperty.call(rawInput, 'Content')) {
+    rawInput.content = rawInput.Content;
+  }
+  if (!normalized) {
+    const locationPath = Array.isArray(tc.locations)
+      ? tc.locations.map((loc) => (typeof loc?.path === 'string' ? loc.path : (typeof loc?.Path === 'string' ? loc.Path : ''))).find(Boolean) || ''
+      : '';
+    if (rawInput.command || rawInput.cmd) {
+      normalized = 'bash';
+      effectiveKind ||= 'execute';
+    } else if (rawInput.path && Object.prototype.hasOwnProperty.call(rawInput, 'content')) {
+      normalized = 'write';
+      effectiveKind ||= 'edit';
+    } else if (locationPath && typeof rawInput.input === 'string') {
+      normalized = 'edit';
+      effectiveKind ||= 'edit';
+      rawInput = { ...rawInput, file_path: locationPath };
+    } else if (rawInput.path && (rawInput.old_string || rawInput.new_string || rawInput.edits || rawInput.patch)) {
+      normalized = 'edit';
+      effectiveKind ||= 'edit';
+    } else if (rawInput.path && (effectiveKind === 'read' || effectiveKind === 'search')) {
+      normalized = effectiveKind === 'search' ? 'grep' : 'read';
+    }
+  }
+  return { name: normalized, title, kind: effectiveKind, rawInput, meta };
 }
 
 function isPathInside(root, target) {
@@ -145,7 +185,7 @@ function directoryDenyReason(dir, denyPathRes, realRoot) {
 }
 
 function normalizeCommand(rawInput) {
-  const raw = rawInput.command ?? rawInput.cmd ?? rawInput.script ?? rawInput.CommandLine ?? '';
+  const raw = rawInput.command ?? rawInput.cmd ?? rawInput.script ?? rawInput.CommandLine ?? rawInput.Command ?? rawInput.commandLine ?? '';
   if (Array.isArray(raw)) {
     if (raw.length === 0 || raw.some((part) => typeof part !== 'string')) return null;
     return raw.join(' ');
@@ -210,12 +250,12 @@ export function evaluateToolAccess(info, { workspaceRoot, permissionProfile = 'w
     }
     if (tool === 'todowrite' || tool === 'tasklist') return { allow: true, reason: `planning tool: ${tool}` };
     if (tool === 'read' || tool === 'read_file' || tool === 'view') {
-      const target = rawInput.file_path ?? rawInput.path ?? rawInput.target_file;
+      const target = rawInput.file_path ?? rawInput.path ?? rawInput.target_file ?? rawInput.targetFile ?? rawInput.AbsolutePath ?? rawInput.absolutePath ?? rawInput.Path ?? rawInput.TargetFile ?? rawInput.File;
       if (!target) return { allow: false, reason: 'read tool requires a workspace path' };
       return checkPath(target, { root, realRoot, denyPathRes: denyRes, tool: tool || kind });
     }
     // Grep/Glob/LS: require an explicit non-root subdirectory and verify it has no denied/symlink paths.
-    const searchPath = rawInput.path ?? rawInput.directory ?? rawInput.dir;
+    const searchPath = rawInput.path ?? rawInput.directory ?? rawInput.dir ?? rawInput.SearchPath ?? rawInput.DirectoryPath ?? rawInput.Path ?? rawInput.AbsolutePath ?? rawInput.absolutePath;
     if (!searchPath) return { allow: false, reason: `${tool || kind} requires an explicit workspace subdirectory path` };
     const checked = checkPath(searchPath, { root, realRoot, denyPathRes: denyRes, tool: tool || kind });
     if (!checked.allow) return checked;
@@ -239,7 +279,7 @@ export function evaluateToolAccess(info, { workspaceRoot, permissionProfile = 'w
       return { allow: false, reason: 'deletion/move is denied for worker; use Recycle Bin/Trash outside the worker' };
     }
     if (readonly) return { allow: false, reason: `readonly profile denies ${tool || kind}` };
-    const target = rawInput.file_path ?? rawInput.path ?? rawInput.notebook_path ?? rawInput.target_file ?? '';
+    const target = rawInput.file_path ?? rawInput.path ?? rawInput.notebook_path ?? rawInput.target_file ?? rawInput.targetFile ?? rawInput.AbsolutePath ?? rawInput.absolutePath ?? rawInput.Path ?? rawInput.TargetFile ?? rawInput.NotebookPath ?? rawInput.File ?? '';
     const checked = checkPath(target, { root, realRoot, denyPathRes: denyRes, tool: tool || kind });
     return checked;
   }
