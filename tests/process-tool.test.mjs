@@ -142,7 +142,7 @@ test('process-tool passes verify.handshake, manifest resolution, and retires job
   assert.equal(hs.status, 'PASS', `Handshake failed: ${hs.detail}`);
 });
 
-test('process-tool supports Content-Length framing and lists all 9 proc_* tools', async () => {
+test('process-tool supports Content-Length framing and lists all 10 proc_* tools', async () => {
   const tmpDir = makeCaseDir('cl');
   const client = new McpClient(tmpDir, { contentLength: true });
   try {
@@ -152,6 +152,7 @@ test('process-tool supports Content-Length framing and lists all 9 proc_* tools'
     const names = listed.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
       'proc_checks',
+      'proc_code',
       'proc_list',
       'proc_outline',
       'proc_run',
@@ -539,6 +540,115 @@ test('proc_slice reads batched line ranges, blocks cwd escape/binary, and enforc
   }
 });
 
+test('proc_code runs read-only JS/TS helpers in one program and caps output', async () => {
+  const tmpDir = makeCaseDir('code-mode');
+  fs.writeFileSync(path.join(tmpDir, 'a.txt'), 'alpha needle\nbeta\n');
+  fs.writeFileSync(path.join(tmpDir, 'b.txt'), 'gamma needle\n');
+  const client = new McpClient(tmpDir);
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    const js = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      code: 'const r = await tools.search({ queries: [{ type: "text", pattern: "needle", outputMode: "files_with_matches" }] }); const s = await tools.read({ path: "a.txt", startLine: 1, endLine: 1 }); console.log(r); console.log(s); return { ok: true };'
+    });
+    assert.equal(js.isError, false, js.text);
+    assert.match(js.text, /a\.txt/);
+    assert.match(js.text, /b\.txt/);
+    assert.match(js.text, /1 \| alpha needle/);
+    assert.match(js.text, /"ok":true/);
+
+    const ts = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      language: 'ts',
+      code: 'const n: number = 2; const out = await tools.read({ path: "b.txt", startLine: 1, endLine: 1 }); console.log(out); return { doubled: n * 2 };'
+    });
+    assert.equal(ts.isError, false, ts.text);
+    assert.match(ts.text, /gamma needle/);
+    assert.match(ts.text, /"doubled":4/);
+
+    const consoleFns = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      code: 'console.dir({ a: 1 }); console.table([{ b: 2 }]); console.time("t"); console.timeEnd("t"); console.count("c"); console.assert(true, "ok"); return "CONSOLE_OK";'
+    });
+    assert.equal(consoleFns.isError, false, consoleFns.text);
+    assert.match(consoleFns.text, /CONSOLE_OK/);
+    assert.match(consoleFns.text, /a: 1/);
+
+    const capped = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      maxChars: 900,
+      code: 'for (let i = 0; i < 3000; i += 1) console.log("x".repeat(40)); return "END_MARKER";'
+    });
+    assert.equal(capped.isError, false, capped.text);
+    assert.match(capped.text, /truncated \d+ bytes/);
+    assert.match(capped.text, /END_MARKER/);
+    assert.ok(Buffer.byteLength(capped.text, 'utf8') <= 1200);
+  } finally {
+    client.close();
+  }
+});
+
+test('proc_code blocks fs writes/reads and respects cwd containment and timeout', async () => {
+  const tmpDir = makeCaseDir('code-mode-guards');
+  fs.writeFileSync(path.join(tmpDir, 'inside.txt'), 'INSIDE_DATA\n');
+  const outside = path.join(tmpDir, '..', 'proc-code-outside.txt');
+  fs.writeFileSync(outside, 'OUTSIDE_DATA\n');
+  const client = new McpClient(tmpDir);
+  try {
+    await client.request('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+    const writeAttempt = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      code: 'try { const fs = await import("node:fs"); fs.writeFileSync("pwn.txt", "x"); return "WROTE"; } catch (e) { return "blocked:" + (e.code || e.message); }'
+    });
+    assert.equal(writeAttempt.isError, false, writeAttempt.text);
+    assert.match(writeAttempt.text, /blocked:ERR_ACCESS_DENIED/);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'pwn.txt')), false);
+
+    const directRead = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      code: 'try { const fs = await import("node:fs"); return fs.readFileSync("inside.txt", "utf8"); } catch (e) { return "blocked:" + (e.code || e.message); }'
+    });
+    assert.match(directRead.text, /blocked:ERR_ACCESS_DENIED/);
+    assert.doesNotMatch(directRead.text, /INSIDE_DATA/);
+
+    const escape = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      code: 'const r = await tools.read({ path: "../proc-code-outside.txt", startLine: 1, endLine: 1 }); return r;'
+    });
+    assert.equal(escape.isError, false, escape.text);
+    assert.match(escape.text, /Path escapes cwd/);
+    assert.doesNotMatch(escape.text, /OUTSIDE_DATA/);
+
+    const slow = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      timeoutSec: 1,
+      code: 'await new Promise((r) => setTimeout(r, 5000)); return "late";'
+    });
+    assert.equal(slow.isError, true);
+    assert.match(slow.text, /timed out after 1s/);
+
+    const noResult = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      code: 'process.exit(0);'
+    });
+    assert.equal(noResult.isError, true);
+    assert.match(noResult.text, /proc_code runner exited without result/);
+
+    const thrown = await client.callToolText('proc_code', {
+      cwd: tmpDir,
+      maxChars: 900,
+      code: 'throw new Error("y".repeat(20000));'
+    });
+    assert.equal(thrown.isError, true);
+    assert.match(thrown.text, /^Error:/);
+    assert.match(thrown.text, /truncated \d+ bytes/);
+    assert.ok(Buffer.byteLength(thrown.text, 'utf8') <= 1200);
+  } finally {
+    client.close();
+    if (fs.existsSync(outside)) U.trash(outside);
+  }
+});
+
 test('Direct CLI mode (--cli) supports search, outline, slice, check, and --stdin', () => {
   const tmpDir = makeCaseDir('cli');
   fs.writeFileSync(path.join(tmpDir, 'demo.js'), 'export function greet() {\n  return "hi";\n}\n');
@@ -613,4 +723,16 @@ test('Direct CLI mode (--cli) supports search, outline, slice, check, and --stdi
 
   const unknownRes = runCli(['does-not-exist']);
   assert.equal(unknownRes.status, 2);
+
+  const codeJsonRes = runCli(['code', '--json', JSON.stringify({ cwd: tmpDir, code: 'return { cli: true };' })]);
+  assert.equal(codeJsonRes.status, 0, codeJsonRes.stderr);
+  assert.match(codeJsonRes.stdout, /"cli":true/);
+
+  const codePosRes = runCli(['code', JSON.stringify({ cwd: tmpDir, code: 'return 42;' })]);
+  assert.equal(codePosRes.status, 0, codePosRes.stderr);
+  assert.match(codePosRes.stdout, /42/);
+
+  const codeMissingRes = runCli(['code']);
+  assert.equal(codeMissingRes.status, 2);
+  assert.match(codeMissingRes.stderr, /Missing proc_code JSON payload/i);
 });

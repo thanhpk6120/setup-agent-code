@@ -2,8 +2,9 @@
 // Zero-dependency MCP server & direct CLI: process-tool
 // Combines Yield-on-Tick background job monitoring (proc_run/wait/status/list/stop),
 // concurrent short check execution (proc_checks), batched read-only search (proc_search),
-// multi-language symbol outlines (proc_outline), and batched line-range reader (proc_slice)
-// with <=8.8 KB UTF-8 output hygiene. Direct CLI mode: `--cli <search|outline|slice|check>`.
+// multi-language symbol outlines (proc_outline), batched line-range reader (proc_slice),
+// and read-only JS/TS code-mode program runner (proc_code)
+// with <=8.8 KB UTF-8 output hygiene. Direct CLI mode: `--cli <search|outline|slice|check|code>`.
 
 import process from 'node:process';
 import {
@@ -22,6 +23,7 @@ import { handleProcChecks } from './tools/run-checks.mjs';
 import { handleProcSearch } from './tools/batch-search.mjs';
 import { handleProcOutline } from './tools/quick-outline.mjs';
 import { handleProcSlice } from './tools/read-slices.mjs';
+import { handleProcCode } from './tools/code-mode.mjs';
 
 const SERVER_NAME = 'process-tool';
 const SERVER_VERSION = '2.0.0';
@@ -199,6 +201,22 @@ const TOOLS = [
       },
       required: ['slices']
     }
+  },
+  {
+    name: 'proc_code',
+    description:
+      'Run one read-only JavaScript/TypeScript program body (async function) that orchestrates batched helpers: await tools.search({queries}), await tools.slice({slices}), await tools.outline({paths}), await tools.read({path,startLine?,endLine?}). Use console.log(...) or return only the final filtered summary; output is capped at <=8.8 KB. Runs in a separate Node process under --permission (no fs read/write, no child_process/worker); helper calls stay in cwd. Prefer this over many serial Read/Grep calls when scanning/filtering >=3 files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cwd: { type: 'string', description: 'Base working directory (defaults to current working directory).' },
+        code: { type: 'string', description: 'Async function body receiving (tools, console); JS or TS (erasable types only).' },
+        language: { type: 'string', enum: ['js', 'ts'], description: 'Program language (default js).' },
+        timeoutSec: { type: 'number', description: 'Wall-clock timeout in seconds (1-60, default 20).' },
+        maxChars: { type: 'number', description: 'Max inline UTF-8 bytes (500-8800, default 8800).' }
+      },
+      required: ['code']
+    }
   }
 ];
 
@@ -213,6 +231,7 @@ async function dispatchTool(name, args) {
     case 'proc_search': return await handleProcSearch(args);
     case 'proc_outline': return handleProcOutline(args);
     case 'proc_slice': return handleProcSlice(args);
+    case 'proc_code': return await handleProcCode(args);
     default: throw new Error(`Unknown tool: ${name}`);
   }
 }
@@ -342,11 +361,12 @@ const CLI_TOOL_MAP = {
   outline: 'proc_outline',
   slice: 'proc_slice',
   check: 'proc_checks',
-  checks: 'proc_checks'
+  checks: 'proc_checks',
+  code: 'proc_code'
 };
 
 const CLI_USAGE_TEXT = [
-  'Usage: node mcp-server.mjs --cli <search|outline|slice|check> [options | json]',
+  'Usage: node mcp-server.mjs --cli <search|outline|slice|check|code> [options | json]',
   '',
   'Examples:',
   '  --cli search --cwd . --type fuzzy --pattern "mcp server"',
@@ -354,6 +374,7 @@ const CLI_USAGE_TEXT = [
   '  --cli outline --cwd . src/a.ts src/b.py',
   '  --cli slice --cwd . src/a.ts:1-40 src/b.py:10-30',
   '  --cli check --cwd . "npm run validate" "npm test"',
+  '  --cli code --json \'{"cwd":".","code":"return await tools.search({queries:[{type:\\"glob\\",pattern:\\"*.md\\"}]})"}\'',
   '  --cli search --stdin   (read JSON arguments from stdin)',
   ''
 ].join('\n');
@@ -493,7 +514,8 @@ async function runCliMode(argv) {
       proc_search: 'queries',
       proc_outline: 'paths',
       proc_slice: 'slices',
-      proc_checks: 'commands'
+      proc_checks: 'commands',
+      proc_code: 'code'
     }[toolName];
     try {
       const parsed = JSON.parse(positional[0]);
@@ -525,6 +547,13 @@ async function runCliMode(argv) {
     } else if (toolName === 'proc_checks') {
       args = { commands: positional };
     }
+  }
+
+  if (args === null) {
+    if (toolName === 'proc_code') {
+      return writeAndExit(process.stderr, `Missing proc_code JSON payload (use --json '<json>' or positional JSON with code)\n${CLI_USAGE_TEXT}`, 2);
+    }
+    return writeAndExit(process.stderr, `Missing arguments for ${sub}\n${CLI_USAGE_TEXT}`, 2);
   }
 
   if (cwd && !args.cwd) args.cwd = cwd;
