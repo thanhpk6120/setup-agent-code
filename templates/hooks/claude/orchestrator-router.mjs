@@ -4,23 +4,75 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const numEnv = (name, fallback) => {
+const DEFAULTS = Object.freeze({
+  enabled: true,
+  endpoint: '',
+  model: 'oc/jev-1.13-free',
+  threshold: 0.4,
+  timeoutMs: 2500,
+  minChars: 30,
+  instructions: 'Should this user request be delegated to an isolated coding worker? Delegate only for substantial work: multi-file code edits, refactors, repo-wide research, long multi-step tasks. Answer low for greetings, simple questions/explanations, tiny single-file edits, or slash commands.'
+});
+
+function claudeDir() {
+  return process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+}
+
+function orchestratorConfigPath() {
+  if (process.env.ORCHESTRATOR_CONFIG) return path.resolve(process.env.ORCHESTRATOR_CONFIG);
+  return path.join(claudeDir(), 'orchestrator', 'orchestrator.json');
+}
+
+function readRouterFileConfig() {
+  try {
+    const data = JSON.parse(fs.readFileSync(orchestratorConfigPath(), 'utf8'));
+    const router = data?.router;
+    return router && typeof router === 'object' && !Array.isArray(router) ? router : {};
+  } catch {
+    return {};
+  }
+}
+
+const envStr = (name) => {
   const raw = process.env[name];
-  if (raw == null || String(raw).trim() === '') return fallback;
-  const value = Number(raw);
-  return Number.isFinite(value) ? value : fallback;
+  return raw == null || String(raw).trim() === '' ? undefined : String(raw).trim();
 };
-const THRESHOLD = numEnv('ORCHESTRATOR_ROUTER_THRESHOLD', 0.4);
-// Keep the classifier budget under the 5s UserPromptSubmit hook timeout, even if configured higher.
-const TIMEOUT_MS = Math.min(Math.max(numEnv('ORCHESTRATOR_ROUTER_TIMEOUT_MS', 2500), 100), 4000);
-const MODEL = process.env.ORCHESTRATOR_ROUTER_MODEL || 'oc/jev-1.13-free';
-const MIN_CHARS = Math.max(numEnv('ORCHESTRATOR_ROUTER_MIN_CHARS', 30), 0);
-const INSTRUCTIONS = 'Should this user request be delegated to an isolated coding worker? Delegate only for substantial work: multi-file code edits, refactors, repo-wide research, long multi-step tasks. Answer low for greetings, simple questions/explanations, tiny single-file edits, or slash commands.';
+const envNum = (name) => {
+  const raw = envStr(name);
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : undefined;
+};
+const fileStr = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined);
+const fileNum = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
+  return undefined;
+};
+
+function loadRouterSettings() {
+  const file = readRouterFileConfig();
+  const threshold = envNum('ORCHESTRATOR_ROUTER_THRESHOLD') ?? fileNum(file.threshold) ?? DEFAULTS.threshold;
+  const timeoutMs = envNum('ORCHESTRATOR_ROUTER_TIMEOUT_MS') ?? fileNum(file.timeoutMs) ?? DEFAULTS.timeoutMs;
+  const minChars = envNum('ORCHESTRATOR_ROUTER_MIN_CHARS') ?? fileNum(file.minChars) ?? DEFAULTS.minChars;
+  const fileEnabled = typeof file.enabled === 'boolean' ? file.enabled : DEFAULTS.enabled;
+  return {
+    enabled: fileEnabled && process.env.ORCHESTRATOR_ROUTER_DISABLED !== '1',
+    endpoint: envStr('ORCHESTRATOR_ROUTER_URL') ?? fileStr(file.endpoint) ?? DEFAULTS.endpoint,
+    model: envStr('ORCHESTRATOR_ROUTER_MODEL') ?? fileStr(file.model) ?? DEFAULTS.model,
+    threshold,
+    // Keep the classifier budget under the 5s UserPromptSubmit hook timeout, even if configured higher.
+    timeoutMs: Math.min(Math.max(timeoutMs, 100), 4000),
+    minChars: Math.max(minChars, 0),
+    instructions: envStr('ORCHESTRATOR_ROUTER_INSTRUCTIONS') ?? fileStr(file.instructions) ?? DEFAULTS.instructions
+  };
+}
+
+const SETTINGS = loadRouterSettings();
 
 function claudeEnv() {
   try {
-    const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-    const data = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+    const data = JSON.parse(fs.readFileSync(path.join(claudeDir(), 'settings.json'), 'utf8'));
     return data && typeof data.env === 'object' && data.env ? data.env : {};
   } catch {
     return {};
@@ -39,15 +91,15 @@ function canDeriveSystemone(base) {
 function routerConfig() {
   const env = claudeEnv();
   const base = String(env.ANTHROPIC_BASE_URL || process.env.ANTHROPIC_BASE_URL || '').trim();
-  const url = process.env.ORCHESTRATOR_ROUTER_URL
+  const url = SETTINGS.endpoint
     || (base && canDeriveSystemone(base) ? `${base.replace(/\/+$/, '').replace(/\/v1$/i, '')}/v1/systemone` : '');
   const token = String(env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_API_KEY || '').trim();
-  return { url, token, model: MODEL };
+  return { url, token, model: SETTINGS.model };
 }
 
 function shouldSkip(prompt) {
   const p = String(prompt || '').trim();
-  if (!p || p.length < MIN_CHARS) return true;
+  if (!p || p.length < SETTINGS.minChars) return true;
   if (p.startsWith('/') || p.startsWith('!') || p.startsWith('<')) return true;
   // Only skip explicit "use orchestrator" instructions; mentioning orchestrator as the subject/file must still classify.
   if (/(?:^|\s)(?:use|using|dùng|bằng|via|through)\s+(?:the\s+)?orchestrator\b/i.test(p)) return true;
@@ -70,7 +122,7 @@ async function classify(prompt, cfg) {
   const body = {
     model: cfg.model,
     state: prompt.slice(0, 4000),
-    questions: { delegate: { type: 'noul', instructions: INSTRUCTIONS } }
+    questions: { delegate: { type: 'noul', instructions: SETTINGS.instructions } }
   };
   let res;
   try {
@@ -78,7 +130,7 @@ async function classify(prompt, cfg) {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(TIMEOUT_MS)
+      signal: AbortSignal.timeout(SETTINGS.timeoutMs)
     });
   } catch (err) {
     return { score: null, error: `${err?.name || 'fetch'}: ${err?.message || err}` };
@@ -123,7 +175,7 @@ function logDecision(entry) {
 async function main() {
   if (process.env.ORCHESTRATOR_WORKER === '1') return;
   if (process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_SKIP === '1') return;
-  if (process.env.ORCHESTRATOR_ROUTER_DISABLED === '1') return;
+  if (!SETTINGS.enabled) return;
 
   let input;
   try {
@@ -144,8 +196,8 @@ async function main() {
     return;
   }
   const score = result.score;
-  const delegate = score >= THRESHOLD;
-  logDecision({ score, threshold: THRESHOLD, delegate, cwd: input.cwd, prompt: prompt.slice(0, 120) });
+  const delegate = score >= SETTINGS.threshold;
+  logDecision({ score, threshold: SETTINGS.threshold, delegate, cwd: input.cwd, prompt: prompt.slice(0, 120) });
   if (!delegate) return;
 
   const additionalContext = `[Orchestrator Router] This request looks like substantial delegated work (classifier score ${score.toFixed(2)}). Use the orchestrate skill and call mcp__orchestrator__orchestrate_dispatch (role "implement" for code changes, "research"/"plan" for read-only investigation) instead of doing the work directly or using native Agent subagents. Then poll with mcp__orchestrator__orchestrate_wait in chunks <=45s until the job reaches a terminal state.`;

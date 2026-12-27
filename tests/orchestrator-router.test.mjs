@@ -211,6 +211,39 @@ test('aborts a hanging classifier at the configured timeout', async () => {
   assert.match(r.log, /"score":null/);
 });
 
+test('reads full router config from orchestrator.json', async () => {
+  const before = requests.length;
+  const r = await runHook('COMPLEX refactor auth middleware across six files', {
+    ORCHESTRATOR_ROUTER_URL: null,
+    ORCHESTRATOR_ROUTER_MODEL: null,
+    ORCHESTRATOR_ROUTER_THRESHOLD: null
+  }, (dir) => {
+    fs.mkdirSync(path.join(dir, 'orchestrator'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'orchestrator', 'orchestrator.json'), JSON.stringify({
+      version: 1,
+      router: { enabled: true, endpoint: baseUrl, model: 'oc/custom-jev', threshold: 0.75, timeoutMs: 1200, minChars: 10, instructions: 'CUSTOM QUESTION' }
+    }));
+  });
+  assert.equal(r.code, 0);
+  assert.match(r.stdout, /orchestrate_dispatch/);
+  assert.equal(requests.length, before + 1);
+  const req = requests.at(-1);
+  assert.equal(req.body.model, 'oc/custom-jev');
+  assert.equal(req.body.questions.delegate.instructions, 'CUSTOM QUESTION');
+  assert.match(r.log, /"threshold":0\.75/);
+});
+
+test('router.enabled=false in orchestrator.json disables the hook', async () => {
+  const before = requests.length;
+  const r = await runHook('COMPLEX refactor auth middleware across six files', { ORCHESTRATOR_ROUTER_URL: null }, (dir) => {
+    fs.mkdirSync(path.join(dir, 'orchestrator'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'orchestrator', 'orchestrator.json'), JSON.stringify({ version: 1, router: { enabled: false, endpoint: baseUrl } }));
+  });
+  assert.equal(r.code, 0);
+  assert.equal(r.stdout.trim(), '');
+  assert.equal(requests.length, before);
+});
+
 test('does nothing when the classifier is not configured', async () => {
   const before = requests.length;
   const r = await runHook('COMPLEX refactor auth middleware across 6 files', {

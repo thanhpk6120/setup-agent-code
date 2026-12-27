@@ -85,6 +85,15 @@ export const DEFAULT_CONFIG = Object.freeze({
       claude: { enabled: true, ttlMinutes: 5, warmIntervalMinutes: 3.5, maxHours: 8, maxWarmRounds: 120 }
     }
   },
+  router: {
+    enabled: true,
+    endpoint: '',
+    model: 'oc/jev-1.13-free',
+    threshold: 0.4,
+    timeoutMs: 2500,
+    minChars: 30,
+    instructions: 'Should this user request be delegated to an isolated coding worker? Delegate only for substantial work: multi-file code edits, refactors, repo-wide research, long multi-step tasks. Answer low for greetings, simple questions/explanations, tiny single-file edits, or slash commands.'
+  },
   health: {
     cooldownMinutes: 30,
     failureThreshold: 3
