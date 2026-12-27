@@ -11,10 +11,13 @@ import {
   TERMINAL_STATES,
   agentFamily,
   canonicalSessionKey,
+  getCacheDir,
   getDaemonStatePath,
   getJobsPath,
-  loadConfig,
+  getRoleCandidates,
   getRoles,
+  getStickyPath,
+  loadConfig,
   mcpHash,
   policyHash,
   resolveAgentKey,
@@ -25,7 +28,7 @@ import {
 } from './config.mjs';
 import { OrchestratorAcpClient, ensureWorkerClaudeConfigDir } from './acp-client.mjs';
 import { createPermissionPolicy } from './permission-policy.mjs';
-import { WORKER_CONTRACT, buildWorkerPrompt } from './prompts.mjs';
+import { WORKER_CONTRACT, buildHandoff, buildWorkerPrompt } from './prompts.mjs';
 
 const brokerMod = await import(new URL('./review-gate-acp-broker.mjs', import.meta.url))
   .catch(() => import('../templates/hooks/common/review-gate-acp-broker.mjs'));
@@ -149,11 +152,33 @@ function publicJob(job) {
     durationMs: job.startedAt ? (job.finishedAt ? Date.parse(job.finishedAt) - Date.parse(job.startedAt) : Date.now() - Date.parse(job.startedAt)) : undefined,
     changedFiles: job.changedFiles || [],
     deletedFiles: job.deletedFiles || [],
+    attempts: job.attempts || [],
     permissionDecisions: job.permissionDecisions || [],
     result: job.result || undefined,
     error: job.error || undefined,
     warnings: job.warnings || []
   };
+}
+
+function updateText(update) {
+  const content = update?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((c) => (c?.type === 'text' && typeof c.text === 'string' ? c.text : '')).join('');
+  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  if (typeof update?.delta === 'string') return update.delta;
+  return typeof update?.text === 'string' ? update.text : '';
+}
+
+function updateToolLabel(update) {
+  const type = String(update?.sessionUpdate || update?.type || '').toLowerCase();
+  if (!type.includes('tool_call')) return '';
+  const title = String(update?.title || update?.name || update?.tool || update?.kind || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  return title;
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code !== 'ESRCH'; }
 }
 
 function classifyFailure(message, stopReason = '') {
@@ -357,6 +382,7 @@ async function main() {
   }
   const statePath = getDaemonStatePath();
   const jobsPath = getJobsPath();
+  const stickyPath = getStickyPath();
   const lock = tryAcquireFileLock(`${statePath}.lock`, { staleMs: 10_000 });
   if (!lock) {
     console.error('[Orchestrator] another daemon is active');
@@ -366,6 +392,7 @@ async function main() {
   const jobs = new Map();
   const sessions = new Map();
   const activeWorkspaces = new Map();
+  const sticky = new Map();
   const agentHealth = {};
   for (const [name, agentCfg] of Object.entries(config.agents || {})) {
     agentHealth[name] = {
@@ -393,6 +420,52 @@ async function main() {
     persistTimer = setTimeout(() => { persistTimer = null; persistJobs(); }, 50);
     persistTimer.unref?.();
   }
+
+  function roleFingerprint(role) {
+    const roles = getRoles(config);
+    return sha256(JSON.stringify({ roleCfg: roles[role] || {}, policyHash: policyHash(config) }), 16);
+  }
+  function stickyKey(hostSessionToken, role, workspaceRoot) {
+    const root = String(workspaceRoot || '');
+    const norm = process.platform === 'win32' ? root.toLowerCase() : root;
+    return `${hostSessionToken}::${role}::${norm}`;
+  }
+  function getSticky(hostSessionToken, role, workspaceRoot) {
+    if (config.sessionReuse?.sticky === false || config.failover?.enabled === false) return null;
+    const entry = sticky.get(stickyKey(hostSessionToken, role, workspaceRoot));
+    if (!entry) return null;
+    if (entry.roleFingerprint !== roleFingerprint(role)) return null;
+    return entry;
+  }
+  function setSticky(job, candidate) {
+    if (config.sessionReuse?.sticky === false || config.failover?.enabled === false) return;
+    const key = stickyKey(job.hostSessionToken, job.role, job.workspaceRoot);
+    sticky.set(key, {
+      agent: candidate.agent,
+      model: candidate.model,
+      effort: candidate.effort || '',
+      roleFingerprint: roleFingerprint(job.role),
+      updatedAt: nowIso(),
+      lastTaskId: job.taskId
+    });
+    while (sticky.size > 500) {
+      const first = sticky.keys().next().value;
+      sticky.delete(first);
+    }
+    persistSticky();
+  }
+  function persistSticky() {
+    try {
+      const entries = Object.fromEntries(sticky);
+      writeFileAtomic(stickyPath, `${JSON.stringify({ version: 1, sticky: entries }, null, 2)}\n`, 0o600);
+    } catch { /* persistence must not crash daemon */ }
+  }
+  try {
+    const savedSticky = JSON.parse(fs.readFileSync(stickyPath, 'utf8'));
+    for (const [key, value] of Object.entries(savedSticky?.sticky || {})) {
+      if (typeof key === 'string' && value && typeof value === 'object' && value.agent) sticky.set(key, value);
+    }
+  } catch { /* no prior sticky state */ }
 
   try {
     const saved = JSON.parse(fs.readFileSync(jobsPath, 'utf8'));
@@ -580,10 +653,61 @@ async function main() {
     return { entry, reused: false };
   }
 
+  function candidateSignature(candidate) {
+    const agentCfg = config.agents?.[candidate.agent] || {};
+    const model = candidate.model === 'inherit' ? String(agentCfg.model || '') : String(candidate.model || '');
+    return `${candidate.agent}|${model}|${candidate.effort || ''}`;
+  }
+
+  function buildCandidateList(job) {
+    const roleCandidates = getRoleCandidates(config, job.role);
+    let ordered = [...roleCandidates];
+    const stickyEntry = getSticky(job.hostSessionToken, job.role, job.workspaceRoot);
+    if (stickyEntry) {
+      const stickySpec = {
+        agent: resolveAgentKey(config, stickyEntry.agent),
+        model: stickyEntry.model || 'inherit',
+        effort: stickyEntry.effort || ''
+      };
+      const sig = candidateSignature(stickySpec);
+      const idx = ordered.findIndex((c) => candidateSignature(c) === sig);
+      if (idx > 0) ordered = [...ordered.slice(idx), ...ordered.slice(0, idx)];
+    }
+    if (job.agent) {
+      const agent = resolveAgentKey(config, job.agent);
+      if (!config.agents?.[agent]) throw new Error(`Agent "${job.agent}" is not configured`);
+      if (config.agents[agent].enabled === false) throw new Error(`Agent "${agent}" is disabled`);
+      const matching = roleCandidates.find((c) => c.agent === agent);
+      const override = {
+        agent,
+        model: job.model || (matching ? matching.model : 'inherit'),
+        effort: job.effort || (matching ? matching.effort : '')
+      };
+      ordered = [override, ...ordered.filter((c) => candidateSignature(c) !== candidateSignature(override))];
+    } else if (job.model || job.effort) {
+      const start = ordered[0] || roleCandidates[0];
+      const override = {
+        agent: start.agent,
+        model: job.model || start.model || 'inherit',
+        effort: job.effort || start.effort || ''
+      };
+      ordered = [override, ...ordered.filter((c) => candidateSignature(c) !== candidateSignature(override))];
+    }
+    const seen = new Set();
+    const unique = [];
+    for (const c of ordered) {
+      const sig = candidateSignature(c);
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      unique.push(c);
+    }
+    return config.failover?.enabled === false ? unique.slice(0, 1) : unique;
+  }
+
   async function runJob(job) {
-    let roleInfo;
+    let candidates;
     try {
-      roleInfo = resolveRoleWorker(config, job.role, job.agent || '');
+      candidates = buildCandidateList(job);
     } catch (err) {
       job.state = 'failed';
       job.finishedAt = nowIso();
@@ -591,196 +715,288 @@ async function main() {
       persistJobs();
       return;
     }
-    job.agent = roleInfo.agent;
-    job.workerAgent = roleInfo.workerAgent;
-    job.permissionProfile = roleInfo.permissionProfile;
-    job.model = job.model || roleInfo.agentCfg?.model || '';
-    job.effort = job.effort || roleInfo.agentCfg?.effort || '';
-    if (roleInfo.agentCfg?.trustedAuto === true) {
-      job.warnings = [...(job.warnings || []), 'trustedAuto=true: Claude Edit/Write auto-approved; relying on worker guard hook + post-diff audit'];
-    }
-    const health = agentHealth[roleInfo.agent];
-    if (health) {
-      if (health.cooldownUntil && health.cooldownUntil <= Date.now()) {
-        health.cooldownUntil = 0;
-        health.status = 'ok';
-        health.consecutiveFailures = 0;
-      }
-      const threshold = Math.max(1, Number(config.health?.failureThreshold) || 3);
-      if (health.cooldownUntil > Date.now() || health.consecutiveFailures >= threshold) {
-        job.state = 'failed';
-        job.finishedAt = nowIso();
-        job.error = {
-          code: 'AGENT_UNAVAILABLE',
-          message: health.cooldownUntil > Date.now()
-            ? `Agent ${roleInfo.agent} đang cooldown tới ${new Date(health.cooldownUntil).toISOString()}`
-            : `Agent ${roleInfo.agent} circuit open sau ${health.consecutiveFailures} lỗi liên tiếp`,
-          retryable: true,
-          hint: 'Dùng orchestrate_health action=reset sau khi khắc phục quota/auth, hoặc tự xử lý trực tiếp.'
-        };
-        persistJobs();
-        return;
-      }
-    }
-    if (job.cancelRequested) {
-      job.state = 'cancelled';
-      job.finishedAt = nowIso();
-      job.result = { summary: 'Cancelled before start', changedFiles: [], deletedFiles: [] };
-      persistJobs();
-      return;
-    }
-    job.state = 'starting';
-    job.startedAt = nowIso();
-    job.heartbeatAt = job.startedAt;
-    persistJobs();
+    if (!Array.isArray(job.attempts)) job.attempts = [];
+    const hadOverride = Boolean(job.agent || job.model || job.effort);
+    const handoffEnabled = config.failover?.handoffEnabled !== false;
+    const handoffMaxChars = Math.max(500, Number(config.failover?.handoffMaxChars) || 6000);
     const snapshotMaxFiles = Math.max(1, Number(config.limit?.snapshotMaxFiles) || 5000);
+    job.state = 'starting';
+    job.startedAt = job.startedAt || nowIso();
+    job.heartbeatAt = nowIso();
+    persistJobs();
     const baseline = await snapshotWorkspace(job.workspaceRoot, { maxFiles: snapshotMaxFiles });
     const baselineMeta = await buildBaselineMeta(job.workspaceRoot, baseline, job.startedAt);
-    let entry = null;
-    try {
-      if (roleInfo.agentCfg?.enabled === false) throw new Error(`Agent "${roleInfo.agent}" is disabled`);
-      if (job.cancelRequested) {
-        job.state = 'cancelled';
-        job.finishedAt = nowIso();
-        job.result = { summary: 'Cancelled before session start', changedFiles: [], deletedFiles: [] };
+
+    let finalFailure = null;
+    let fatalConfigError = false;
+    let cancelled = false;
+    let succeeded = false;
+    let lastAttempt = null;
+    let handoffChanged = job.changedFiles || [];
+    let handoffDeleted = job.deletedFiles || [];
+
+    for (const candidate of candidates) {
+      if (job.cancelRequested) { cancelled = true; break; }
+      let roleInfo;
+      try {
+        roleInfo = resolveRoleWorker(config, job.role, candidate);
+      } catch (err) {
+        const message = String(err?.message || err);
+        job.attempts.push({ agent: candidate.agent, model: candidate.model || 'inherit', code: 'ROLE_CONFIG', message: message.slice(0, 500) });
+        finalFailure = { code: 'ROLE_CONFIG', message, retryable: false, hint: 'Kiểm tra roles/agents trong orchestrator.json.' };
+        fatalConfigError = true;
         persistJobs();
-        return;
+        break;
       }
-      const sessionInfo = getOrCreateSession(job, roleInfo);
-      entry = sessionInfo.entry;
-      entry.policyContext.job = job;
-      if (job.cancelRequested) {
-        try { entry.client.close(); } catch { /* ignore */ }
-        sessions.delete(entry.key);
-        job.state = 'cancelled';
-        job.finishedAt = nowIso();
-        job.result = { summary: 'Cancelled before prompt', changedFiles: [], deletedFiles: [] };
+      const attemptLabel = { agent: roleInfo.agent, model: roleInfo.model || '', effort: roleInfo.effort || '' };
+      const readonly = String(roleInfo.permissionProfile || '').toLowerCase() === 'readonly';
+      if (readonly && !agentWorkerDefinitionsAvailable(roleInfo.agent, [roleInfo.workerAgent])) {
+        const message = `Worker agent "${roleInfo.workerAgent}" is not available for agent "${roleInfo.agent}"`;
+        job.attempts.push({ ...attemptLabel, code: 'ROLE_CONFIG', message });
+        finalFailure = { code: 'ROLE_CONFIG', message, retryable: false, hint: 'Đồng bộ worker agent definitions cho agent này hoặc sửa role candidates.' };
         persistJobs();
-        return;
+        continue;
       }
-      job.state = 'running';
+      const health = agentHealth[roleInfo.agent];
+      if (health) {
+        if (health.cooldownUntil && health.cooldownUntil <= Date.now()) {
+          health.cooldownUntil = 0;
+          health.status = 'ok';
+          health.consecutiveFailures = 0;
+        }
+        const threshold = Math.max(1, Number(config.health?.failureThreshold) || 3);
+        if (health.cooldownUntil > Date.now() || health.consecutiveFailures >= threshold) {
+          const message = health.cooldownUntil > Date.now()
+            ? `Agent ${roleInfo.agent} đang cooldown tới ${new Date(health.cooldownUntil).toISOString()}`
+            : `Agent ${roleInfo.agent} circuit open sau ${health.consecutiveFailures} lỗi liên tiếp`;
+          job.attempts.push({ ...attemptLabel, code: 'AGENT_UNAVAILABLE', message });
+          finalFailure = {
+            code: 'AGENT_UNAVAILABLE',
+            message,
+            retryable: true,
+            hint: 'Dùng orchestrate_health action=reset sau khi khắc phục quota/auth, hoặc tự xử lý trực tiếp.'
+          };
+          persistJobs();
+          continue;
+        }
+      }
+      if (job.cancelRequested) { cancelled = true; break; }
+      job.agent = roleInfo.agent;
+      job.workerAgent = roleInfo.workerAgent;
+      job.permissionProfile = roleInfo.permissionProfile;
+      job.model = roleInfo.model || '';
+      job.effort = roleInfo.effort || '';
+      if (roleInfo.agentCfg?.trustedAuto === true && !(job.warnings || []).some((w) => /trustedAuto=true/.test(w))) {
+        job.warnings = [...(job.warnings || []), 'trustedAuto=true: Claude Edit/Write auto-approved; relying on worker guard hook + post-diff audit'];
+      }
       job.heartbeatAt = nowIso();
       persistJobs();
-      const timeoutMs = Math.max(30_000, Number(job.timeoutMs) || Number(config.timeouts?.taskMs) || 900_000);
-      const stallMs = Math.max(15_000, Number(job.stallMs) || Number(config.timeouts?.stallMs) || 600_000);
-      const promptText = buildWorkerPrompt({
-        role: job.role,
-        task: job.task,
-        acceptance: job.acceptance,
-        context: job.context
-      });
-      const res = await entry.client.prompt({
-        text: promptText,
-        cwd: job.workspaceRoot,
-        mcpServers: [],
-        model: job.model,
-        effort: job.effort,
-        timeoutMs,
-        stallTimeoutMs: stallMs,
-        nudgeTimeoutMs: -1,
-        onUpdate: () => {
-          job.heartbeatAt = nowIso();
-          lastActivityAt = Date.now();
-        }
-      });
-      const after = await snapshotWorkspace(job.workspaceRoot, { maxFiles: snapshotMaxFiles });
-      const diff = diffSnapshots(baseline, after, job.workspaceRoot);
-      noteSnapshotUncertainty(job, diff, baseline, after);
-      job.changedFiles = diff.changedFiles;
-      job.deletedFiles = diff.deletedFiles;
-      entry.sessionId = res.sessionId || entry.client.sessionId;
-      if (job.cancelRequested) {
-        job.state = 'cancelled';
-        job.finishedAt = nowIso();
-        job.result = { summary: String(res.text || '').slice(0, Number(config.limit?.maxSummaryChars) || 8000), changedFiles: diff.changedFiles, sessionId: entry.sessionId, reused: Boolean(res.reused), rounds: res.rounds || entry.client.rounds };
-      } else if (res.ok) {
-        job.state = 'done';
-        job.finishedAt = nowIso();
-        job.result = {
-          summary: String(res.text || '').slice(0, Number(config.limit?.maxSummaryChars) || 8000),
-          changedFiles: diff.changedFiles,
-          deletedFiles: diff.deletedFiles,
-          sessionId: entry.sessionId,
-          sessionKey: job.sessionKey,
-          reused: Boolean(res.reused),
-          rounds: res.rounds || entry.client.rounds,
-          deniedTools: res.deniedTools || [],
-          tests: job.tests || []
-        };
-        updateAgentSuccess(roleInfo.agent);
-      } else {
-        const failure = classifyFailure(res.error || '', res.stopReason);
-        job.state = /stalled|timeout/i.test(failure.code) ? 'stalled' : 'failed';
-        job.finishedAt = nowIso();
-        job.error = { ...failure, message: res.error || 'Worker failed' };
-        recordJobFailure(roleInfo.agent, failure, res.error || '');
-      }
-    } catch (err) {
-      const message = String(err?.message || err);
-      const after = await snapshotWorkspace(job.workspaceRoot, { maxFiles: snapshotMaxFiles });
-      const diff = diffSnapshots(baseline, after, job.workspaceRoot);
-      noteSnapshotUncertainty(job, diff, baseline, after);
-      job.changedFiles = diff.changedFiles;
-      job.deletedFiles = diff.deletedFiles;
-      if (job.cancelRequested) {
-        job.state = 'cancelled';
-        job.finishedAt = nowIso();
-        job.result = { summary: 'Cancelled by host', changedFiles: diff.changedFiles, deletedFiles: diff.deletedFiles };
-      } else {
-        const failure = classifyFailure(message);
-        job.state = /stalled|timeout/i.test(failure.code) ? 'stalled' : 'failed';
-        job.finishedAt = nowIso();
-        job.error = { ...failure, message: message.slice(0, 2000) };
-        recordJobFailure(roleInfo.agent, failure, message);
-      }
-    } finally {
-      if (job.cancelTimer) {
-        clearTimeout(job.cancelTimer);
-        job.cancelTimer = null;
-      }
-      if (entry) {
-        entry.lastUsedAt = Date.now();
-        entry.policyContext.job = null;
-        if (!entry.sessionId) entry.sessionId = entry.client.sessionId;
+      let entry = null;
+      let partialText = '';
+      const lastTools = [];
+      const handoff = job.attempts.length > 0 && handoffEnabled
+        ? buildHandoff({
+            attempts: job.attempts,
+            changedFiles: handoffChanged,
+            deletedFiles: handoffDeleted,
+            partialText: lastAttempt?.partialText || '',
+            lastTools: lastAttempt?.tools || [],
+            snapshotIncomplete: job.snapshotIncomplete === true,
+            maxChars: handoffMaxChars
+          })
+        : '';
+      try {
+        if (roleInfo.agentCfg?.enabled === false) throw new Error(`Agent "${roleInfo.agent}" is disabled`);
+        if (job.cancelRequested) { cancelled = true; break; }
+        const sessionInfo = getOrCreateSession(job, roleInfo);
+        entry = sessionInfo.entry;
+        entry.policyContext.job = job;
         if (job.cancelRequested) {
           try { entry.client.close(); } catch { /* ignore */ }
           sessions.delete(entry.key);
-        } else if (entry.client.closed) sessions.delete(entry.key);
-        else {
-          const maxRounds = Math.max(1, Number(config.sessionReuse?.maxRounds) || 20);
-          if (config.sessionReuse?.enabled === false || entry.client.rounds >= maxRounds) {
+          job.attempts.push({ ...attemptLabel, code: 'CANCELLED', message: 'Cancelled before prompt' });
+          cancelled = true;
+          break;
+        }
+        job.state = 'running';
+        job.heartbeatAt = nowIso();
+        persistJobs();
+        const timeoutMs = Math.max(30_000, Number(job.timeoutMs) || Number(config.timeouts?.taskMs) || 900_000);
+        const stallMs = Math.max(15_000, Number(job.stallMs) || Number(config.timeouts?.stallMs) || 600_000);
+        const promptText = buildWorkerPrompt({
+          role: job.role,
+          task: job.task,
+          acceptance: job.acceptance,
+          context: job.context,
+          handoff,
+          permissionProfile: roleInfo.permissionProfile
+        });
+        const res = await entry.client.prompt({
+          text: promptText,
+          cwd: job.workspaceRoot,
+          mcpServers: [],
+          model: job.model,
+          effort: job.effort,
+          timeoutMs,
+          stallTimeoutMs: stallMs,
+          nudgeTimeoutMs: -1,
+          onUpdate: (update) => {
+            job.heartbeatAt = nowIso();
+            lastActivityAt = Date.now();
+            const chunk = updateText(update);
+            if (chunk) partialText = (partialText + chunk).slice(-4000);
+            const label = updateToolLabel(update);
+            if (label && lastTools[lastTools.length - 1] !== label) {
+              lastTools.push(label);
+              if (lastTools.length > 20) lastTools.shift();
+            }
+          }
+        });
+        lastAttempt = { partialText, tools: [...lastTools] };
+        const after = await snapshotWorkspace(job.workspaceRoot, { maxFiles: snapshotMaxFiles });
+        const diff = diffSnapshots(baseline, after, job.workspaceRoot);
+        noteSnapshotUncertainty(job, diff, baseline, after);
+        handoffChanged = diff.changedFiles;
+        handoffDeleted = diff.deletedFiles;
+        job.changedFiles = diff.changedFiles;
+        job.deletedFiles = diff.deletedFiles;
+        entry.sessionId = res.sessionId || entry.client.sessionId;
+        if (job.cancelRequested) {
+          job.attempts.push({ ...attemptLabel, code: 'CANCELLED', message: String(res.text || '').slice(0, 200) });
+          cancelled = true;
+          break;
+        } else if (res.ok) {
+          succeeded = true;
+          job.state = 'done';
+          job.finishedAt = nowIso();
+          job.result = {
+            summary: String(res.text || '').slice(0, Number(config.limit?.maxSummaryChars) || 8000),
+            changedFiles: diff.changedFiles,
+            deletedFiles: diff.deletedFiles,
+            sessionId: entry.sessionId,
+            sessionKey: job.sessionKey,
+            reused: Boolean(res.reused),
+            rounds: res.rounds || entry.client.rounds,
+            deniedTools: res.deniedTools || [],
+            tests: job.tests || []
+          };
+          job.attempts.push({ ...attemptLabel, code: 'DONE', message: '' });
+          updateAgentSuccess(roleInfo.agent);
+          if (!hadOverride) setSticky(job, candidate);
+          break;
+        } else {
+          const failure = classifyFailure(res.error || '', res.stopReason);
+          const message = String(res.error || 'Worker failed');
+          job.attempts.push({ ...attemptLabel, code: failure.code, message: message.slice(0, 500) });
+          recordJobFailure(roleInfo.agent, failure, message);
+          finalFailure = { ...failure, message };
+          job.heartbeatAt = nowIso();
+        }
+      } catch (err) {
+        if (job.cancelRequested) {
+          job.attempts.push({ ...attemptLabel, code: 'CANCELLED', message: 'Cancelled by host' });
+          cancelled = true;
+        } else {
+          const message = String(err?.message || err);
+          const failure = classifyFailure(message);
+          job.attempts.push({ ...attemptLabel, code: failure.code, message: message.slice(0, 500) });
+          recordJobFailure(roleInfo.agent, failure, message);
+          finalFailure = { ...failure, message: message.slice(0, 2000) };
+        }
+        lastAttempt = { partialText, tools: [...lastTools] };
+        try {
+          const after = await snapshotWorkspace(job.workspaceRoot, { maxFiles: snapshotMaxFiles });
+          const diff = diffSnapshots(baseline, after, job.workspaceRoot);
+          noteSnapshotUncertainty(job, diff, baseline, after);
+          handoffChanged = diff.changedFiles;
+          handoffDeleted = diff.deletedFiles;
+          job.changedFiles = diff.changedFiles;
+          job.deletedFiles = diff.deletedFiles;
+        } catch { /* snapshot is best-effort on failure */ }
+      } finally {
+        if (entry) {
+          entry.lastUsedAt = Date.now();
+          entry.lastRealUsedAt = entry.lastUsedAt;
+          entry.policyContext.job = null;
+          if (!entry.sessionId) entry.sessionId = entry.client.sessionId;
+          if (job.cancelRequested || cancelled) {
             try { entry.client.close(); } catch { /* ignore */ }
             sessions.delete(entry.key);
+          } else if (entry.client.closed) {
+            sessions.delete(entry.key);
+          } else {
+            const maxRounds = Math.max(1, Number(config.sessionReuse?.maxRounds) || 20);
+            if (config.sessionReuse?.enabled === false || entry.client.rounds >= maxRounds) {
+              try { entry.client.close(); } catch { /* ignore */ }
+              sessions.delete(entry.key);
+            }
           }
         }
+        lastActivityAt = Date.now();
       }
-      lastActivityAt = Date.now();
-      if ((job.changedFiles?.length || 0) > 0 || (job.deletedFiles?.length || 0) > 0 || job.snapshotIncomplete) {
-        try {
-          markersMod.writeMarker(job.workspaceRoot, job.hostSessionToken, {
-            taskId: job.taskId,
-            clientRequestId: job.clientRequestId,
-            cwd: job.cwd,
-            baseline: baselineMeta,
-            changedFiles: job.changedFiles || [],
-            deletedFiles: job.deletedFiles || [],
-            renamed: [],
-            incomplete: job.snapshotIncomplete === true,
-            incompleteReason: job.snapshotIncomplete ? String(job.snapshotIncompleteReason || '') : '',
-            diffStat: { files: job.changedFiles.length },
-            role: job.role,
-            taskPrompt: String(job.task || '').slice(0, 8000),
-            acceptanceCriteria: String(job.acceptance || '').slice(0, 4000),
-            workerSummary: String(job.result?.summary || job.error?.message || '').slice(0, 4000),
-            contractVersion: CONTRACT_VERSION,
-            createdAt: nowIso()
-          });
-        } catch (err) {
-          job.warnings = [...(job.warnings || []), `marker write failed: ${err?.message || err}`];
-        }
-      }
-      persistJobs();
+      if (job.cancelRequested) { cancelled = true; break; }
     }
+
+    if (cancelled) {
+      job.state = 'cancelled';
+      job.finishedAt = nowIso();
+      job.result = {
+        summary: 'Cancelled by host',
+        changedFiles: job.changedFiles || handoffChanged || [],
+        deletedFiles: job.deletedFiles || handoffDeleted || []
+      };
+    } else if (!succeeded) {
+      job.finishedAt = nowIso();
+      const failure = finalFailure || { code: 'ACP_ERROR', message: 'Worker failed', retryable: false, hint: 'Worker thất bại; đọc error.message để biết chi tiết.' };
+      if (fatalConfigError) {
+        job.state = 'failed';
+        job.error = { ...failure, code: 'ROLE_CONFIG' };
+      } else if (job.attempts.length > 1) {
+        job.state = 'failed';
+        job.error = {
+          code: 'ALL_AGENTS_FAILED',
+          message: `All candidate agents failed for role ${job.role}`,
+          retryable: false,
+          hint: 'Kiểm tra health/cooldown từng agent, chạy orchestrate_health action=reset sau khi khắc phục.',
+          attempts: job.attempts,
+          cause: failure
+        };
+      } else {
+        job.state = /stalled|timeout/i.test(String(failure.code || '')) ? 'stalled' : 'failed';
+        job.error = { ...failure };
+      }
+      job.result = undefined;
+    }
+    if (job.cancelTimer) {
+      clearTimeout(job.cancelTimer);
+      job.cancelTimer = null;
+    }
+    try {
+      if ((job.changedFiles?.length || 0) > 0 || (job.deletedFiles?.length || 0) > 0 || job.snapshotIncomplete) {
+        markersMod.writeMarker(job.workspaceRoot, job.hostSessionToken, {
+          taskId: job.taskId,
+          clientRequestId: job.clientRequestId,
+          cwd: job.cwd,
+          baseline: baselineMeta,
+          changedFiles: job.changedFiles || [],
+          deletedFiles: job.deletedFiles || [],
+          renamed: [],
+          incomplete: job.snapshotIncomplete === true,
+          incompleteReason: job.snapshotIncomplete ? String(job.snapshotIncompleteReason || '') : '',
+          diffStat: { files: job.changedFiles.length },
+          role: job.role,
+          taskPrompt: String(job.task || '').slice(0, 8000),
+          acceptanceCriteria: String(job.acceptance || '').slice(0, 4000),
+          workerSummary: String(job.result?.summary || job.error?.message || '').slice(0, 4000),
+          contractVersion: CONTRACT_VERSION,
+          createdAt: nowIso()
+        });
+      }
+    } catch (err) {
+      job.warnings = [...(job.warnings || []), `marker write failed: ${err?.message || err}`];
+    }
+    persistJobs();
+    armWarmTimer();
   }
 
   let scheduling = false;
@@ -788,6 +1004,9 @@ async function main() {
     if (scheduling || shuttingDown) return;
     scheduling = true;
     try {
+      if (warmRunning && currentWarmEntry?.client) {
+        try { void currentWarmEntry.client.cancel(); } catch { /* warm yields to real jobs */ }
+      }
       for (const job of jobs.values()) {
         if (job.state !== 'queued') continue;
         if (activeWorkspaces.has(job.workspaceRoot)) continue;
@@ -809,6 +1028,178 @@ async function main() {
       }
     } finally {
       scheduling = false;
+    }
+  }
+
+  const WARM_PROMPT = 'Warm-up check: reply with OK only.';
+  let warmTimer = null;
+  let warmInFlight = 0;
+  let warmRunning = false;
+  let currentWarmEntry = null;
+
+  function warmProfileFor(agent) {
+    const wc = config.warmCache || {};
+    if (wc.enabled === false) return null;
+    const profiles = wc.agents && typeof wc.agents === 'object' ? wc.agents : {};
+    const profile = profiles[agent] || profiles[agentFamily(agent)];
+    if (!profile || profile.enabled !== true) return null;
+    const agentCfg = config.agents?.[agent];
+    if (!agentCfg || agentCfg.enabled === false) return null;
+    return profile;
+  }
+  function hostPointerFresh(workspaceRoot, hostSessionToken) {
+    const wc = config.warmCache || {};
+    const activeMinutes = Math.max(1, Number(wc.hostActiveMinutes) || 120);
+    try {
+      const key = process.platform === 'win32' ? String(workspaceRoot).toLowerCase() : String(workspaceRoot);
+      const pointerPath = path.join(getCacheDir(), `host-pointer-${sha256(key, 16)}.json`);
+      const data = JSON.parse(fs.readFileSync(pointerPath, 'utf8'));
+      const sessionsData = data?.schemaVersion === 2 && data?.sessions && typeof data.sessions === 'object' && !Array.isArray(data.sessions)
+        ? data.sessions
+        : null;
+      if (!sessionsData) return false;
+      const info = sessionsData[hostSessionToken];
+      if (!info || typeof info !== 'object') return false;
+      const ts = Date.parse(String(info.ts || ''));
+      if (!Number.isFinite(ts) || Date.now() - ts > activeMinutes * 60_000) return false;
+      const pid = Number(info.pid) || 0;
+      if (pid > 0 && !pidAlive(pid)) return false;
+      return true;
+    } catch { return false; }
+  }
+  function warmIntervalMsFor(profile) {
+    const wc = config.warmCache || {};
+    const minMs = Math.max(1, Number(wc.minIntervalSeconds) || 60) * 1000;
+    const ttlMin = Math.max(0.01, Number(profile.ttlMinutes) || 5);
+    const intervalMin = Math.max(0.01, Number(profile.warmIntervalMinutes) || ttlMin * 0.7);
+    return Math.max(minMs, Math.round(intervalMin * 60_000));
+  }
+  function warmSessionEligible(entry, now) {
+    const profile = warmProfileFor(entry.agent);
+    if (!profile) return null;
+    if (!entry.client || entry.client.closed) return null;
+    const h = agentHealth[entry.agent];
+    if (h) {
+      if (h.cooldownUntil && h.cooldownUntil > now) return null;
+      const threshold = Math.max(1, Number(config.health?.failureThreshold) || 3);
+      if (Number(h.consecutiveFailures) >= threshold) return null;
+    }
+    if (!hostPointerFresh(entry.workspaceRoot, entry.hostSessionToken)) return null;
+    const maxHours = Math.max(0.01, Number(profile.maxHours) || 8);
+    const lastReal = Number(entry.lastRealUsedAt || entry.createdAt || 0);
+    if (now - lastReal > maxHours * 60 * 60_000) return null;
+    const maxWarmRounds = Math.max(0, Number(profile.maxWarmRounds ?? 120));
+    if (Number(entry.warmRounds || 0) >= maxWarmRounds) return null;
+    return profile;
+  }
+  function nextWarmDue(entry, profile, now) {
+    const interval = warmIntervalMsFor(profile);
+    const base = Number(entry.lastWarmAt || 0) > 0 ? Number(entry.lastWarmAt) : Number(entry.lastRealUsedAt || entry.createdAt || now);
+    return Math.max(0, base + interval, Number(entry.warmBackoffUntil || 0));
+  }
+  function activeJobForSession(entry) {
+    return [...jobs.values()].some((j) => j.sessionKey === entry.key && ['starting', 'running', 'waiting_permission'].includes(j.state));
+  }
+  function anyActiveJob() {
+    return [...jobs.values()].some((j) => !TERMINAL.has(j.state));
+  }
+  function warmCandidates(now) {
+    const wc = config.warmCache || {};
+    const maxSessions = Math.max(1, Number(wc.maxWarmSessions) || 1);
+    const out = [];
+    for (const entry of sessions.values()) {
+      const profile = warmSessionEligible(entry, now);
+      if (!profile) continue;
+      if (activeJobForSession(entry)) continue;
+      out.push({ entry, profile, due: nextWarmDue(entry, profile, now) });
+    }
+    out.sort((a, b) => Number(b.entry.lastRealUsedAt || 0) - Number(a.entry.lastRealUsedAt || 0) || a.due - b.due);
+    return out.slice(0, maxSessions);
+  }
+  function warmBlockedNow() {
+    const wc = config.warmCache || {};
+    const maxConcurrent = Math.max(1, Number(wc.maxConcurrentWarm) || 1);
+    if (warmRunning || warmInFlight >= maxConcurrent) return true;
+    if (anyActiveJob()) return true;
+    const minFreeMemMB = Number(wc.minFreeMemMB) || 0;
+    if (minFreeMemMB > 0) {
+      try {
+        if (os.freemem() / (1024 * 1024) < minFreeMemMB) return true;
+      } catch { /* ignore platform metric errors */ }
+    }
+    return false;
+  }
+  function armWarmTimer() {
+    if (shuttingDown) return;
+    if (warmTimer) { clearTimeout(warmTimer); warmTimer = null; }
+    const wc = config.warmCache || {};
+    if (wc.enabled === false) return;
+    const now = Date.now();
+    const candidates = warmCandidates(now);
+    const minMs = Math.max(1, Number(wc.minIntervalSeconds) || 60) * 1000;
+    if (candidates.length === 0) {
+      if (sessions.size > 0) {
+        warmTimer = setTimeout(() => { warmTimer = null; void runWarmTick(); }, Math.min(minMs, 5 * 60_000));
+        warmTimer.unref?.();
+      }
+      return;
+    }
+    let next = Infinity;
+    for (const c of candidates) if (c.due < next) next = c.due;
+    const delayMs = warmBlockedNow() ? minMs : Math.max(50, Math.min(next - now, 5 * 60_000));
+    warmTimer = setTimeout(() => { warmTimer = null; void runWarmTick(); }, delayMs);
+    warmTimer.unref?.();
+  }
+  function noteWarmFailure(entry, profile, message, res = null) {
+    const failure = classifyFailure(message, res?.stopReason || '');
+    recordJobFailure(entry.agent, failure, message);
+    entry.warmFailures = Number(entry.warmFailures || 0) + 1;
+    const interval = warmIntervalMsFor(profile);
+    entry.warmBackoffUntil = Date.now() + Math.min(interval * 4, interval * Math.pow(2, entry.warmFailures));
+  }
+  async function runWarmTick() {
+    if (shuttingDown) return;
+    const wc = config.warmCache || {};
+    if (wc.enabled === false) return;
+    if (warmBlockedNow()) { armWarmTimer(); return; }
+    const now = Date.now();
+    const due = warmCandidates(now).filter((c) => c.due <= now);
+    if (due.length === 0) { armWarmTimer(); return; }
+    const { entry, profile } = due[0];
+    warmRunning = true;
+    warmInFlight += 1;
+    currentWarmEntry = entry;
+    const beforeRounds = entry.client.rounds;
+    const timeoutMs = Math.max(15_000, Math.min(30_000, Math.round(warmIntervalMsFor(profile) * 0.8)));
+    try {
+      const res = await entry.client.prompt({
+        text: WARM_PROMPT,
+        cwd: entry.workspaceRoot,
+        mcpServers: [],
+        model: '',
+        effort: '',
+        timeoutMs,
+        stallTimeoutMs: Math.max(10_000, Math.floor(timeoutMs * 0.7)),
+        nudgeTimeoutMs: -1
+      });
+      if (res && res.ok) {
+        entry.warmRounds = Number(entry.warmRounds || 0) + 1;
+        entry.lastWarmAt = Date.now();
+        entry.lastUsedAt = entry.lastWarmAt;
+        entry.warmFailures = 0;
+        entry.warmBackoffUntil = 0;
+      } else {
+        noteWarmFailure(entry, profile, String(res?.error || 'Warm-up failed'), res);
+      }
+    } catch (err) {
+      noteWarmFailure(entry, profile, String(err?.message || err));
+    } finally {
+      try { entry.client.rounds = beforeRounds; } catch { /* ignore */ }
+      currentWarmEntry = null;
+      if (entry.client?.closed && sessions.get(entry.key) === entry) sessions.delete(entry.key);
+      warmInFlight = Math.max(0, warmInFlight - 1);
+      warmRunning = false;
+      armWarmTimer();
     }
   }
 
@@ -926,7 +1317,8 @@ async function main() {
         agents,
         sessions: [...sessions.values()].map((s) => ({
           key: s.key, agent: s.agent, workerAgent: s.workerAgent, role: s.role,
-          workspaceRoot: s.workspaceRoot, sessionId: s.sessionId, rounds: s.client.rounds, lastUsedAt: s.lastUsedAt
+          workspaceRoot: s.workspaceRoot, sessionId: s.sessionId, rounds: s.client.rounds,
+          warmRounds: s.warmRounds || 0, lastWarmAt: s.lastWarmAt || null, lastUsedAt: s.lastUsedAt
         })),
         jobs: {
           total: jobs.size,
@@ -990,6 +1382,7 @@ async function main() {
           const binary = getAgentBinary(agentCfg);
           const requiredWorkers = new Set([agentCfg?.workerAgent || 'orchestrator-worker']);
           for (const roleCfg of Object.values(getRoles(config))) {
+            if (roleCfg?.workerAgent) requiredWorkers.add(roleCfg.workerAgent);
             if (roleCfg?.agent) requiredWorkers.add(roleCfg.agent);
           }
           const workerAgentsAvailable = agentWorkerDefinitionsAvailable(name, [...requiredWorkers]);
@@ -1110,7 +1503,7 @@ async function main() {
       const list = [...sessions.values()]
         .filter((s) => hostTokenMatches(s.hostSessionToken, body.hostSessionToken))
         .filter((s) => (!cwdFilter || s.workspaceRoot === cwdFilter))
-        .map((s) => ({ key: s.key, agent: s.agent, workerAgent: s.workerAgent, role: s.role, workspaceRoot: s.workspaceRoot, sessionId: s.sessionId, rounds: s.client.rounds, lastUsedAt: s.lastUsedAt }));
+        .map((s) => ({ key: s.key, agent: s.agent, workerAgent: s.workerAgent, role: s.role, workspaceRoot: s.workspaceRoot, sessionId: s.sessionId, rounds: s.client.rounds, warmRounds: s.warmRounds || 0, lastWarmAt: s.lastWarmAt || null, lastUsedAt: s.lastUsedAt }));
       send(200, { ok: true, sessions: list });
       return;
     }

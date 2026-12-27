@@ -67,7 +67,23 @@ export const DEFAULT_CONFIG = Object.freeze({
   sessionReuse: {
     enabled: true,
     maxRounds: 20,
-    idleTimeoutMinutes: 30
+    idleTimeoutMinutes: 30,
+    sticky: true
+  },
+  failover: {
+    enabled: true,
+    handoffEnabled: true,
+    handoffMaxChars: 6000
+  },
+  warmCache: {
+    enabled: false,
+    maxWarmSessions: 1,
+    maxConcurrentWarm: 1,
+    minIntervalSeconds: 60,
+    hostActiveMinutes: 120,
+    agents: {
+      claude: { enabled: true, ttlMinutes: 5, warmIntervalMinutes: 3.5, maxHours: 8, maxWarmRounds: 120 }
+    }
   },
   health: {
     cooldownMinutes: 30,
@@ -122,6 +138,7 @@ export function loadConfig(explicitPath = '') {
     cfg.roles = merge(cfg.roles || {}, fileCfg.roleWorkers);
   }
   if (process.env.ORCHESTRATOR_ENABLED === '0') cfg.enabled = false;
+  for (const role of Object.keys(cfg.roles || {})) getRoleCandidates(cfg, role);
   return { config: cfg, configPath: cfgPath };
 }
 
@@ -145,6 +162,10 @@ export function getDaemonStatePath() {
 
 export function getJobsPath() {
   return path.join(getCacheDir(), 'jobs.json');
+}
+
+export function getStickyPath() {
+  return path.join(getCacheDir(), 'sticky.json');
 }
 
 export function sha256(value, len = 16) {
@@ -271,26 +292,90 @@ export function resolveRoleRuntime(roleInfo) {
   };
 }
 
+function defaultCandidateAgent(config) {
+  return Object.keys(config.agents || {}).find((k) => config.agents[k]?.enabled !== false) || 'claude';
+}
+
+function normalizeCandidateModel(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error('candidate model is required (use "inherit" for agent default)');
+  }
+  const trimmed = raw.trim();
+  return trimmed.toLowerCase() === 'inherit' ? 'inherit' : trimmed;
+}
+
+function resolveCandidateAgent(config, raw, label) {
+  const name = String(raw || '').trim();
+  if (!name) throw new Error(`${label}: agent is required`);
+  const agent = resolveAgentKey(config, name);
+  if (!config.agents?.[agent]) throw new Error(`${label}: unknown agent "${name}"`);
+  return agent;
+}
+
+export function getRoleCandidates(config, role) {
+  const roles = getRoles(config);
+  if (!Object.prototype.hasOwnProperty.call(roles, role)) {
+    throw new Error(`Unsupported role "${role}" (configured: ${Object.keys(roles).join(', ') || 'none'})`);
+  }
+  const roleCfg = roles[role] || {};
+  const hasCandidates = Object.prototype.hasOwnProperty.call(roleCfg, 'candidates');
+  if (hasCandidates) {
+    if (!Array.isArray(roleCfg.candidates)) throw new Error(`roles.${role}.candidates must be an array`);
+    if (roleCfg.candidates.length === 0) throw new Error(`roles.${role}.candidates must contain at least one candidate`);
+    const list = [];
+    for (let i = 0; i < roleCfg.candidates.length; i += 1) {
+      const c = roleCfg.candidates[i];
+      const label = `roles.${role}.candidates[${i}]`;
+      if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error(`${label} must be an object`);
+      if (!Object.prototype.hasOwnProperty.call(c, 'model')) {
+        throw new Error(`${label}: model is required (use "inherit" for agent default)`);
+      }
+      const agent = resolveCandidateAgent(config, c.agent, label);
+      const model = normalizeCandidateModel(c.model);
+      if (config.agents?.[agent]?.enabled === false) continue;
+      list.push({ agent, model, effort: String(c.effort || '').trim() });
+    }
+    if (list.length === 0) throw new Error(`roles.${role} has no enabled candidates`);
+    return list;
+  }
+  return [{ agent: defaultCandidateAgent(config), model: 'inherit', effort: '' }];
+}
+
 export function resolveRoleWorker(config, role, agentOverride = '') {
   const roles = getRoles(config);
   if (!Object.prototype.hasOwnProperty.call(roles, role)) {
     throw new Error(`Unsupported role "${role}" (configured: ${Object.keys(roles).join(', ') || 'none'})`);
   }
   const roleCfg = roles[role] || {};
-  let agentKey;
-  if (agentOverride) {
-    const resolvedKey = resolveAgentKey(config, agentOverride);
-    if (!config.agents?.[resolvedKey]) throw new Error(`Agent "${agentOverride}" is not configured`);
-    agentKey = resolvedKey;
+  let candidate;
+  if (typeof agentOverride === 'string' && agentOverride.trim()) {
+    const agentKey = resolveAgentKey(config, agentOverride);
+    if (!config.agents?.[agentKey]) throw new Error(`Agent "${agentOverride}" is not configured`);
+    candidate = { agent: agentKey, model: 'inherit', effort: '' };
+  } else if (agentOverride && typeof agentOverride === 'object') {
+    const agentKey = agentOverride.agent
+      ? resolveAgentKey(config, agentOverride.agent)
+      : getRoleCandidates(config, role)[0].agent;
+    if (!config.agents?.[agentKey]) throw new Error(`Agent "${agentOverride.agent}" is not configured`);
+    candidate = {
+      agent: agentKey,
+      model: normalizeCandidateModel(agentOverride.model === undefined ? 'inherit' : agentOverride.model),
+      effort: String(agentOverride.effort || '').trim()
+    };
   } else {
-    agentKey = Object.keys(config.agents || {}).find((k) => config.agents[k]?.enabled !== false) || 'claude';
+    [candidate] = getRoleCandidates(config, role);
   }
+  const agentKey = candidate.agent;
   const agentCfg = config.agents?.[agentKey] || {};
   if (agentCfg.enabled === false) throw new Error(`Agent "${agentKey}" is disabled`);
+  const modelSpec = candidate.model;
+  const model = modelSpec === 'inherit' ? String(agentCfg.model || '') : modelSpec;
   return {
     agent: agentKey,
     agentCfg,
-    workerAgent: roleCfg.agent || agentCfg.workerAgent || 'orchestrator-worker',
+    model,
+    effort: candidate.effort || String(agentCfg.effort || ''),
+    workerAgent: roleCfg.workerAgent || roleCfg.agent || agentCfg.workerAgent || 'orchestrator-worker',
     permissionProfile: roleCfg.permissionProfile || agentCfg.permissionProfile || 'workspace-write'
   };
 }

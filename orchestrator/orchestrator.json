@@ -66,9 +66,38 @@
     }
   },
   "roles": {
-    "implement": { "agent": "orchestrator-worker", "permissionProfile": "workspace-write" },
-    "research": { "agent": "orchestrator-researcher", "permissionProfile": "readonly" },
-    "plan": { "agent": "orchestrator-researcher", "permissionProfile": "readonly" }
+    "implement": {
+      "workerAgent": "orchestrator-worker",
+      "permissionProfile": "workspace-write",
+      "candidates": [
+        { "agent": "claude", "model": "inherit", "effort": "" },
+        { "agent": "codex", "model": "inherit" },
+        { "agent": "omp", "model": "inherit" },
+        { "agent": "opencode", "model": "inherit" }
+      ]
+    },
+    "research": {
+      "workerAgent": "orchestrator-researcher",
+      "permissionProfile": "readonly",
+      "candidates": [
+        { "agent": "antigravity", "model": "byom/claude-sonnet-5" },
+        { "agent": "claude", "model": "inherit" },
+        { "agent": "codex", "model": "inherit" },
+        { "agent": "omp", "model": "inherit" },
+        { "agent": "opencode", "model": "inherit" }
+      ]
+    },
+    "plan": {
+      "workerAgent": "orchestrator-researcher",
+      "permissionProfile": "readonly",
+      "candidates": [
+        { "agent": "antigravity", "model": "byom/claude-sonnet-5" },
+        { "agent": "claude", "model": "inherit" },
+        { "agent": "codex", "model": "inherit" },
+        { "agent": "omp", "model": "inherit" },
+        { "agent": "opencode", "model": "inherit" }
+      ]
+    }
   },
   "permissions": {
     "workspaceOnly": true,
@@ -99,5 +128,16 @@
     "waitMaxMs": 45000,
     "cancelGraceMs": 5000
   },
-  "sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 30 }
+  "failover": { "enabled": true, "handoffEnabled": true, "handoffMaxChars": 6000 },
+  "sessionReuse": { "enabled": true, "maxRounds": 20, "idleTimeoutMinutes": 30, "sticky": true },
+  "warmCache": {
+    "enabled": true,
+    "maxWarmSessions": 1,
+    "maxConcurrentWarm": 1,
+    "minIntervalSeconds": 60,
+    "hostActiveMinutes": 120,
+    "agents": {
+      "claude": { "enabled": true, "ttlMinutes": 5, "warmIntervalMinutes": 3.5, "maxHours": 8, "maxWarmRounds": 120 }
+    }
+  }
 }

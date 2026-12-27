@@ -13,6 +13,7 @@ const pendingPerm = new Map();
 const sessions = new Map();
 const sessionConfig = new Map();
 let activeSlow = null;
+let warmFailedOnce = false;
 
 function send(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -43,7 +44,29 @@ async function handlePrompt(msg) {
   const text = String(msg.params?.prompt?.[0]?.text || '');
   const count = (sessions.get(sessionId) || 0) + 1;
   sessions.set(sessionId, count);
-  log({ type: 'prompt', sessionId, text: text.slice(0, 200), count });
+  log({ type: 'prompt', sessionId, text: text.slice(0, 8000), count });
+  if (process.env.FAKE_ACP_FAIL === 'spawn') {
+    process.stderr.write('claude is not installed\n');
+    process.exit(1);
+    return;
+  }
+  if (text.includes('Warm-up check') && process.env.FAKE_ACP_WARM_FAIL_ONCE === '1' && !warmFailedOnce) {
+    warmFailedOnce = true;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'warm response truncated' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'max_tokens' } });
+    return;
+  }
+  if (process.env.FAKE_ACP_FAIL === 'quota' || text.includes('FAIL_QUOTA')) {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: text.includes('FAIL_AFTER_WRITE') ? 'partial work done before quota failure' : 'HTTP 429 Too Many Requests: quota exceeded' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  if (text.includes('FAIL_AFTER_WRITE') && process.env.FAKE_ACP_FAIL_AFTER_WRITE === '1') {
+    fs.writeFileSync(path.join(workspace, 'handoff-marker.txt'), 'partial from failed attempt', 'utf8');
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HTTP 429 Too Many Requests: quota exceeded after partial write' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    return;
+  }
   if (text.includes('SPAWN_FAIL_STACK')) {
     process.stderr.write('Error at foo (src/a.js:401:5)\n see auth-service/rate-limit.ts:429\n');
     process.exit(1);
@@ -67,9 +90,16 @@ async function handlePrompt(msg) {
     send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'max_tokens' } });
     return;
   }
+  if (text.includes('DELAY_OK')) {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DELAY_OK_DONE' } } } });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    return;
+  }
   if (text.includes('SLOW_TASK')) {
+    const slowMs = text.includes('SLOW_TASK_SHORT') ? 3000 : 8000;
     activeSlow = { sessionId, msg };
-    await new Promise((resolve) => setTimeout(resolve, 8000));
+    await new Promise((resolve) => setTimeout(resolve, slowMs));
     if (activeSlow?.msg === msg) {
       activeSlow = null;
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });

@@ -101,7 +101,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         task: { type: 'string', description: 'Clear task description and constraints.' },
-        role: { type: 'string', enum: ['implement', 'research', 'plan'], description: 'implement = write-capable worker; research/plan = read-only researcher.' },
+        role: { type: 'string', description: 'Configured role name (defaults: implement = write-capable worker, research/plan = read-only researcher; custom roles allowed in orchestrator.json).' },
         cwd: { type: 'string', description: 'Workspace root (defaults to host working directory).' },
         acceptance: { type: 'string', description: 'Acceptance criteria / verification expected.' },
         context: { type: 'string', description: 'Extra context or file hints.' },

@@ -7,7 +7,8 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 import { createPermissionPolicy } from '../orchestrator/permission-policy.mjs';
-import { canonicalSessionKey, canonicalWorkspaceRoot, getRoles, loadConfig, resolveAgentKey, resolveAgentMode, resolveRoleRuntime, sha256 } from '../orchestrator/config.mjs';
+import { canonicalSessionKey, canonicalWorkspaceRoot, getRoleCandidates, getRoles, loadConfig, resolveAgentKey, resolveAgentMode, resolveRoleRuntime, resolveRoleWorker, sha256 } from '../orchestrator/config.mjs';
+import { buildHandoff, buildWorkerPrompt } from '../orchestrator/prompts.mjs';
 import * as markers from '../templates/hooks/common/review-gate-delegated.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -393,6 +394,9 @@ test('MCP proxy lists tools and classifies without spawning worker', async () =>
   assert.ok(byId[2].result.tools.some((t) => t.name === 'orchestrate_dispatch'));
   const healthTool = byId[2].result.tools.find((t) => t.name === 'orchestrate_health');
   assert.ok(healthTool?.inputSchema?.properties?.agent, 'orchestrate_health schema must accept optional agent');
+  const dispatchTool = byId[2].result.tools.find((t) => t.name === 'orchestrate_dispatch');
+  assert.equal(dispatchTool?.inputSchema?.properties?.role?.type, 'string');
+  assert.equal(dispatchTool?.inputSchema?.properties?.role?.enum, undefined, 'role schema must accept custom roles, not a fixed enum');
   assert.match(byId[3].result.content[0].text, /"recommendation":"direct"/);
   assert.match(byId[4].result.content[0].text, /"recommendation":"delegate"/);
 
@@ -900,12 +904,12 @@ test('daemon runs async jobs, reuses session, denies unsafe writes, cancels and 
     assert.deepEqual(Object.keys(probeOne.agents), ['claude']);
     await assert.rejects(() => daemonRequest('/health', { action: 'probe', agent: 'missing-agent' }), (err) => err.status === 404);
   } finally {
+    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
     delete process.env.TEST_SECRET_LEAK;
     if (prevOrchestratorCache === undefined) delete process.env.ORCHESTRATOR_CACHE_DIR;
     else process.env.ORCHESTRATOR_CACHE_DIR = prevOrchestratorCache;
     if (prevOrchestratorConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
     else process.env.ORCHESTRATOR_CONFIG = prevOrchestratorConfig;
-    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
   }
 });
 
@@ -1088,10 +1092,697 @@ test('daemon surfaces truncated snapshots and classifies spawn/protocol failures
     assert.equal(sSpawn.state, 'failed');
     assert.equal(sSpawn.error?.code, 'ACP_SPAWN_ERROR', JSON.stringify(sSpawn.error));
   } finally {
+    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
     if (prevCache === undefined) delete process.env.ORCHESTRATOR_CACHE_DIR;
     else process.env.ORCHESTRATOR_CACHE_DIR = prevCache;
     if (prevConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
     else process.env.ORCHESTRATOR_CONFIG = prevConfig;
+  }
+});
+
+test('role candidates require agent and model and resolve per-candidate runtime', () => {
+  const baseAgents = {
+    claude: { enabled: true, acp: { bin: 'claude-agent-acp', args: [] }, workerAgent: 'orchestrator-worker', permissionProfile: 'workspace-write', model: '', effort: '' },
+    codex: { enabled: true, acp: { bin: 'codex-acp', args: [] }, workerAgent: 'orchestrator-worker', permissionProfile: 'workspace-write', model: 'gpt-5.4', effort: '' }
+  };
+  const cfg = {
+    version: 1,
+    agents: baseAgents,
+    roles: {
+      implement: {
+        workerAgent: 'orchestrator-worker',
+        permissionProfile: 'workspace-write',
+        candidates: [
+          { agent: 'claude', model: 'inherit', effort: 'high' },
+          { agent: 'codex', model: 'gpt-5.4' }
+        ]
+      },
+      custom: {
+        workerAgent: 'orchestrator-worker',
+        permissionProfile: 'workspace-write',
+        candidates: [{ agent: 'codex', model: 'inherit' }]
+      }
+    }
+  };
+  const candidates = getRoleCandidates(cfg, 'implement');
+  assert.deepEqual(candidates, [
+    { agent: 'claude', model: 'inherit', effort: 'high' },
+    { agent: 'codex', model: 'gpt-5.4', effort: '' }
+  ]);
+  const inherited = resolveRoleWorker(cfg, 'implement', candidates[0]);
+  assert.equal(inherited.agent, 'claude');
+  assert.equal(inherited.model, '');
+  assert.equal(inherited.effort, 'high');
+  const codex = resolveRoleWorker(cfg, 'implement', candidates[1]);
+  assert.equal(codex.agent, 'codex');
+  assert.equal(codex.model, 'gpt-5.4');
+  const custom = resolveRoleWorker(cfg, 'custom', getRoleCandidates(cfg, 'custom')[0]);
+  assert.equal(custom.model, 'gpt-5.4', 'inherit must use the agent default model');
+  assert.throws(() => getRoleCandidates({ ...cfg, roles: { implement: { candidates: [{ agent: 'claude' }] } } }, 'implement'), /model is required/);
+  assert.throws(() => getRoleCandidates({ ...cfg, roles: { implement: { candidates: [{ model: 'x' }] } } }, 'implement'), /agent is required/);
+  assert.throws(() => getRoleCandidates({ ...cfg, roles: { implement: { candidates: [{ agent: 'missing', model: 'x' }] } } }, 'implement'), /unknown agent/);
+  assert.throws(() => getRoleCandidates({ ...cfg, roles: { implement: { candidates: [] } } }, 'implement'), /at least one candidate/);
+  assert.throws(() => getRoleCandidates({ ...cfg, roles: { implement: { candidates: 'claude' } } }, 'implement'), /must be an array/);
+  const disabledCfg = { ...cfg, agents: { ...baseAgents, codex: { ...baseAgents.codex, enabled: false } } };
+  assert.deepEqual(getRoleCandidates(disabledCfg, 'implement').map((c) => c.agent), ['claude'], 'disabled candidates are skipped, not fatal');
+  assert.throws(() => getRoleCandidates({ ...cfg, agents: { ...baseAgents, claude: { ...baseAgents.claude, enabled: false }, codex: { ...baseAgents.codex, enabled: false } } }, 'implement'), /no enabled candidates/);
+  const badCfgPath = path.join(tempDir('config-invalid'), 'orchestrator.json');
+  fs.writeFileSync(badCfgPath, JSON.stringify({ version: 1, roles: { implement: { candidates: [{ agent: 'ghost', model: 'x' }] } } }), 'utf8');
+  assert.throws(() => loadConfig(badCfgPath), /unknown agent/i, 'invalid roles must fail at load time');
+  const writableCustom = buildWorkerPrompt({ role: 'refactor', permissionProfile: 'workspace-write', task: 'refactor it' });
+  assert.match(writableCustom, /Role: implementer \(workspace-write\)/, 'custom writable roles must not get the read-only role line');
+  const readonlyCustom = buildWorkerPrompt({ role: 'audit', permissionProfile: 'readonly', task: 'audit it' });
+  assert.match(readonlyCustom, /Role: read-only researcher\/planner/);
+  const longHandoff = buildHandoff({
+    attempts: [{ agent: 'claude', code: 'ACP_ERROR', message: 'boom' }],
+    changedFiles: Array.from({ length: 120 }, (_, i) => `src/very/long/path/file-${i}.js`),
+    partialText: `HEAD-${'x'.repeat(3000)}-TAIL-MARKER`,
+    maxChars: 1200
+  });
+  assert.match(longHandoff, /TAIL-MARKER/, 'partial output tail must survive handoff truncation');
+  assert.ok(longHandoff.length <= 1200);
+});
+
+test('daemon failover rotates candidates, keeps sticky session, hands off context, and reports all-failed', async () => {
+  const workspace = tempDir('daemon-failover-workspace');
+  const cache = tempDir('daemon-failover-cache');
+  const logPath = path.join(cache, 'fake-acp.log');
+  const configPath = path.join(cache, 'orchestrator.json');
+  const baseEnv = { FAKE_ACP_WORKSPACE: workspace, FAKE_ACP_LOG: logPath };
+  const agentEntry = (env, extra = {}) => ({
+    enabled: true,
+    acp: { bin: process.execPath, args: [FAKE_ACP] },
+    env: { ...baseEnv, ...env },
+    workerAgent: 'orchestrator-worker',
+    permissionProfile: 'workspace-write',
+    mcp: { mode: 'off' },
+    ...extra
+  });
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    enabled: true,
+    agents: {
+      claude: agentEntry({ FAKE_ACP_FAIL: 'quota' }),
+      codex: agentEntry({ FAKE_ACP_FAIL_AFTER_WRITE: '1' }, { mode: 'workspace-write' }),
+      omp: agentEntry({}, { mode: 'default' })
+    },
+    roles: {
+      implement: {
+        workerAgent: 'orchestrator-worker',
+        permissionProfile: 'workspace-write',
+        candidates: [
+          { agent: 'claude', model: 'inherit' },
+          { agent: 'codex', model: 'gpt-5.4' },
+          { agent: 'omp', model: 'inherit' }
+        ]
+      },
+      customwrite: {
+        workerAgent: 'orchestrator-worker',
+        permissionProfile: 'workspace-write',
+        candidates: [
+          { agent: 'codex', model: 'gpt-5.4' }
+        ]
+      }
+    },
+    failover: { enabled: true, handoffEnabled: true, handoffMaxChars: 6000 },
+    permissions: { workspaceOnly: true, denyPaths: ['.env', '**/*.pem'], denyShellPatterns: ['rm\\s+-rf'] },
+    timeouts: { initMs: 15000, taskMs: 30000, stallMs: 15000, waitMaxMs: 5000, cancelGraceMs: 1000 },
+    sessionReuse: { enabled: true, maxRounds: 20, idleTimeoutMinutes: 30, sticky: true }
+  }, null, 2), 'utf8');
+  const prevCache = process.env.ORCHESTRATOR_CACHE_DIR;
+  const prevConfig = process.env.ORCHESTRATOR_CONFIG;
+  process.env.ORCHESTRATOR_CACHE_DIR = cache;
+  process.env.ORCHESTRATOR_CONFIG = configPath;
+  const { daemonRequest } = await import('../orchestrator/daemon-client.mjs');
+  const terminal = ['done', 'failed', 'cancelled', 'stalled', 'interrupted', 'expired'];
+  async function waitTerminal(taskId, token) {
+    for (let i = 0; i < 30; i++) {
+      const s = await daemonRequest('/wait', { taskId, hostSessionToken: token, waitMs: 1000 });
+      if (terminal.includes(s.state)) return s;
+    }
+    throw new Error('job did not finish');
+  }
+  try {
+    const d1 = await daemonRequest('/dispatch', {
+      task: 'WRITE_PATH:failover.txt\nCONTENT:from-codex',
+      role: 'implement',
+      cwd: workspace,
+      hostSessionToken: 'host-a'
+    });
+    const s1 = await waitTerminal(d1.taskId, 'host-a');
+    assert.equal(s1.state, 'done', JSON.stringify(s1.error));
+    assert.equal(s1.agent, 'codex');
+    assert.equal(s1.model, 'gpt-5.4');
+    assert.equal(fs.readFileSync(path.join(workspace, 'failover.txt'), 'utf8'), 'from-codex');
+    assert.equal(s1.attempts.length, 2);
+    assert.equal(s1.attempts[0].agent, 'claude');
+    assert.equal(s1.attempts[0].code, 'AGENT_QUOTA');
+    assert.equal(s1.attempts[1].agent, 'codex');
+    assert.equal(s1.attempts[1].code, 'DONE');
+    const stickySaved = JSON.parse(fs.readFileSync(path.join(cache, 'sticky.json'), 'utf8'));
+    assert.ok(Object.values(stickySaved.sticky).some((v) => v.agent === 'codex' && v.model === 'gpt-5.4'), 'sticky must record the winning candidate');
+
+    const d2 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'host-a' });
+    const s2 = await waitTerminal(d2.taskId, 'host-a');
+    assert.equal(s2.state, 'done', JSON.stringify(s2.error));
+    assert.equal(s2.agent, 'codex', 'sticky candidate must be used first for the same host session + role');
+    assert.equal(s2.result.reused, true, 'sticky agent session must be reused');
+    assert.equal(s2.result.sessionId, s1.result.sessionId);
+
+    const dOverride = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', agent: 'omp', cwd: workspace, hostSessionToken: 'host-a' });
+    const sOverride = await waitTerminal(dOverride.taskId, 'host-a');
+    assert.equal(sOverride.state, 'done', JSON.stringify(sOverride.error));
+    assert.equal(sOverride.agent, 'omp');
+    const stickyAfterOverride = JSON.parse(fs.readFileSync(path.join(cache, 'sticky.json'), 'utf8'));
+    assert.ok(Object.values(stickyAfterOverride.sticky).some((v) => v.agent === 'codex'), 'per-job override must not overwrite sticky');
+    const dAfterOverride = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'host-a' });
+    const sAfterOverride = await waitTerminal(dAfterOverride.taskId, 'host-a');
+    assert.equal(sAfterOverride.agent, 'codex', 'sticky must remain the last non-override winner');
+
+    const d3 = await daemonRequest('/dispatch', {
+      task: 'FAIL_AFTER_WRITE',
+      role: 'implement',
+      agent: 'codex',
+      cwd: workspace,
+      hostSessionToken: 'host-b'
+    });
+    const s3 = await waitTerminal(d3.taskId, 'host-b');
+    assert.equal(s3.state, 'done', JSON.stringify(s3.error));
+    assert.equal(s3.agent, 'omp');
+    assert.deepEqual(s3.attempts.map((a) => `${a.agent}:${a.code}`), ['codex:AGENT_QUOTA', 'claude:AGENT_UNAVAILABLE', 'omp:DONE']);
+    assert.ok(s3.changedFiles.includes('handoff-marker.txt'), 'cumulative job diff must include partial work from failed attempt');
+    const fakeLog = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const handoffPrompts = fakeLog.filter((e) => e.type === 'prompt' && /Handoff from previous agent/.test(e.text || ''));
+    assert.ok(handoffPrompts.length >= 1, 'fallback agent must receive a handoff section');
+    assert.ok(handoffPrompts.some((e) => /handoff-marker\.txt/.test(e.text || '') && /Previous attempts/.test(e.text || '')), 'handoff must include changed files and previous attempts');
+    assert.ok(handoffPrompts.some((e) => /Last partial output/.test(e.text || '') && /quota exceeded after partial write/.test(e.text || '')), 'handoff must include partial output from the failed attempt');
+
+    const d4 = await daemonRequest('/dispatch', { task: 'FAIL_QUOTA', role: 'implement', cwd: workspace, hostSessionToken: 'host-c' });
+    const s4 = await waitTerminal(d4.taskId, 'host-c');
+    assert.equal(s4.state, 'failed');
+    assert.equal(s4.error?.code, 'ALL_AGENTS_FAILED');
+    assert.equal(s4.error?.attempts?.length, 3);
+    assert.deepEqual(s4.error.attempts.map((a) => a.agent).sort(), ['claude', 'codex', 'omp']);
+
+    await daemonRequest('/health', { action: 'reset' });
+    const d5 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'host-d' });
+    const s5 = await waitTerminal(d5.taskId, 'host-d');
+    assert.equal(s5.state, 'done', JSON.stringify(s5.error));
+    assert.equal(s5.attempts[0].agent, 'claude', 'previously failed agents must be revisited in rotation');
+    assert.equal(s5.agent, 'codex');
+
+    const dCustom = await daemonRequest('/dispatch', { task: 'CUSTOM_ROLE_OK', role: 'customwrite', cwd: workspace, hostSessionToken: 'host-custom' });
+    const sCustom = await waitTerminal(dCustom.taskId, 'host-custom');
+    assert.equal(sCustom.state, 'done', JSON.stringify(sCustom.error));
+    assert.equal(sCustom.agent, 'codex');
+    const customPrompts = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l))
+      .filter((e) => e.type === 'prompt' && /CUSTOM_ROLE_OK/.test(e.text || ''));
+    assert.ok(customPrompts.length >= 1, 'custom role dispatch must reach a worker');
+    assert.match(customPrompts.at(-1).text, /Role: implementer \(workspace-write\)/, 'custom writable role must get the implementer prompt role line');
+    assert.doesNotMatch(customPrompts.at(-1).text, /Role: read-only researcher/);
+
+    const dCancel = await daemonRequest('/dispatch', { task: 'SLOW_TASK', role: 'implement', cwd: workspace, hostSessionToken: 'host-cancel' });
+    let cancelStatus = null;
+    for (let i = 0; i < 40; i++) {
+      cancelStatus = await daemonRequest('/status', { taskId: dCancel.taskId, hostSessionToken: 'host-cancel' });
+      if (cancelStatus.state === 'running' && (cancelStatus.attempts || []).length >= 1) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(cancelStatus.state, 'running');
+    await daemonRequest('/cancel', { taskId: dCancel.taskId, hostSessionToken: 'host-cancel' });
+    const sCanceled = await waitTerminal(dCancel.taskId, 'host-cancel');
+    assert.equal(sCanceled.state, 'cancelled');
+    assert.equal(sCanceled.attempts.at(-1).code, 'CANCELLED');
+    assert.equal(sCanceled.attempts.some((a) => a.agent === 'omp'), false, 'cancelled job must not fail over to later candidates');
+  } finally {
     try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
+    if (prevCache === undefined) delete process.env.ORCHESTRATOR_CACHE_DIR;
+    else process.env.ORCHESTRATOR_CACHE_DIR = prevCache;
+    if (prevConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
+    else process.env.ORCHESTRATOR_CONFIG = prevConfig;
+  }
+});
+
+test('sticky is invalidated when role policy fingerprint changes', async () => {
+  const workspace = tempDir('daemon-sticky-fp-workspace');
+  const cache = tempDir('daemon-sticky-fp-cache');
+  const logPath = path.join(cache, 'fake-acp.log');
+  const configPath = path.join(cache, 'orchestrator.json');
+  const baseEnv = { FAKE_ACP_WORKSPACE: workspace, FAKE_ACP_LOG: logPath };
+  const agentEntry = (env, extra = {}) => ({
+    enabled: true,
+    acp: { bin: process.execPath, args: [FAKE_ACP] },
+    env: { ...baseEnv, ...env },
+    workerAgent: 'orchestrator-worker',
+    permissionProfile: 'workspace-write',
+    mcp: { mode: 'off' },
+    ...extra
+  });
+  const makeConfig = (permissions) => ({
+    version: 1,
+    enabled: true,
+    agents: {
+      claude: agentEntry({ FAKE_ACP_FAIL: 'quota' }),
+      codex: agentEntry({}, { mode: 'workspace-write' })
+    },
+    roles: {
+      implement: {
+        workerAgent: 'orchestrator-worker',
+        permissionProfile: 'workspace-write',
+        candidates: [
+          { agent: 'claude', model: 'inherit' },
+          { agent: 'codex', model: 'gpt-5.4' }
+        ]
+      }
+    },
+    permissions,
+    timeouts: { initMs: 15000, taskMs: 30000, stallMs: 15000, waitMaxMs: 5000, cancelGraceMs: 1000 },
+    sessionReuse: { enabled: true, maxRounds: 20, idleTimeoutMinutes: 30, sticky: true }
+  });
+  fs.writeFileSync(configPath, JSON.stringify(makeConfig({ workspaceOnly: true, denyPaths: ['.env'] }), null, 2), 'utf8');
+  const prevCache = process.env.ORCHESTRATOR_CACHE_DIR;
+  const prevConfig = process.env.ORCHESTRATOR_CONFIG;
+  process.env.ORCHESTRATOR_CACHE_DIR = cache;
+  process.env.ORCHESTRATOR_CONFIG = configPath;
+  const { daemonRequest } = await import('../orchestrator/daemon-client.mjs');
+  async function waitTerminal(taskId, token) {
+    for (let i = 0; i < 30; i++) {
+      const s = await daemonRequest('/wait', { taskId, hostSessionToken: token, waitMs: 1000 });
+      if (['done', 'failed', 'cancelled', 'stalled', 'interrupted', 'expired'].includes(s.state)) return s;
+    }
+    throw new Error('job did not finish');
+  }
+  async function waitStopped(cacheDir) {
+    for (let i = 0; i < 60; i++) {
+      try {
+        const st = JSON.parse(fs.readFileSync(path.join(cacheDir, 'daemon.json'), 'utf8'));
+        if (st.stopped) return;
+      } catch { /* state not written yet */ }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  try {
+    const d1 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'host-sticky' });
+    const s1 = await waitTerminal(d1.taskId, 'host-sticky');
+    assert.equal(s1.state, 'done', JSON.stringify(s1.error));
+    assert.equal(s1.agent, 'codex');
+    await daemonRequest('/shutdown', {});
+    await waitStopped(cache);
+    fs.writeFileSync(configPath, JSON.stringify(makeConfig({ workspaceOnly: true, denyPaths: ['.env'], denyShellPatterns: ['rm\\s+-rf'] }), null, 2), 'utf8');
+    const d2 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'host-sticky' });
+    const s2 = await waitTerminal(d2.taskId, 'host-sticky');
+    assert.equal(s2.state, 'done', JSON.stringify(s2.error));
+    assert.equal(s2.attempts[0].agent, 'claude', 'policy fingerprint change must invalidate sticky so rotation restarts at the primary candidate');
+    assert.equal(s2.agent, 'codex');
+  } finally {
+    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
+    if (prevCache === undefined) delete process.env.ORCHESTRATOR_CACHE_DIR;
+    else process.env.ORCHESTRATOR_CACHE_DIR = prevCache;
+    if (prevConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
+    else process.env.ORCHESTRATOR_CONFIG = prevConfig;
+  }
+});
+
+test('readonly role skips a candidate without worker definition and fails over to the next', async () => {
+  const workspace = tempDir('daemon-readonly-workspace');
+  const cache = tempDir('daemon-readonly-cache');
+  const logPath = path.join(cache, 'fake-acp.log');
+  const configPath = path.join(cache, 'orchestrator.json');
+  const ompHome = tempDir('daemon-readonly-omp-empty');
+  const codexHome = tempDir('daemon-readonly-codex-home');
+  fs.mkdirSync(path.join(codexHome, 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(codexHome, 'agents', 'orchestrator-researcher.toml'), 'name = "orchestrator-researcher"\n', 'utf8');
+  const agentEntry = () => ({
+    enabled: true,
+    acp: { bin: process.execPath, args: [FAKE_ACP] },
+    env: { FAKE_ACP_WORKSPACE: workspace, FAKE_ACP_LOG: logPath },
+    workerAgent: 'orchestrator-worker',
+    permissionProfile: 'workspace-write',
+    mcp: { mode: 'off' }
+  });
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    enabled: true,
+    agents: { omp: agentEntry(), codex: agentEntry() },
+    roles: {
+      research: {
+        workerAgent: 'orchestrator-researcher',
+        permissionProfile: 'readonly',
+        candidates: [
+          { agent: 'omp', model: 'inherit' },
+          { agent: 'codex', model: 'inherit' }
+        ]
+      }
+    },
+    permissions: { workspaceOnly: true, denyPaths: ['.env'] },
+    timeouts: { initMs: 15000, taskMs: 30000, stallMs: 15000, waitMaxMs: 5000, cancelGraceMs: 1000 },
+    sessionReuse: { enabled: true, maxRounds: 20, idleTimeoutMinutes: 30, sticky: true }
+  }, null, 2), 'utf8');
+  const envKeys = ['ORCHESTRATOR_CACHE_DIR', 'ORCHESTRATOR_CONFIG', 'OMP_HOME', 'OMP_PROFILE', 'CODEX_HOME', 'USERPROFILE', 'HOME'];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const emptyHome = tempDir('daemon-readonly-home');
+  process.env.ORCHESTRATOR_CACHE_DIR = cache;
+  process.env.ORCHESTRATOR_CONFIG = configPath;
+  process.env.OMP_HOME = ompHome;
+  delete process.env.OMP_PROFILE;
+  process.env.CODEX_HOME = codexHome;
+  process.env.USERPROFILE = emptyHome;
+  process.env.HOME = emptyHome;
+  const { daemonRequest } = await import('../orchestrator/daemon-client.mjs');
+  async function waitTerminal(taskId, token) {
+    for (let i = 0; i < 30; i++) {
+      const s = await daemonRequest('/wait', { taskId, hostSessionToken: token, waitMs: 1000 });
+      if (['done', 'failed', 'cancelled', 'stalled', 'interrupted', 'expired'].includes(s.state)) return s;
+    }
+    throw new Error('job did not finish');
+  }
+  try {
+    const d = await daemonRequest('/dispatch', { task: 'just reply', role: 'research', cwd: workspace, hostSessionToken: 'host-ro' });
+    const s = await waitTerminal(d.taskId, 'host-ro');
+    assert.equal(s.state, 'done', JSON.stringify(s.error));
+    assert.equal(s.agent, 'codex');
+    assert.deepEqual(s.attempts.map((a) => `${a.agent}:${a.code}`), ['omp:ROLE_CONFIG', 'codex:DONE']);
+  } finally {
+    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  }
+});
+
+test('daemon warm cache refreshes eligible sessions without consuming real round budget', async () => {
+  const workspace = tempDir('daemon-warm-workspace');
+  const cache = tempDir('daemon-warm-cache');
+  const logPath = path.join(cache, 'fake-acp.log');
+  const configPath = path.join(cache, 'orchestrator.json');
+  fs.writeFileSync(path.join(workspace, 'a.txt'), 'a', 'utf8');
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    enabled: true,
+    agents: {
+      claude: {
+        enabled: true,
+        acp: { bin: process.execPath, args: [FAKE_ACP] },
+        env: { FAKE_ACP_WORKSPACE: workspace, FAKE_ACP_LOG: logPath, FAKE_ACP_WARM_FAIL_ONCE: '1' },
+        workerAgent: 'orchestrator-worker',
+        permissionProfile: 'workspace-write',
+        mcp: { mode: 'off' }
+      }
+    },
+    roles: {
+      implement: { agent: 'orchestrator-worker', permissionProfile: 'workspace-write' }
+    },
+    permissions: { workspaceOnly: true, denyPaths: ['.env'] },
+    timeouts: { initMs: 15000, taskMs: 30000, stallMs: 15000, waitMaxMs: 5000, cancelGraceMs: 1000 },
+    sessionReuse: { enabled: true, maxRounds: 2, idleTimeoutMinutes: 30, sticky: true },
+    warmCache: {
+      enabled: true,
+      maxWarmSessions: 1,
+      maxConcurrentWarm: 1,
+      minIntervalSeconds: 1,
+      hostActiveMinutes: 120,
+      agents: {
+        claude: { enabled: true, ttlMinutes: 0.05, warmIntervalMinutes: 0.01, maxHours: 1, maxWarmRounds: 5 }
+      }
+    }
+  }, null, 2), 'utf8');
+  const prevCache = process.env.ORCHESTRATOR_CACHE_DIR;
+  const prevConfig = process.env.ORCHESTRATOR_CONFIG;
+  process.env.ORCHESTRATOR_CACHE_DIR = cache;
+  process.env.ORCHESTRATOR_CONFIG = configPath;
+  const wsRoot = canonicalWorkspaceRoot(workspace);
+  const pointerKey = process.platform === 'win32' ? wsRoot.toLowerCase() : wsRoot;
+  const nowIso = new Date().toISOString();
+  fs.writeFileSync(path.join(cache, `host-pointer-${sha256(pointerKey, 16)}.json`), JSON.stringify({
+    schemaVersion: 2,
+    workspaceRoot: wsRoot,
+    sessionId: 'warm-host',
+    sessions: { 'warm-host': { ts: nowIso, pid: process.pid } },
+    updatedAt: nowIso
+  }), 'utf8');
+  const { daemonRequest } = await import('../orchestrator/daemon-client.mjs');
+  async function waitTerminal(taskId, token) {
+    for (let i = 0; i < 30; i++) {
+      const s = await daemonRequest('/wait', { taskId, hostSessionToken: token, waitMs: 1000 });
+      if (['done', 'failed', 'cancelled', 'stalled', 'interrupted', 'expired'].includes(s.state)) return s;
+    }
+    throw new Error('job did not finish');
+  }
+  try {
+    const d1 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-host' });
+    const s1 = await waitTerminal(d1.taskId, 'warm-host');
+    assert.equal(s1.state, 'done', JSON.stringify(s1.error));
+    let warmRounds = 0;
+    for (let i = 0; i < 60; i++) {
+      const sessions = await daemonRequest('/sessions', { hostSessionToken: 'warm-host' });
+      warmRounds = sessions.sessions[0]?.warmRounds || 0;
+      if (warmRounds >= 1) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(warmRounds >= 1, 'warm scheduler must recover after a warm failure and refresh automatically');
+    const sessionsAfterWarm = await daemonRequest('/sessions', { hostSessionToken: 'warm-host' });
+    assert.equal(sessionsAfterWarm.sessions[0].rounds, 1, 'warm turns must not consume the real session round budget');
+    const fakeLog = fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const warmPrompts = fakeLog.filter((e) => e.type === 'prompt' && /Warm-up check/.test(e.text || ''));
+    assert.ok(warmPrompts.length >= 2, 'warm failure must back off then retry successfully');
+    assert.ok(warmPrompts[1].at - warmPrompts[0].at >= 1800, 'warm retry after failure must respect backoff interval, not retry immediately');
+    const d2 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-host' });
+    const s2 = await waitTerminal(d2.taskId, 'warm-host');
+    assert.equal(s2.state, 'done', JSON.stringify(s2.error));
+    assert.equal(s2.result.reused, true, 'session must stay reusable after warm turns (maxRounds must only count real rounds)');
+    assert.equal(s2.result.sessionId, s1.result.sessionId);
+  } finally {
+    try { await daemonRequest('/shutdown', {}); } catch { /* ignore */ }
+    if (prevCache === undefined) delete process.env.ORCHESTRATOR_CACHE_DIR;
+    else process.env.ORCHESTRATOR_CACHE_DIR = prevCache;
+    if (prevConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
+    else process.env.ORCHESTRATOR_CONFIG = prevConfig;
+  }
+});
+
+test('daemon warm cache enforces disable, active-job yield, and maxWarmRounds guards', async () => {
+  const { daemonRequest } = await import('../orchestrator/daemon-client.mjs');
+  const prevCache = process.env.ORCHESTRATOR_CACHE_DIR;
+  const prevConfig = process.env.ORCHESTRATOR_CONFIG;
+  const doneStates = ['done', 'failed', 'cancelled', 'stalled', 'interrupted', 'expired'];
+  async function waitTerminal(taskId, token) {
+    for (let i = 0; i < 30; i++) {
+      const s = await daemonRequest('/wait', { taskId, hostSessionToken: token, waitMs: 1000 });
+      if (doneStates.includes(s.state)) return s;
+    }
+    throw new Error('job did not finish');
+  }
+  async function waitStopped(cacheDir) {
+    for (let i = 0; i < 60; i++) {
+      try {
+        const st = JSON.parse(fs.readFileSync(path.join(cacheDir, 'daemon.json'), 'utf8'));
+        if (st.stopped) return;
+      } catch { /* state not written yet */ }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  function writePointer(cache, workspace, tokenOrTokens) {
+    const root = canonicalWorkspaceRoot(workspace);
+    const key = process.platform === 'win32' ? root.toLowerCase() : root;
+    const nowIso = new Date().toISOString();
+    const tokens = Array.isArray(tokenOrTokens) ? tokenOrTokens : [tokenOrTokens];
+    const sessions = Object.fromEntries(tokens.map((t) => [t, { ts: nowIso, pid: process.pid }]));
+    fs.writeFileSync(path.join(cache, `host-pointer-${sha256(key, 16)}.json`), JSON.stringify({
+      schemaVersion: 2,
+      workspaceRoot: root,
+      sessionId: tokens[0],
+      sessions,
+      updatedAt: nowIso
+    }), 'utf8');
+  }
+  async function shutdownIfAlive(cacheDir) {
+    try {
+      const st = JSON.parse(fs.readFileSync(path.join(cacheDir, 'daemon.json'), 'utf8'));
+      if (!st || st.stopped) return;
+    } catch { return; }
+    try {
+      await daemonRequest('/shutdown', {});
+      await waitStopped(cacheDir);
+    } catch { /* ignore */ }
+  }
+  function makeConfig(workspace, logPath, warmCache) {
+    return {
+      version: 1,
+      enabled: true,
+      agents: {
+        claude: {
+          enabled: true,
+          acp: { bin: process.execPath, args: [FAKE_ACP] },
+          env: { FAKE_ACP_WORKSPACE: workspace, FAKE_ACP_LOG: logPath },
+          workerAgent: 'orchestrator-worker',
+          permissionProfile: 'workspace-write',
+          mcp: { mode: 'off' }
+        }
+      },
+      roles: {
+        implement: { workerAgent: 'orchestrator-worker', permissionProfile: 'workspace-write' }
+      },
+      permissions: { workspaceOnly: true, denyPaths: ['.env'] },
+      timeouts: { initMs: 15000, taskMs: 30000, stallMs: 15000, waitMaxMs: 5000, cancelGraceMs: 1000 },
+      sessionReuse: { enabled: true, maxRounds: 20, idleTimeoutMinutes: 30, sticky: true },
+      warmCache
+    };
+  }
+  const warmAgents = (extra = {}) => ({
+    claude: { enabled: true, ttlMinutes: 0.05, warmIntervalMinutes: 0.01, maxHours: 1, maxWarmRounds: 5, ...extra }
+  });
+  const warmLogEntries = (logPath) => fs.existsSync(logPath)
+    ? fs.readFileSync(logPath, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l))
+    : [];
+  try {
+    // Part 1: disabled globally
+    {
+      const workspace = tempDir('daemon-warm-off-workspace');
+      const cache = tempDir('daemon-warm-off-cache');
+      const logPath = path.join(cache, 'fake-acp.log');
+      const configPath = path.join(cache, 'orchestrator.json');
+      fs.writeFileSync(configPath, JSON.stringify(makeConfig(workspace, logPath, {
+        enabled: false, maxWarmSessions: 1, maxConcurrentWarm: 1, minIntervalSeconds: 1, hostActiveMinutes: 120, agents: warmAgents()
+      }), null, 2), 'utf8');
+      process.env.ORCHESTRATOR_CACHE_DIR = cache;
+      process.env.ORCHESTRATOR_CONFIG = configPath;
+      writePointer(cache, workspace, 'warm-off');
+      const d = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-off' });
+      const s = await waitTerminal(d.taskId, 'warm-off');
+      assert.equal(s.state, 'done', JSON.stringify(s.error));
+      await new Promise((r) => setTimeout(r, 1800));
+      const sessions = await daemonRequest('/sessions', { hostSessionToken: 'warm-off' });
+      assert.equal(sessions.sessions[0]?.warmRounds || 0, 0);
+      assert.equal(warmLogEntries(logPath).some((e) => e.type === 'prompt' && /Warm-up check/.test(e.text || '')), false, 'disabled warm cache must never send warm prompts');
+      await daemonRequest('/shutdown', {});
+      await waitStopped(cache);
+    }
+    // Part 2: warm must yield while a real job is active, then resume after it finishes
+    {
+      const workspace = tempDir('daemon-warm-active-workspace');
+      const cache = tempDir('daemon-warm-active-cache');
+      const logPath = path.join(cache, 'fake-acp.log');
+      const configPath = path.join(cache, 'orchestrator.json');
+      fs.writeFileSync(configPath, JSON.stringify(makeConfig(workspace, logPath, {
+        enabled: true, maxWarmSessions: 1, maxConcurrentWarm: 1, minIntervalSeconds: 1, hostActiveMinutes: 120, agents: warmAgents()
+      }), null, 2), 'utf8');
+      process.env.ORCHESTRATOR_CACHE_DIR = cache;
+      process.env.ORCHESTRATOR_CONFIG = configPath;
+      writePointer(cache, workspace, 'warm-active');
+      const d1 = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-active' });
+      const s1 = await waitTerminal(d1.taskId, 'warm-active');
+      assert.equal(s1.state, 'done', JSON.stringify(s1.error));
+      const d2 = await daemonRequest('/dispatch', { task: 'DELAY_OK', role: 'implement', cwd: workspace, hostSessionToken: 'warm-active' });
+      await new Promise((r) => setTimeout(r, 2200));
+      const during = await daemonRequest('/sessions', { hostSessionToken: 'warm-active' });
+      assert.equal(during.sessions[0]?.warmRounds || 0, 0, 'warm must not run while a real job is active');
+      assert.equal(warmLogEntries(logPath).some((e) => e.type === 'prompt' && /Warm-up check/.test(e.text || '')), false, 'no warm prompt during active job');
+      const s2 = await waitTerminal(d2.taskId, 'warm-active');
+      assert.equal(s2.state, 'done', JSON.stringify(s2.error));
+      let warmRounds = 0;
+      for (let i = 0; i < 24; i++) {
+        const sessions = await daemonRequest('/sessions', { hostSessionToken: 'warm-active' });
+        warmRounds = sessions.sessions[0]?.warmRounds || 0;
+        if (warmRounds >= 1) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      assert.ok(warmRounds >= 1, 'warm must resume after active job finishes');
+      await daemonRequest('/shutdown', {});
+      await waitStopped(cache);
+    }
+    // Part 3: maxWarmRounds cap stops further warming
+    {
+      const workspace = tempDir('daemon-warm-cap-workspace');
+      const cache = tempDir('daemon-warm-cap-cache');
+      const logPath = path.join(cache, 'fake-acp.log');
+      const configPath = path.join(cache, 'orchestrator.json');
+      fs.writeFileSync(configPath, JSON.stringify(makeConfig(workspace, logPath, {
+        enabled: true, maxWarmSessions: 1, maxConcurrentWarm: 1, minIntervalSeconds: 1, hostActiveMinutes: 120, agents: warmAgents({ maxWarmRounds: 1 })
+      }), null, 2), 'utf8');
+      process.env.ORCHESTRATOR_CACHE_DIR = cache;
+      process.env.ORCHESTRATOR_CONFIG = configPath;
+      writePointer(cache, workspace, 'warm-cap');
+      const d = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-cap' });
+      const s = await waitTerminal(d.taskId, 'warm-cap');
+      assert.equal(s.state, 'done', JSON.stringify(s.error));
+      let warmRounds = 0;
+      for (let i = 0; i < 24; i++) {
+        const sessions = await daemonRequest('/sessions', { hostSessionToken: 'warm-cap' });
+        warmRounds = sessions.sessions[0]?.warmRounds || 0;
+        if (warmRounds >= 1) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      assert.equal(warmRounds, 1);
+      const capPromptCount = warmLogEntries(logPath).filter((e) => e.type === 'prompt' && /Warm-up check/.test(e.text || '')).length;
+      await new Promise((r) => setTimeout(r, 2300));
+      const sessionsAfter = await daemonRequest('/sessions', { hostSessionToken: 'warm-cap' });
+      assert.equal(sessionsAfter.sessions[0]?.warmRounds || 0, 1, 'warm must stop once maxWarmRounds is reached');
+      const afterCount = warmLogEntries(logPath).filter((e) => e.type === 'prompt' && /Warm-up check/.test(e.text || '')).length;
+      assert.equal(afterCount, capPromptCount, 'no extra warm prompts after maxWarmRounds cap');
+      await daemonRequest('/shutdown', {});
+      await waitStopped(cache);
+    }
+    // Part 4: maxWarmSessions selects only the most recently used session
+    {
+      const workspace = tempDir('daemon-warm-session-cap-workspace');
+      const cache = tempDir('daemon-warm-session-cap-cache');
+      const logPath = path.join(cache, 'fake-acp.log');
+      const configPath = path.join(cache, 'orchestrator.json');
+      fs.writeFileSync(configPath, JSON.stringify(makeConfig(workspace, logPath, {
+        enabled: true, maxWarmSessions: 1, maxConcurrentWarm: 1, minIntervalSeconds: 1, hostActiveMinutes: 120, agents: warmAgents()
+      }), null, 2), 'utf8');
+      process.env.ORCHESTRATOR_CACHE_DIR = cache;
+      process.env.ORCHESTRATOR_CONFIG = configPath;
+      writePointer(cache, workspace, ['warm-a', 'warm-b']);
+      const dA = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-a' });
+      const sA = await waitTerminal(dA.taskId, 'warm-a');
+      assert.equal(sA.state, 'done', JSON.stringify(sA.error));
+      await new Promise((r) => setTimeout(r, 120));
+      const dB = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-b' });
+      const sB = await waitTerminal(dB.taskId, 'warm-b');
+      assert.equal(sB.state, 'done', JSON.stringify(sB.error));
+      let warmB = 0;
+      for (let i = 0; i < 20; i++) {
+        const sessionsB = await daemonRequest('/sessions', { hostSessionToken: 'warm-b' });
+        warmB = sessionsB.sessions[0]?.warmRounds || 0;
+        if (warmB >= 1) break;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      assert.ok(warmB >= 1, 'most recent session must be warmed');
+      const sessionsA = await daemonRequest('/sessions', { hostSessionToken: 'warm-a' });
+      assert.equal(sessionsA.sessions[0]?.warmRounds || 0, 0, 'maxWarmSessions=1 must leave older sessions unwarmed');
+      await daemonRequest('/shutdown', {});
+      await waitStopped(cache);
+    }
+    // Part 5: minFreeMemMB guard skips warming
+    {
+      const workspace = tempDir('daemon-warm-mem-workspace');
+      const cache = tempDir('daemon-warm-mem-cache');
+      const logPath = path.join(cache, 'fake-acp.log');
+      const configPath = path.join(cache, 'orchestrator.json');
+      fs.writeFileSync(configPath, JSON.stringify(makeConfig(workspace, logPath, {
+        enabled: true, maxWarmSessions: 1, maxConcurrentWarm: 1, minIntervalSeconds: 1, hostActiveMinutes: 120, minFreeMemMB: 999999999, agents: warmAgents()
+      }), null, 2), 'utf8');
+      process.env.ORCHESTRATOR_CACHE_DIR = cache;
+      process.env.ORCHESTRATOR_CONFIG = configPath;
+      writePointer(cache, workspace, 'warm-mem');
+      const d = await daemonRequest('/dispatch', { task: 'just reply', role: 'implement', cwd: workspace, hostSessionToken: 'warm-mem' });
+      const s = await waitTerminal(d.taskId, 'warm-mem');
+      assert.equal(s.state, 'done', JSON.stringify(s.error));
+      await new Promise((r) => setTimeout(r, 1800));
+      const sessions = await daemonRequest('/sessions', { hostSessionToken: 'warm-mem' });
+      assert.equal(sessions.sessions[0]?.warmRounds || 0, 0, 'minFreeMemMB guard must skip warming');
+      assert.equal(warmLogEntries(logPath).some((e) => e.type === 'prompt' && /Warm-up check/.test(e.text || '')), false);
+      await daemonRequest('/shutdown', {});
+      await waitStopped(cache);
+    }
+  } finally {
+    const curCache = process.env.ORCHESTRATOR_CACHE_DIR;
+    if (curCache) await shutdownIfAlive(curCache);
+    if (prevCache === undefined) delete process.env.ORCHESTRATOR_CACHE_DIR;
+    else process.env.ORCHESTRATOR_CACHE_DIR = prevCache;
+    if (prevConfig === undefined) delete process.env.ORCHESTRATOR_CONFIG;
+    else process.env.ORCHESTRATOR_CONFIG = prevConfig;
   }
 });
