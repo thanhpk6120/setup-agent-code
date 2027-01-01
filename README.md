@@ -108,7 +108,7 @@ npm run install:orchestrator
 # hoặc: node scripts/orchestrator-install-claude.mjs --dry-run
 ```
 
-Xem thiết kế và trạng thái hiện tại tại [docs/orchestrator-design.md](docs/orchestrator-design.md). Installer này thêm MCP server `orchestrator`, hook `orchestrator-host-token.mjs`, hook `orchestrator-router.mjs` (classifier nhanh tự gợi ý delegate task phức tạp), các agent `orchestrator-worker`/`orchestrator-researcher` và skill `orchestrate` vào Claude Code. Cấu hình mẫu `orchestrator/orchestrator.json` đã bật worker ACP cho Claude, OMP, Antigravity (`agy`), Codex và OpenCode; worker definitions tương ứng nằm trong manifest để đồng bộ sang cấu hình từng agent.
+Xem thiết kế và trạng thái hiện tại tại [docs/orchestrator-design.md](docs/orchestrator-design.md). Installer này thêm MCP server `orchestrator`, hook `orchestrator-host-token.mjs`, hook gate `orchestrator-gate.mjs` (đăng ký ở cả `UserPromptSubmit` lẫn `PreToolUse`: sửa trực tiếp ≤1 file và mỗi file ≤`maxEditsPerFile` lần; chạm file thứ 2 hoặc quá số lần sửa thì chặn và buộc gọi `mcp__orchestrator__orchestrate_dispatch`), slash command `/direct` (sửa trực tiếp) và `/orch` (buộc dispatch), các agent `orchestrator-worker`/`orchestrator-researcher` và skill `orchestrate` vào Claude Code. Cấu hình gate nằm ở block `gate` trong `orchestrator/orchestrator.json` (`enabled`, `maxFiles`, `maxEditsPerFile`; env `ORCHESTRATOR_GATE_DISABLED=1` để tắt). Cấu hình mẫu `orchestrator/orchestrator.json` đã bật worker ACP cho Claude, OMP, Antigravity (`agy`), Codex và OpenCode; worker definitions tương ứng nằm trong manifest để đồng bộ sang cấu hình từng agent. Hook classifier cũ `orchestrator-router.mjs` tắt mặc định (`router.enabled=false`) và không còn được installer đăng ký.
 
 ---
 

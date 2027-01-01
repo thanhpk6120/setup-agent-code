@@ -85,8 +85,13 @@ export const DEFAULT_CONFIG = Object.freeze({
       claude: { enabled: true, ttlMinutes: 5, warmIntervalMinutes: 3.5, maxHours: 8, maxWarmRounds: 120 }
     }
   },
-  router: {
+  gate: {
     enabled: true,
+    maxFiles: 1,
+    maxEditsPerFile: 5
+  },
+  router: {
+    enabled: false,
     endpoint: '',
     model: 'oc/jev-1.13-free',
     threshold: 0.4,

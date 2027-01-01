@@ -53,13 +53,14 @@ function ensureClaudeHooks(claudeDir, { dryRun }) {
   if (!data.hooks || typeof data.hooks !== 'object' || Array.isArray(data.hooks)) data.hooks = {};
   const hookScript = path.join(claudeDir, 'hooks', 'review-gate.mjs');
   const hostTokenScript = path.join(claudeDir, 'hooks', 'orchestrator-host-token.mjs');
-  const routerScript = path.join(claudeDir, 'hooks', 'orchestrator-router.mjs');
+  const gateScript = path.join(claudeDir, 'hooks', 'orchestrator-gate.mjs');
   const desired = [
     ['Stop', null, `node "${hookScript}"`, 10, 'hooks/review-gate.mjs'],
     ['PreToolUse', 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|WebFetch|WebSearch|Agent|Task|mcp__.*', `node "${hookScript}" --pre-tool`, 5, 'hooks/review-gate.mjs'],
     ['PostToolUse', 'Bash|PowerShell|Agent|Task', `node "${hookScript}" --post-tool`, 5, 'hooks/review-gate.mjs'],
     ['UserPromptSubmit', null, `node "${hostTokenScript}"`, 5, 'hooks/orchestrator-host-token.mjs'],
-    ['UserPromptSubmit', null, `node "${routerScript}"`, 5, 'hooks/orchestrator-router.mjs'],
+    ['UserPromptSubmit', null, `node "${gateScript}"`, 5, 'hooks/orchestrator-gate.mjs'],
+    ['PreToolUse', 'Edit|Write|MultiEdit|NotebookEdit|mcp__orchestrator__.*', `node "${gateScript}"`, 5, 'hooks/orchestrator-gate.mjs'],
     ['PreToolUse', 'mcp__orchestrator__.*', `node "${hostTokenScript}"`, 5, 'hooks/orchestrator-host-token.mjs'],
     ['SessionEnd', null, `node "${hostTokenScript}"`, 5, 'hooks/orchestrator-host-token.mjs']
   ];
@@ -73,6 +74,15 @@ function ensureClaudeHooks(claudeDir, { dryRun }) {
     list.push(entry);
     data.hooks[event] = list;
     changed = true;
+  }
+  // Legacy classifier router is replaced by the deterministic orchestrator-gate.
+  for (const event of Object.keys(data.hooks)) {
+    const list = Array.isArray(data.hooks[event]) ? data.hooks[event] : [];
+    const kept = list.filter((entry) => !(Array.isArray(entry?.hooks) && entry.hooks.some((h) => String(h?.command || '').replace(/\\/g, '/').includes('hooks/orchestrator-router.mjs'))));
+    if (kept.length !== list.length) {
+      data.hooks[event] = kept;
+      changed = true;
+    }
   }
   if (!changed) return { dest: settingsPath, action: 'unchanged' };
   if (dryRun) return { dest: settingsPath, action: 'update hooks' };
@@ -185,10 +195,17 @@ function main() {
     { dryRun, force: true, backup: true }
   ));
   actions.push(copyFile(
-    path.join(ROOT, 'templates', 'hooks', 'claude', 'orchestrator-router.mjs'),
-    path.join(claudeDir, 'hooks', 'orchestrator-router.mjs'),
+    path.join(ROOT, 'templates', 'hooks', 'claude', 'orchestrator-gate.mjs'),
+    path.join(claudeDir, 'hooks', 'orchestrator-gate.mjs'),
     { dryRun, force: true, backup: true }
   ));
+  for (const commandFile of ['direct.md', 'orch.md']) {
+    actions.push(copyFile(
+      path.join(ROOT, 'templates', 'claude', 'commands', commandFile),
+      path.join(claudeDir, 'commands', commandFile),
+      { dryRun, force: true, backup: true }
+    ));
+  }
   actions.push(ensureClaudeHooks(claudeDir, { dryRun }));
   actions.push(installClaudeMcp(claudeJson, claudeDir, { dryRun }));
   for (const a of actions) {
