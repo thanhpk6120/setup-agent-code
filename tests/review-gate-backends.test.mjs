@@ -12,6 +12,7 @@ import {
   AcpStdioClient,
   buildSpawnSpec,
   extractTextFromUpdate,
+  isInvalidPayloadErrorResponse,
   isQuotaErrorResponse,
   isWritePermissionRequest,
   pickPermissionOption,
@@ -1583,6 +1584,21 @@ test('isQuotaErrorResponse accurately classifies quota errors without false posi
   assert.equal(isQuotaErrorResponse(''), false);
 });
 
+test('isInvalidPayloadErrorResponse detects upstream 400 payload errors without flagging valid reviews', () => {
+  assert.equal(isInvalidPayloadErrorResponse('⚠ INVALID_ARGUMENT (code 400): Invalid JSON payload received. Closing quote expected in string.\n\n^'), true);
+  assert.equal(isInvalidPayloadErrorResponse('INVALID_ARGUMENT (code 400): Invalid JSON payload received.'), true);
+  assert.equal(isInvalidPayloadErrorResponse('Error: INVALID_ARGUMENT (code 400): request rejected'), true);
+  assert.equal(isInvalidPayloadErrorResponse('API Error: INVALID_ARGUMENT (code 400): request rejected'), true);
+  assert.equal(isInvalidPayloadErrorResponse('Gemini API error: Invalid JSON payload received. Closing quote expected in string.'), true);
+  assert.equal(isInvalidPayloadErrorResponse('{"error":{"code":400,"message":"Invalid JSON payload received.","status":"INVALID_ARGUMENT"}}'), true);
+  assert.equal(isInvalidPayloadErrorResponse('OK — no issues'), false);
+  assert.equal(isInvalidPayloadErrorResponse('PARTIAL — reviewed 2/3; deferred: b.ts'), false);
+  assert.equal(isInvalidPayloadErrorResponse('Overview: the code handles INVALID_ARGUMENT (code 400) from the API correctly.'), false);
+  assert.equal(isInvalidPayloadErrorResponse('- **[High]** api.mjs:10 — Unhandled INVALID_ARGUMENT (code 400) error.'), false);
+  assert.equal(isInvalidPayloadErrorResponse('**broker.mjs:98** [Medium] — The message "Invalid JSON payload received" should surface as a backend error.'), false);
+  assert.equal(isInvalidPayloadErrorResponse(''), false);
+});
+
 test('runBackendChain short-circuits all extended 429/quota formats without calling fallback backend', async () => {
   const quotaErrors = [
     '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}',
@@ -1664,6 +1680,11 @@ rl.on('line', (line) => {
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
+    if (t === 'INVALID_PAYLOAD_TEXT') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ INVALID_ARGUMENT (code 400): Invalid JSON payload received. Closing quote expected in string.\\n\\n^' } } } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     if (t === 'NON_OK_STOP_STDERR') {
       process.stderr.write('upstream internal server error\\n');
       setTimeout(() => {
@@ -1719,6 +1740,17 @@ rl.on('line', (line) => {
     assert.match(r.error, /RESOURCE_EXHAUSTED/i);
   } finally {
     c1.close();
+  }
+
+  // 1b. Upstream invalid JSON payload error text -> ok: false (not treated as a review verdict)
+  const c1b = new AcpStdioClient({ command: process.execPath, args: [scriptPath], cwd: tmpDir });
+  try {
+    const r = await c1b.prompt({ text: 'INVALID_PAYLOAD_TEXT', cwd: tmpDir, timeoutMs: 5_000 });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /INVALID_ARGUMENT/i);
+    assert.equal(c1b.closed, true);
+  } finally {
+    c1b.close();
   }
 
   // 2. Non-ok stop with empty output -> preserves stderrTail
@@ -1804,7 +1836,7 @@ rl.on('line', (line) => {
   }
 });
 
-test('probeBrokerStatus marks protocolVersion < 8, pre-messageStream, pre-mcpExecuteReadonly, and pre-progressTrackerConfig brokers as outdated and current brokers as healthy', async () => {
+test('probeBrokerStatus marks protocolVersion < 9 and brokers missing capabilities (messageStream, mcpExecuteReadonly, progressTrackerConfig, invalidPayloadDetect) as outdated and current brokers as healthy', async () => {
   let payload = { ok: true, protocolVersion: 5, capabilities: { streamProgress: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true } };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1825,8 +1857,57 @@ test('probeBrokerStatus marks protocolVersion < 8, pre-messageStream, pre-mcpExe
     assert.equal(await probeBrokerStatus(state), 'outdated');
     payload = { ok: true, protocolVersion: 7, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true } };
     assert.equal(await probeBrokerStatus(state), 'outdated');
-    payload = { ok: true, protocolVersion: 8, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true } };
+    payload = { ok: true, protocolVersion: 8, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true, invalidPayloadDetect: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 9, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true } };
+    assert.equal(await probeBrokerStatus(state), 'outdated');
+    payload = { ok: true, protocolVersion: 9, capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, invalidPayloadDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true } };
     assert.equal(await probeBrokerStatus(state), 'healthy');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('runViaAcp retries once with a fresh session when a reused session returns INVALID_ARGUMENT 400', async () => {
+  const tmpDir = mkTestDir('rg-acp-payload-retry-');
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      bodies.push(body);
+      res.writeHead(bodies.length === 1 ? 502 : 200, { 'Content-Type': 'application/json' });
+      if (bodies.length === 1) {
+        res.end(JSON.stringify({
+          ok: false,
+          reused: true,
+          error: '⚠ INVALID_ARGUMENT (code 400): Invalid JSON payload received. Closing quote expected in string.\n\n^'
+        }));
+      } else {
+        res.end(JSON.stringify({ ok: true, text: 'OK — no issues', sessionId: 'fresh-s1', reused: false, rounds: 1 }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const r = await runViaAcp({
+      targetAgent: 'antigravity',
+      cwd: tmpDir,
+      parentSessionId: 'payload-retry-parent',
+      prompt: 'review',
+      customCommand: [process.execPath, 'noop.mjs'],
+      brokerState: { port, token: 't' },
+      sessionReuse: { enabled: true, maxRounds: 4, idleTimeoutMinutes: 5 },
+      timeoutMs: 20_000
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.text, 'OK — no issues');
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].reuse, true);
+    assert.equal(bodies[1].reuse, false);
+    assert.ok(bodies[1].timeoutMs <= bodies[0].timeoutMs, 'fresh-session retry must reuse remaining timeout budget');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -1910,7 +1991,7 @@ test('runViaAcp forwards tracker budget config from opts.budgetCfg to broker /pr
   }
 });
 
-test('ACP broker advertises protocol 8 + progressTrackerConfig and honors per-prompt tracker settings', async () => {
+test('ACP broker advertises protocol 9 + invalidPayloadDetect + progressTrackerConfig and honors per-prompt tracker settings', async () => {
   const tmpDir = mkTestDir('rg-acp-tracker-');
   const statePath = path.join(tmpDir, 'broker.json');
   const mockScript = path.join(tmpDir, 'mock-acp-tracker.mjs');
@@ -1952,7 +2033,8 @@ rl.on('line', (line) => {
   try {
     const health = await fetch(`http://127.0.0.1:${broker.state.port}/health`, { headers: { 'X-Broker-Token': broker.state.token } });
     const healthData = await health.json();
-    assert.equal(healthData.protocolVersion, 8);
+    assert.equal(healthData.protocolVersion, 9);
+    assert.equal(healthData.capabilities.invalidPayloadDetect, true);
     assert.equal(healthData.capabilities.progressTrackerConfig, true);
 
     const base = {

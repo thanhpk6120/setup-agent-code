@@ -9,7 +9,7 @@
 - **NEVER** call mutating/write MCP tools or native web tools (`WebFetch`/`WebSearch`), and **NEVER** spawn subagents/workflows/swarms — leave all fixes to the Main Agent (read-only MCP query tools from all policy-allowed MCP servers, including read-only browser tools when enabled, such as `gitnexus`, `context7`, `memorix` search/detail, or Atlassian get/search, are permitted).
 
 ## 2. THOROUGH REVIEW CHECKLIST
-Read as many directly related files as needed to review thoroughly and accurately (inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests; batch reads in parallel; skip lockfiles, `node_modules`, and build artifacts):
+Read as many directly related files as needed to review thoroughly and accurately (inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests; batch reads in parallel; skip lockfiles, `node_modules`, and build artifacts). **Text-only reads:** never call read/view tools on binary or media files (video, audio, images, archives, PDFs — e.g. `.mp4`, `.mov`, `.webm`, `.png`, `.jpg`, `.mp3`, `.zip`); review text/source/config files only and report any needed media inspection as a limitation instead.
 - **Correctness & Logic:** Off-by-one errors, inverted conditions, missing edge-case/empty/null guards, silent fallbacks masking real failures.
 - **Security & Safety:** Command/shell injection, path traversal, env-var hijacking, permission/read-only bypasses, secret leaks, hard-delete instead of soft-delete/Trash.
 - **Concurrency, State & Cleanup:** Race conditions, stale caches, leaked temporary files/processes, partial failure handling.

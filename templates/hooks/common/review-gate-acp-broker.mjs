@@ -55,7 +55,7 @@ const READONLY_MCP_VERB_RE = /^(?:get|list|read|search|find|query|inspect|contex
 const READONLY_MCP_SUFFIX_RE = /(?:^|_)(?:get|list|read|search|find|query|inspect|context|impact|outline|slice|status|detail|timeline)$/i;
 const GITNEXUS_READONLY_TOOLS = new Set(['check', 'cypher', 'detect_changes', 'route_map', 'shape_check', 'tool_map', 'api_impact', 'pdg_query', 'context', 'impact', 'query', 'trace', 'explain', 'list_repos']);
 
-const ACP_BROKER_PROTOCOL_VERSION = 8;
+const ACP_BROKER_PROTOCOL_VERSION = 9;
 const STDERR_QUOTA_FAILFAST_RE = /\b(?:RESOURCE_EXHAUSTED|insufficient[_\s-]+quota|quota(?:\s+has\s+been)?\s+exceeded|exceeded\s+your\s+(?:current\s+)?quota|rate[_\s-]+limit(?:ed|[_\s-]+(?:exceeded|error|reached|hit))|too many requests|HTTP(?:\/[\d.]+)?\s+\[?429\]?)\b|\(\s*code\s+429\s*\)|"(?:code|status|statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b|\b(?:code|status)\s*[:=]\s*429\b/i;
 
 export function isQuotaErrorResponse(text) {
@@ -79,6 +79,32 @@ export function isQuotaErrorResponse(text) {
       /"(?:type|code|status)"\s*:\s*"(?:RESOURCE_EXHAUSTED|rate_limit_error|rate_limit_exceeded|insufficient_quota|429)"/i.test(trimmed)
       || /"(?:code|status|statusCode|httpStatus|http_status|errorCode|error_code)"\s*:\s*429\b/i.test(trimmed)
     ))
+  );
+}
+
+export function isInvalidPayloadErrorResponse(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 4000) return false;
+  if (
+    /\bOK\s*(?:—|--|-)\s*no issues\b/i.test(trimmed)
+    || /^\s*(?:Overview|Tổng quan)\s*:/im.test(trimmed)
+    || /^\s*PARTIAL\s*(?:—|--|-)/im.test(trimmed)
+    || /^\s*(?:[-*•]|\d+\.|#{1,4})?\s*\*{0,2}\[(?:Critical|High|Medium|Low)\]\*{0,2}/im.test(trimmed)
+  ) {
+    return false;
+  }
+  if (
+    trimmed.startsWith('{')
+    && /"(?:code|statusCode)"\s*:\s*400\b/.test(trimmed)
+    && /"status"\s*:\s*"INVALID_ARGUMENT"/i.test(trimmed)
+  ) {
+    return true;
+  }
+  const prefix = '(?:(?:[A-Za-z][A-Za-z0-9 _.-]{0,48}|HTTP\\s+400)\\s*:\\s*|HTTP\\s+400\\s+)?';
+  return (
+    new RegExp(`^(?:⚠\\s*)?${prefix}INVALID_ARGUMENT\\s*\\(\\s*code\\s+400\\s*\\)`, 'i').test(trimmed)
+    || new RegExp(`^(?:⚠\\s*)?${prefix}Invalid JSON payload received\\b`, 'i').test(trimmed)
   );
 }
 
@@ -1269,6 +1295,18 @@ export class AcpStdioClient {
           deniedTools: [...this.deniedTools]
         };
       }
+      if (isInvalidPayloadErrorResponse(combined)) {
+        this.close();
+        return {
+          ok: false,
+          error: combined,
+          sessionId,
+          reused,
+          rounds: this.rounds,
+          stopReason,
+          deniedTools: [...this.deniedTools]
+        };
+      }
       return {
         ok: true,
         text: combined,
@@ -1583,6 +1621,7 @@ function probeBrokerHealth(state, timeoutMs = 1_500) {
             data?.ok === true
             && Number(data?.protocolVersion) >= ACP_BROKER_PROTOCOL_VERSION
             && data?.capabilities?.quotaDetect === true
+            && data?.capabilities?.invalidPayloadDetect === true
             && data?.capabilities?.stallTimeout === true
             && data?.capabilities?.noHttpRequestTimeout === true
             && data?.capabilities?.emptyTurnNudge === true
@@ -1705,7 +1744,7 @@ export async function startBrokerServer({
         sendJson(res, 200, {
           ok: true,
           protocolVersion: ACP_BROKER_PROTOCOL_VERSION,
-          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true },
+          capabilities: { streamProgress: true, messageStream: true, quotaDetect: true, invalidPayloadDetect: true, stallTimeout: true, noHttpRequestTimeout: true, emptyTurnNudge: true, quotaStderrFailFast: true, mcpExecuteReadonly: true, progressTrackerConfig: true },
           pid: process.pid,
           sessions: [...sessions.entries()].map(([key, e]) => ({
             key,

@@ -1908,7 +1908,7 @@ function buildInlineReviewPrompt(changes, { userRequest = '', taskNotes = '', pr
   const readOnlyRule = mcpMode !== 'off'
     ? 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`read_file` / `view_file`, plus `grep_search` / `find_by_name` / `list_dir` and read-only MCP query tools such as `gitnexus`, `context7`, `memorix` search/detail, or Atlassian get/search when enabled) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell commands or tests, NEVER call mutating/write MCP tools or web/browser tools, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.'
     : 'STRICT READ-ONLY MODE: You are ONLY permitted to inspect/read files (`read_file` / `view_file`, plus `grep_search` / `find_by_name` / `list_dir` when available) and perform analysis, evaluation, critique, feedback, and review. NEVER edit, create, write, or delete files, NEVER run shell commands or tests, NEVER call MCP/web/browser tools, and NEVER spawn subagents/workflows/swarms — leave all fixes to the main agent.';
-  const depthRule = 'THOROUGH REVIEW: Read as many related files as needed to review thoroughly and accurately — inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests (batch `read_file` calls in parallel for speed; skip lockfiles, `node_modules`, and build artifacts). Verify BOTH technical correctness (bugs, logic flaws, edge cases, security/data-loss risks, concurrency/race conditions, broken contracts/configs, missing tests) AND spec compliance against the Original User Request (if provided).';
+  const depthRule = 'THOROUGH REVIEW: Read as many related files as needed to review thoroughly and accurately — inspect full files around diff hunks, trace callers/consumers, manifests, schemas, configs, and tests (batch `read_file` calls in parallel for speed; skip lockfiles, `node_modules`, and build artifacts; never call read/view tools on binary or media files — video, audio, images, archives, PDFs, e.g. `.mp4`, `.mov`, `.png`, `.jpg`, `.mp3`, `.zip` — read text/source/config files only and report any needed media inspection as a limitation). Verify BOTH technical correctness (bugs, logic flaws, edge cases, security/data-loss risks, concurrency/race conditions, broken contracts/configs, missing tests) AND spec compliance against the Original User Request (if provided).';
   const outputRule = 'OUTPUT FORMAT: If no concrete issue exists and the change fully satisfies the user request, reply with exactly `OK — no issues`. Otherwise report EVERY concrete issue found (no line-count cap; skip minor cosmetic nitpicks) labeled `[Critical]`, `[High]`, or `[Medium]`, including exact `file:line`, root cause, impact, and a concise fix direction.';
   const criteriaBlock = promptTemplate?.text
     ? [
@@ -3600,6 +3600,7 @@ async function runCliReview(opts) {
 
     const isAgyResultFailed = (r) => Boolean(
       !r || r.timedOut || r.error || r.status !== 0 || r.parsedError || /\bAGY_ERROR:/m.test(r.stderr || '') || !r.parsedText || !r.parsedText.trim()
+      || (typeof modelSpecMod?.isInvalidPayloadErrorResponse === 'function' && modelSpecMod.isInvalidPayloadErrorResponse(r.parsedText))
     );
 
     const overallDeadline = runStartedAt + effectiveBudgetCfg.executionDeadlineMs;
@@ -3957,14 +3958,20 @@ async function runCliReview(opts) {
           }
           return r;
         };
-        let passRes = trackConv(await execPass(resumeId), resumeId);
+        const normalizePass = (r) => {
+          if (r && !r.parsedError && typeof modelSpecMod?.isInvalidPayloadErrorResponse === 'function' && modelSpecMod.isInvalidPayloadErrorResponse(r.parsedText)) {
+            r.parsedError = String(r.parsedText || '').trim().slice(0, 500);
+          }
+          return r;
+        };
+        let passRes = trackConv(normalizePass(await execPass(resumeId)), resumeId);
         if (resumeId && isAgyResultFailed(passRes)) {
           if (!quiet) process.stderr.write('[Review Gate] Session --continue failed; falling back to fresh review...\n');
           const retryRemainingMs = attemptDeadline - Date.now();
           if (retryRemainingMs > minFallbackBudgetMs) {
             effectiveTimeoutMs = Math.max(minFallbackBudgetMs, Math.min(effectiveTimeoutMs, retryRemainingMs));
             effectiveStallTimeoutMs = effectiveBudgetCfg.stallTimeoutMs > 0 ? Math.min(effectiveBudgetCfg.stallTimeoutMs, effectiveTimeoutMs) : 0;
-            passRes = trackConv(await execPass(''));
+            passRes = trackConv(normalizePass(await execPass('')));
           }
         }
         return passRes;
@@ -4196,7 +4203,8 @@ async function runCliReview(opts) {
 
     hasAgyStderrError = /\bAGY_ERROR:/m.test(res.stderr || '');
     emptyOutput = !res.parsedText || !res.parsedText.trim();
-    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || hasAgyStderrError || emptyOutput;
+    failed = res.timedOut || Boolean(res.error) || res.status !== 0 || Boolean(res.parsedError) || hasAgyStderrError || emptyOutput
+      || (typeof modelSpecMod?.isInvalidPayloadErrorResponse === 'function' && modelSpecMod.isInvalidPayloadErrorResponse(res.parsedText));
     if (!failed) {
       accel.clearModelCooldown('antigravity', activeModel);
       if (warmReuseEnabled && !shardPlan.enabled && res.conversationId) {
@@ -4353,7 +4361,7 @@ async function runCliReview(opts) {
     }
     process.exitCode = res.status !== 0
       ? (res.status ?? 1)
-      : ((res.parsedError || hasAgyStderrError || emptyOutput) ? 1 : 0);
+      : ((failed || res.parsedError || hasAgyStderrError || emptyOutput) ? 1 : 0);
   } finally {
     const warmProtectedConvIds = warmReuseEnabled ? warmConvIds : new Set();
     const cleanupProtectedConvIds = new Set([...protectedConvIds, ...warmProtectedConvIds]);

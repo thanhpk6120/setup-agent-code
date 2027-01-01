@@ -11,6 +11,7 @@ import {
   buildSpawnSpec,
   getBrokerStatePath,
   getPrivateCacheDir,
+  isInvalidPayloadErrorResponse,
   isQuotaErrorResponse,
   normalizeAgentName,
   resolveAcpCommand,
@@ -20,6 +21,8 @@ import {
   writeFileAtomic
 } from './review-gate-acp-broker.mjs';
 import os from 'node:os';
+
+export { isInvalidPayloadErrorResponse } from './review-gate-acp-broker.mjs';
 
 function backendWatchdogPath(runner = 'default') {
   const override = String(process.env.REVIEW_GATE_WATCHDOG_FILE || '').trim();
@@ -382,8 +385,9 @@ export async function probeBrokerStatus(state) {
     const res = await httpRequestJson({ port: state.port, token: state.token, method: 'GET', urlPath: '/health', timeoutMs: 2_000 });
     if (res.status === 200 && res.data?.ok === true) {
       if (
-        Number(res.data?.protocolVersion) >= 8
+        Number(res.data?.protocolVersion) >= 9
         && res.data?.capabilities?.quotaDetect === true
+        && res.data?.capabilities?.invalidPayloadDetect === true
         && res.data?.capabilities?.stallTimeout === true
         && res.data?.capabilities?.noHttpRequestTimeout === true
         && res.data?.capabilities?.emptyTurnNudge === true
@@ -526,6 +530,7 @@ export async function runViaAcp(opts) {
   const timeoutMs = Math.max(5_000, Number(opts.timeoutMs) || 180_000);
   const deadline = Date.now() + timeoutMs;
   const canRetryBroker = !opts.brokerState;
+  const forceNoReuse = opts._forceNoReuse === true;
   let activeBroker = broker;
   for (let attempt = 0; attempt < (canRetryBroker ? 2 : 1); attempt++) {
     const remainingMs = deadline - Date.now();
@@ -587,7 +592,7 @@ export async function runViaAcp(opts) {
           prompt: opts.prompt || '',
           model: opts.model || '',
           effort: opts.effort || '',
-          reuse: effectiveReuse,
+          reuse: effectiveReuse && !forceNoReuse,
           maxRounds: reuseCfg.maxRounds,
           timeoutMs: attemptTimeoutMs,
           stallTimeoutMs: progressStallMs,
@@ -625,6 +630,18 @@ export async function runViaAcp(opts) {
           rounds: res.data.rounds || 1,
           deniedTools: res.data.deniedTools || []
         };
+      }
+      const payloadErrText = String(res.data?.error || '');
+      if (
+        res.data?.reused === true
+        && isInvalidPayloadErrorResponse(payloadErrText)
+        && opts._payloadFreshRetried !== true
+        && deadline - Date.now() > 5_000
+      ) {
+        const retryTimeoutMs = deadline - Date.now();
+        const retryOpts = { ...opts, _payloadFreshRetried: true, _forceNoReuse: true, timeoutMs: retryTimeoutMs };
+        if (Number(opts.stallTimeoutMs) > 0) retryOpts.stallTimeoutMs = Math.min(Number(opts.stallTimeoutMs), retryTimeoutMs);
+        return runViaAcp(retryOpts);
       }
       return {
         ok: false,
@@ -1062,7 +1079,7 @@ async function waitForOrcaVerdict({
             continue;
           }
           if (reportText) {
-            if (isQuotaErrorResponse(reportText)) return { ok: false, error: reportText };
+            if (isQuotaErrorResponse(reportText) || isInvalidPayloadErrorResponse(reportText)) return { ok: false, error: reportText };
             return { ok: true, text: reportText };
           }
           const readTimeout = Math.min(15_000, Math.max(1_000, deadline - Date.now()));
@@ -1071,7 +1088,7 @@ async function waitForOrcaVerdict({
             if (inbox.status === 0 && inbox.stdout) {
               const inboxText = extractInboxWorkerDoneText(inbox.stdout, { dispatchId, taskId, terminal });
               if (inboxText) {
-                if (isQuotaErrorResponse(inboxText)) return { ok: false, error: inboxText };
+                if (isQuotaErrorResponse(inboxText) || isInvalidPayloadErrorResponse(inboxText)) return { ok: false, error: inboxText };
                 return { ok: true, text: inboxText };
               }
             }
@@ -1080,7 +1097,7 @@ async function waitForOrcaVerdict({
           if (read.status === 0) {
             const readText = extractOrcaTranscriptText(read.stdout);
             if (readText) {
-              if (isQuotaErrorResponse(readText)) return { ok: false, error: readText };
+              if (isQuotaErrorResponse(readText) || isInvalidPayloadErrorResponse(readText)) return { ok: false, error: readText };
               return { ok: true, text: readText };
             }
           }
