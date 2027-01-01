@@ -12,6 +12,7 @@ Use the `mcp__orchestrator__orchestrate_*` tools to delegate work to isolated AC
 - Delegate: multi-file implementation/refactor, independent investigation/research, work better isolated from the host context, or tasks where a persistent worker session saves tokens.
 - Do not delegate: quick lookups, tiny single-file edits, or anything you can finish directly in 1–2 steps.
 - Delegation is **ACP-only**. Never emulate delegation by spawning native subagents or other agent CLIs.
+- **Gate nudge = auto-handoff:** when `[Orchestrator Gate]` reports the direct-edit threshold was crossed (multiple files / repeated edits), decide yourself — if the remaining work truly needs the orchestrator, call `orchestrate_dispatch` immediately in the same turn without asking the user for confirmation; if the remaining work is small or the orchestrator MCP is unavailable/fails, keep editing directly (the gate never blocks edits).
 
 ## Workflow
 

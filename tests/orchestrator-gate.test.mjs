@@ -58,30 +58,45 @@ function isDenied(r) {
   return r.json?.hookSpecificOutput?.permissionDecision === 'deny';
 }
 
-test('first file edits allowed, second file denied with dispatch instruction', () => {
+function adviceOf(r) {
+  return r.json?.hookSpecificOutput?.additionalContext || '';
+}
+
+test('never denies edits: second file is allowed with one-time auto-dispatch nudge', () => {
   const { env } = makeEnv();
+  const first = run(edit(path.join(CWD, 'a.js')), env);
+  assert.equal(isDenied(first), false);
+  assert.equal(adviceOf(first), '');
   assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), env)), false);
-  assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), env)), false);
-  const denied = run(edit(path.join(CWD, 'b.js')), env);
-  assert.equal(isDenied(denied), true);
-  assert.match(denied.json.hookSpecificOutput.permissionDecisionReason, /orchestrate_dispatch/);
-  assert.match(denied.json.hookSpecificOutput.permissionDecisionReason, /a\.js/i);
+  const second = run(edit(path.join(CWD, 'b.js')), env);
+  assert.equal(isDenied(second), false);
+  assert.match(adviceOf(second), /orchestrate_dispatch/);
+  assert.match(adviceOf(second), /a\.js/i);
+  assert.match(adviceOf(second), /KHÔNG hỏi người dùng/i);
+  const third = run(edit(path.join(CWD, 'c.js')), env);
+  assert.equal(isDenied(third), false);
+  assert.equal(adviceOf(third), '', 'nudge must only fire once per session');
 });
 
-test('edit count per file over maxEditsPerFile is denied', () => {
+test('edit count over maxEditsPerFile is allowed with one-time nudge', () => {
   const { env } = makeEnv();
   for (let i = 0; i < 5; i++) {
-    assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), env)), false, `edit ${i + 1}`);
+    const r = run(edit(path.join(CWD, 'a.js')), env);
+    assert.equal(isDenied(r), false, `edit ${i + 1}`);
+    assert.equal(adviceOf(r), '', `edit ${i + 1} must not advise before threshold`);
   }
-  const denied = run(edit(path.join(CWD, 'a.js')), env);
-  assert.equal(isDenied(denied), true);
-  assert.match(denied.json.hookSpecificOutput.permissionDecisionReason, /orchestrate_dispatch/);
+  const sixth = run(edit(path.join(CWD, 'a.js')), env);
+  assert.equal(isDenied(sixth), false);
+  assert.match(adviceOf(sixth), /orchestrate_dispatch/);
+  const seventh = run(edit(path.join(CWD, 'a.js')), env);
+  assert.equal(isDenied(seventh), false);
+  assert.equal(adviceOf(seventh), '');
 });
 
-test('dispatch tool call unlocks further edits in the session', () => {
+test('dispatch tool call unlocks the gate without further nudges', () => {
   const { env } = makeEnv();
   assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), env)), false);
-  assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), env)), true);
+  assert.match(adviceOf(run(edit(path.join(CWD, 'b.js')), env)), /orchestrate_dispatch/);
   const dispatch = run({
     hook_event_name: 'PreToolUse',
     session_id: SESSION,
@@ -90,15 +105,20 @@ test('dispatch tool call unlocks further edits in the session', () => {
     cwd: CWD
   }, env);
   assert.equal(dispatch.json, null);
-  assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), env)), false);
+  const after = run(edit(path.join(CWD, 'c.js')), env);
+  assert.equal(isDenied(after), false);
+  assert.equal(adviceOf(after), '');
 });
 
 test('/direct command sets session mode direct and bypasses gate', () => {
   const { env } = makeEnv();
   const p = run(prompt('ORCHESTRATOR_GATE_MODE=direct\n\nlàm trực tiếp'), env);
   assert.match(p.json?.hookSpecificOutput?.additionalContext || '', /direct/i);
-  assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), env)), false);
-  assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), env)), false);
+  for (const file of ['a.js', 'b.js', 'c.js']) {
+    const r = run(edit(path.join(CWD, file)), env);
+    assert.equal(isDenied(r), false);
+    assert.equal(adviceOf(r), '', 'direct mode must not nudge');
+  }
 });
 
 test('/orch mode denies first edit until dispatch', () => {
@@ -114,10 +134,12 @@ test('worker, read-only, disabled and non-edit tools bypass gate', () => {
   const a = makeEnv({ ORCHESTRATOR_WORKER: '1' });
   assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), a.env)), false);
   assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), a.env)), false);
+  assert.equal(adviceOf(run(edit(path.join(CWD, 'c.js')), a.env)), '');
 
   const b = makeEnv({ ORCHESTRATOR_GATE_DISABLED: '1' });
   run(edit(path.join(CWD, 'a.js')), b.env);
   assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), b.env)), false);
+  assert.equal(adviceOf(run(edit(path.join(CWD, 'c.js')), b.env)), '');
 
   const { env, tmp } = makeEnv();
   const cfg = path.join(tmp, 'cfg.json');
@@ -125,9 +147,12 @@ test('worker, read-only, disabled and non-edit tools bypass gate', () => {
   const envOff = { ...env, ORCHESTRATOR_CONFIG: cfg };
   run(edit(path.join(CWD, 'a.js')), envOff);
   assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), envOff)), false);
+  assert.equal(adviceOf(run(edit(path.join(CWD, 'c.js')), envOff)), '');
 
   const c = makeEnv();
   run({ hook_event_name: 'PreToolUse', session_id: SESSION, tool_name: 'Read', tool_input: { file_path: path.join(CWD, 'a.js') }, cwd: CWD }, c.env);
   assert.equal(isDenied(run(edit(path.join(CWD, 'a.js')), c.env)), false);
-  assert.equal(isDenied(run(edit(path.join(CWD, 'b.js')), c.env)), true);
+  const second = run(edit(path.join(CWD, 'b.js')), c.env);
+  assert.equal(isDenied(second), false);
+  assert.match(adviceOf(second), /orchestrate_dispatch/);
 });

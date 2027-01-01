@@ -1,7 +1,10 @@
 #!/usr/bin/env node
-// PreToolUse + UserPromptSubmit gate: simple edits (<= maxFiles files, <= maxEditsPerFile edits) run directly;
-// once an edit would exceed the budget, deny and force mcp__orchestrator__orchestrate_dispatch.
-// /direct and /orch slash commands emit ORCHESTRATOR_GATE_MODE=<mode> to override the session.
+// PreToolUse + UserPromptSubmit gate: NEVER blocks edits. Tracks touched files/edits per session;
+// once the direct-edit budget is crossed (maxFiles / maxEditsPerFile), injects ONE PreToolUse
+// additionalContext telling the model to auto-dispatch the remaining work to the orchestrator
+// (without asking the user) only if it truly needs it, otherwise keep editing directly.
+// /direct and /orch slash commands emit ORCHESTRATOR_GATE_MODE=<mode> to override the session;
+// only the explicit /orch mode still denies edits until dispatch.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -94,11 +97,12 @@ function readState(file) {
         sessionId: String(data.sessionId || ''),
         mode: ['auto', 'direct', 'orch'].includes(data.mode) ? data.mode : 'auto',
         files: data.files && typeof data.files === 'object' && !Array.isArray(data.files) ? data.files : {},
-        dispatchedAt: typeof data.dispatchedAt === 'string' ? data.dispatchedAt : null
+        dispatchedAt: typeof data.dispatchedAt === 'string' ? data.dispatchedAt : null,
+        advisedAt: typeof data.advisedAt === 'string' ? data.advisedAt : null
       };
     }
   } catch { /* new state */ }
-  return { sessionId: '', mode: 'auto', files: {}, dispatchedAt: null };
+  return { sessionId: '', mode: 'auto', files: {}, dispatchedAt: null, advisedAt: null };
 }
 
 function sweepStates(dir, keepFile) {
@@ -153,6 +157,22 @@ function deny(reason) {
   });
 }
 
+function advise(context) {
+  emit({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      additionalContext: context
+    }
+  });
+}
+
+function buildAdvice(files, fileCount, settings) {
+  const touched = Object.keys(files).map((f) => `- ${f}`).join('\n') || '- (chưa có)';
+  return `[Orchestrator Gate] Session đã sửa ${fileCount} file (vượt ngưỡng làm trực tiếp ${settings.maxFiles} file / ${settings.maxEditsPerFile} lần mỗi file). Gate KHÔNG chặn — các lượt sửa tiếp tục bình thường.\n`
+    + `Nếu phần việc còn lại thực sự cần orchestrator (sửa nhiều file/nhiều bước), TỰ dispatch ngay trong lượt này, KHÔNG hỏi người dùng: gọi mcp__orchestrator__orchestrate_dispatch (role "implement") với goal hiện tại, phần việc còn lại và các file đã sửa:\n${touched}\n`
+    + `kèm \`git diff\` hiện tại; rồi poll mcp__orchestrator__orchestrate_wait tới khi xong và tự kiểm chứng kết quả. Nếu phần việc còn lại nhỏ, không thực sự cần orchestrator, hoặc orchestrator không khả dụng thì cứ sửa trực tiếp như bình thường.`;
+}
+
 function handlePrompt(payload, file, sessionId) {
   const prompt = String(payload?.prompt || '');
   const match = prompt.match(MODE_RE);
@@ -205,27 +225,16 @@ function handlePreTool(payload, settings, file, sessionId) {
     const isNew = !Object.prototype.hasOwnProperty.call(files, key);
     const nextFileCount = Object.keys(files).length + (isNew ? 1 : 0);
     const edits = (files[key] || 0) + 1;
-
-    if (nextFileCount > settings.maxFiles) {
-      const touched = Object.keys(files).map((f) => `- ${f}`).join('\n') || '- (chưa có)';
-      deny(
-        `[Orchestrator Gate] Task đã chạm ${Object.keys(files).length} file, sửa thêm "${rawPath || key}" sẽ vượt ngưỡng ${settings.maxFiles} file → bàn giao cho orchestrator.\n`
-        + `Gọi mcp__orchestrator__orchestrate_dispatch (role "implement") với context: goal hiện tại, các file đã sửa:\n${touched}\n`
-        + `kèm \`git diff\` hiện tại và phần việc còn lại. Nếu người dùng muốn làm trực tiếp, họ có thể chạy /direct cho session này.`
-      );
-      return;
-    }
-    if (edits > settings.maxEditsPerFile) {
-      deny(
-        `[Orchestrator Gate] File "${rawPath || key}" đã sửa ${edits - 1} lần, vượt ngưỡng ${settings.maxEditsPerFile} lần → bàn giao cho orchestrator.\n`
-        + `Gọi mcp__orchestrator__orchestrate_dispatch (role "implement") với context: goal hiện tại, file đã sửa, \`git diff\` hiện tại và phần việc còn lại. Người dùng có thể chạy /direct để làm trực tiếp.`
-      );
-      return;
-    }
-
     files[key] = edits;
     state.files = files;
+
+    let advice = '';
+    if (!state.advisedAt && (nextFileCount > settings.maxFiles || edits > settings.maxEditsPerFile)) {
+      state.advisedAt = new Date().toISOString();
+      advice = buildAdvice(files, Object.keys(files).length, settings);
+    }
     writeState(file, state);
+    if (advice) advise(advice);
   });
 }
 
