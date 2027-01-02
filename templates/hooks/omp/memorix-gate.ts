@@ -78,13 +78,42 @@ function summarizeToolResult(raw: unknown): string {
   return joined.length > 200 ? `${joined.slice(0, 197)}...` : joined;
 }
 
+function resolveOmpSessionId(ctx, event) {
+  try {
+    const fromMgr = ctx?.sessionManager?.getSessionId?.();
+    if (typeof fromMgr === 'string' && fromMgr.trim()) return fromMgr.trim();
+  } catch {}
+  const envId = process.env.PI_SESSION_ID;
+  if (typeof envId === 'string' && envId.trim()) return envId.trim();
+  for (const v of [ctx?.sessionId, ctx?.session?.id, event?.sessionId, event?.session_id]) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+function extractLastAssistantFromEvent(endObj) {
+  if (!endObj || typeof endObj !== 'object') return '';
+  if (Array.isArray(endObj.messages)) {
+    for (let i = endObj.messages.length - 1; i >= 0; i--) {
+      const m = endObj.messages[i];
+      if (m && m.role === 'assistant') {
+        const text = extractText(m.content ?? m.text ?? m.parts);
+        if (text && text.length >= 20) return text;
+      }
+    }
+  }
+  return extractText(endObj.message ?? endObj.content ?? endObj.text ?? endObj.output ?? endObj.result);
+}
+
 export default function (pi: PiInstance) {
   const makeSessionId = () => `omp-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`}`;
-  let sessionId = makeSessionId();
+  let sessionId = resolveOmpSessionId(undefined, undefined) || makeSessionId();
+  let stableSessionResolved = false;
   let sessionStartedAt = new Date().toISOString();
   let seenStart = false;
   let pendingCompact = false;
   let pendingEpochReset = false;
+  let pendingResetActivity = false;
   let dirty = false;
   let blockedOnce = false;
   let lastTask = '';
@@ -97,6 +126,39 @@ export default function (pi: PiInstance) {
   let savedObsIds: number[] = [];
   let memorixSessionId = '';
   let lastCheckpointAt = 0;
+  const pendingToolInputs = new Map();
+  const lastToolInputs = new Map();
+  let pendingToolSeq = 0;
+  let lastAssistantText = '';
+
+  const applySessionId = (ctx, event) => {
+    const resolved = resolveOmpSessionId(ctx, event);
+    if (resolved) {
+      if (resolved !== sessionId) {
+        sessionId = resolved;
+        stableSessionResolved = true;
+      }
+      stableSessionResolved = true;
+    }
+    return sessionId;
+  };
+
+  const hydrateFromDisk = async (ctx) => {
+    const recallMod = recallModCached || (await loadRecallMod());
+    if (!recallMod?.readSessionState || !sessionId) return;
+    try {
+      const cwd = ctx?.cwd || lastCwd || process.cwd();
+      const st = recallMod.readSessionState({ cwd, sessionId, agent: 'omp' });
+      if (!st) return;
+      if (st.sessionGoal) goal = st.sessionGoal;
+      if (st.activeTask) lastTask = st.activeTask;
+      if (Array.isArray(st.userPrompts) && st.userPrompts.length > 0) userPrompts = st.userPrompts.slice(-6);
+      if (Array.isArray(st.editedFiles) && st.editedFiles.length > 0) editedFiles = st.editedFiles.slice(-15);
+      if (Array.isArray(st.savedObsIds)) savedObsIds = st.savedObsIds.slice(-20);
+      if (st.memorixSessionId) memorixSessionId = st.memorixSessionId;
+      if (st.sessionStartedAt) sessionStartedAt = st.sessionStartedAt;
+    } catch {}
+  };
 
   void loadRecallMod();
 
@@ -131,17 +193,76 @@ export default function (pi: PiInstance) {
       memorixSessionId: snapMemorixSessionId,
       sessionStartedAt: snapStartedAt,
       mergeExisting: true,
-      preserveTask: true
+      preserveTask: true,
+      resetActivity: pendingResetActivity
     });
+    if (pendingResetActivity) pendingResetActivity = false;
   };
 
-  pi.on('session_start', (event: unknown, ctx?: PiContext) => {
+  pi.on('session_switch', async (event: unknown, ctx?: PiContext) => {
     if (isDisabledGate(ctx, event)) return;
+    const before = sessionId;
+    applySessionId(ctx, event);
+    if (sessionId !== before) {
+      sessionStartedAt = new Date().toISOString();
+      seenStart = false;
+      pendingCompact = false;
+      pendingEpochReset = false;
+      pendingResetActivity = false;
+      dirty = false;
+      blockedOnce = false;
+      lastCheckpointAt = 0;
+      lastAssistantText = '';
+      pendingToolInputs.clear();
+      lastToolInputs.clear();
+      goal = '';
+      lastTask = '';
+      userPrompts = [];
+      assistantNotes = [];
+      usedTools = [];
+      editedFiles = [];
+      savedObsIds = [];
+      memorixSessionId = '';
+    }
+    await hydrateFromDisk(ctx);
+  });
+
+  pi.on('session_clear', (_event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, _event)) return;
     sessionId = makeSessionId();
+    stableSessionResolved = false;
     sessionStartedAt = new Date().toISOString();
     seenStart = false;
     pendingCompact = false;
     pendingEpochReset = false;
+    pendingResetActivity = false;
+    dirty = false;
+    blockedOnce = false;
+    lastCheckpointAt = 0;
+    lastAssistantText = '';
+    pendingToolInputs.clear();
+    lastToolInputs.clear();
+    lastTask = '';
+    goal = '';
+    userPrompts = [];
+    assistantNotes = [];
+    editedFiles = [];
+    usedTools = [];
+    savedObsIds = [];
+    memorixSessionId = '';
+  });
+
+  pi.on('session_start', (event: unknown, ctx?: PiContext) => {
+    if (isDisabledGate(ctx, event)) return;
+    const resolvedStartId = resolveOmpSessionId(ctx, event);
+    sessionId = resolvedStartId || makeSessionId();
+    stableSessionResolved = Boolean(resolvedStartId);
+    // Reset all fields BEFORE hydrating, otherwise the fresh-session reset wipes the values just loaded from disk.
+    sessionStartedAt = new Date().toISOString();
+    seenStart = false;
+    pendingCompact = false;
+    pendingEpochReset = false;
+    pendingResetActivity = false;
     dirty = false;
     blockedOnce = false;
     lastTask = '';
@@ -154,6 +275,10 @@ export default function (pi: PiInstance) {
     savedObsIds = [];
     memorixSessionId = '';
     lastCheckpointAt = 0;
+    lastAssistantText = '';
+    pendingToolInputs.clear();
+    lastToolInputs.clear();
+    if (resolvedStartId) void hydrateFromDisk(ctx);
   });
 
   pi.on('session_before_compact', async (event: unknown, ctx?: PiContext) => {
@@ -173,6 +298,8 @@ export default function (pi: PiInstance) {
     editedFiles = [];
     usedTools = [];
   });
+
+  void hydrateFromDisk(undefined);
 
   pi.on('before_agent_start', async (event: unknown, ctx?: PiContext) => {
     if (isDisabledGate(ctx, event)) return;
@@ -196,15 +323,40 @@ export default function (pi: PiInstance) {
     const trimmedPrompt = String(prompt || '').trim();
     if (trimmedPrompt && !isSynth && !isTrivial && !isContinuation && !recallMod?.isCompactCommandPrompt?.(trimmedPrompt)) {
       if (pendingEpochReset) {
-        goal = '';
+        // Post-compaction epoch reset must NOT erase the session goal or ledger.
         userPrompts = [];
         assistantNotes = [];
         pendingEpochReset = false;
+        pendingResetActivity = true;
       }
       lastTask = trimmedPrompt;
       if (!goal) goal = trimmedPrompt;
       if (!userPrompts.includes(trimmedPrompt)) userPrompts.push(trimmedPrompt);
       if (userPrompts.length > 6) userPrompts = userPrompts.slice(-6);
+    }
+
+    const cwd = ctx?.cwd || (typeof obj.cwd === 'string' ? obj.cwd : '') || lastCwd || process.cwd();
+    let anchorInfo = null;
+    if (trimmedPrompt && !isSynth && sessionId && recallMod?.captureRealPrompt) {
+      try {
+        const cap = recallMod.captureRealPrompt({
+          cwd,
+          sessionId,
+          agent: 'omp',
+          prompt: trimmedPrompt,
+          assistantText: lastAssistantText
+        });
+        if (cap) {
+          if (cap.state?.sessionGoal) goal = cap.state.sessionGoal;
+          let bg = '';
+          if (!cap.repeated && recallMod?.recallBackgroundForPrompt) {
+            try {
+              bg = await recallMod.recallBackgroundForPrompt({ cwd, sessionId, prompt: trimmedPrompt, agent: 'omp', commit: false });
+            } catch {}
+          }
+          anchorInfo = { anchor: cap.anchor, bg, repeated: Boolean(cap.repeated) };
+        }
+      } catch {}
     }
 
     let reason = '';
@@ -217,10 +369,21 @@ export default function (pi: PiInstance) {
     } else if (isContextGap && prompt) {
       reason = 'context-gap';
     } else {
+      if (anchorInfo && !anchorInfo.repeated) {
+        const anchorText = [anchorInfo.anchor, anchorInfo.bg].filter(Boolean).join('\n');
+        if (anchorText) {
+          return {
+            message: {
+              customType: 'memorix-gate',
+              content: anchorText,
+              display: false
+            }
+          };
+        }
+      }
       return;
     }
 
-    const cwd = ctx?.cwd || (typeof obj.cwd === 'string' ? obj.cwd : '') || lastCwd || process.cwd();
     let content = '';
     let recalled: any = null;
     if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
@@ -246,12 +409,16 @@ export default function (pi: PiInstance) {
     }
     if (!content) {
       if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
-        return;
+        if (!(anchorInfo?.anchor && !anchorInfo.repeated)) return;
+        content = anchorInfo.anchor;
+        anchorInfo.anchor = '';
+      } else {
+        content = recallMod?.buildFallbackReminder
+          ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
+          : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
       }
-      content = recallMod?.buildFallbackReminder
-        ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
-        : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
     }
+    if (anchorInfo?.anchor && !anchorInfo.repeated) content = content ? `${content}\n\n${anchorInfo.anchor}` : anchorInfo.anchor;
     seenStart = true;
     return {
       message: {
@@ -267,6 +434,12 @@ export default function (pi: PiInstance) {
     const obj = event as Record<string, unknown>;
     const tool = String(obj.toolName || obj.name || '').toLowerCase();
     if (!tool) return;
+    const callInput = (obj.input && typeof obj.input === 'object' ? obj.input : obj.args && typeof obj.args === 'object' ? obj.args : {});
+    {
+      const callKey = String(obj.callId ?? obj.id ?? obj.toolCallId ?? `${tool}#${++pendingToolSeq}`);
+      pendingToolInputs.set(callKey, callInput);
+      lastToolInputs.set(tool, callInput);
+    }
     if (!usedTools.includes(tool)) usedTools.push(tool);
     if (MEMORIX_LOAD_RE.test(tool)) {
       seenStart = true;
@@ -324,7 +497,33 @@ export default function (pi: PiInstance) {
     if (isDisabledGate(ctx, event) || !event || typeof event !== 'object') return;
     const obj = event as Record<string, unknown>;
     const tool = String(obj.toolName || obj.name || '');
-    if (!MEMORIX_ANY_RE.test(tool.toLowerCase())) return;
+    const lowerTool = tool.toLowerCase();
+    const recallModForEvidence = recallModCached || (await loadRecallMod());
+    if (recallModForEvidence?.recordToolEvidence && sessionId) {
+      try {
+        const callKey = String(obj.callId ?? obj.id ?? obj.toolCallId ?? '');
+        let inp = (obj.input && typeof obj.input === 'object' ? obj.input : null)
+          || (obj.arguments && typeof obj.arguments === 'object' ? obj.arguments : null);
+        if (callKey && pendingToolInputs.has(callKey)) {
+          if (!inp) inp = pendingToolInputs.get(callKey) || null;
+          pendingToolInputs.delete(callKey);
+        }
+        if (!inp) inp = lastToolInputs.get(lowerTool) || null;
+        const exitCode = Number(obj.exitCode ?? obj.exit_code ?? obj.metadata?.exitCode ?? obj.details?.exitCode);
+        const isToolError = obj.isError === true || obj.ok === false || obj.status === 'failed' || obj.status === 'error'
+          || (Number.isFinite(exitCode) && exitCode !== 0);
+        await recallModForEvidence.recordToolEvidence({
+          cwd: ctx?.cwd || lastCwd || process.cwd(),
+          sessionId,
+          agent: 'omp',
+          tool,
+          input: inp,
+          resultText: extractText(obj.content ?? obj.result ?? obj.output ?? obj.error),
+          isError: isToolError
+        });
+      } catch {}
+    }
+    if (!MEMORIX_ANY_RE.test(lowerTool)) return;
     const shortName = tool.replace(/^.*?(memorix_)/i, '$1');
     const summary = summarizeToolResult(obj.content ?? obj.result ?? obj.output);
     const msg = `[Memorix] ${shortName}: ${summary}`;
@@ -373,6 +572,7 @@ export default function (pi: PiInstance) {
       }
     }
     if (!noteText) noteText = extractText(endObj.message ?? endObj.content ?? endObj.text ?? endObj.output ?? endObj.result);
+    if (noteText) lastAssistantText = noteText;
     const noteAdded = Boolean(noteText && noteText.length >= 20 && !assistantNotes.includes(noteText));
     if (noteAdded) {
       assistantNotes.push(noteText);
@@ -380,6 +580,20 @@ export default function (pi: PiInstance) {
     }
     if (noteAdded && endObj.willContinue !== true && (Date.now() - lastCheckpointAt) >= 45_000) {
       void flushCheckpoint('agent-end-note', 'omp.agent_end', ctx).catch(() => {});
+    }
+    if (endObj.willContinue !== true && sessionId && recallModCached?.evaluateLedgerStop) {
+      try {
+        const cwd = ctx?.cwd || lastCwd || process.cwd();
+        const led = recallModCached.evaluateLedgerStop({ cwd, sessionId, agent: 'omp', turnKey: 'agent_end' });
+        if (led?.block && typeof pi.sendUserMessage === 'function') {
+          void pi.sendUserMessage(led.reason, { deliverAs: 'followUp' });
+          return;
+        }
+        if (led?.escalated && led.statusText && typeof pi.sendMessage === 'function') {
+          void pi.sendMessage({ customType: 'memorix-gate', content: led.statusText, display: true }, { triggerTurn: false });
+          return;
+        }
+      } catch {}
     }
     if (!dirty) return;
     if (blockedOnce) {

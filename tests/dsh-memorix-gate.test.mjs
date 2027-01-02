@@ -131,7 +131,9 @@ test('dsh memorix-gate injects session-start and context-gap recall and skips tr
     assert.match(startText, /obs:101/);
 
     const normal = await preStep(harness, agent, 'run the unit tests now', { step: 3 });
-    assert.equal(textOf(normal), '', 'normal follow-up turn must be a no-op');
+    const normalText = textOf(normal);
+    assert.doesNotMatch(normalText, /\[Memorix Recall/, 'normal follow-up turn must not re-recall full memory');
+    assert.match(normalText, /^\[Memorix Goal\] Mục tiêu: fix JWT auth token bug/, 'normal turn must carry only the goal anchor');
 
     const gap = await preStep(harness, agent, 'quên context rồi, lần trước JWT thế nào?', { step: 4 });
     assert.match(textOf(gap), /\[Memorix Recall — context-gap \| project: org\/dsh-app\]/);
@@ -169,7 +171,8 @@ test('dsh memorix-gate saves checkpoint before compaction and injects post-compa
     assert.match(postText, /src\/auth\.js/);
 
     const next = await preStep(harness, agent, 'ok proceed', { step: 3 });
-    assert.equal(textOf(next), '', 'post-compact recall must inject exactly once');
+    assert.doesNotMatch(textOf(next), /\[Memorix Recall — post-compact/, 'post-compact recall must inject exactly once');
+    assert.match(textOf(next), /^\[Memorix Goal\]/);
   });
 });
 
@@ -243,7 +246,7 @@ test('dsh memorix-gate ignores failed compaction and refreshes cwd after directo
       await handler(agent.session, { type: 'compaction/end', data: { compactionId: 'c-fail', turn: 1, error: 'boom' } });
     }
     const afterFailed = await preStep(harness, agent, 'continue', { step: 2 });
-    assert.equal(textOf(afterFailed), '', 'failed compaction must not trigger post-compact recall');
+    assert.doesNotMatch(textOf(afterFailed), /\[Memorix Recall — post-compact/, 'failed compaction must not trigger post-compact recall');
 
     harness.setCwd(repo2);
     for (const handler of harness.handlers.get('session/event') || []) {

@@ -760,9 +760,42 @@ async function runReview({ cfg, cwd, sessionId, prompt, accel, backends, overrid
   return { ok: false, error: lastReason || 'reviewer unavailable' };
 }
 
+let _memorixLedgerModPromise = null;
+function loadMemorixLedgerMod() {
+  if (!_memorixLedgerModPromise) {
+    _memorixLedgerModPromise = (async () => {
+      for (const rel of ['../hooks/memorix-recall.mjs', './memorix-recall.mjs', '../../hooks/common/memorix-recall.mjs']) {
+        try {
+          return await import(new URL(rel, import.meta.url).href);
+        } catch {}
+      }
+      return null;
+    })();
+  }
+  return _memorixLedgerModPromise;
+}
+
+async function hasOpenMechanicalLedgerForReview({ cwd, sessionId, agent }) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const mod = await loadMemorixLedgerMod();
+    if (mod?.shouldYieldReviewGateToLedger) return Boolean(mod.shouldYieldReviewGateToLedger({ cwd, sessionId, agent }));
+    if (!mod?.hasOpenMechanicalLedger) return false;
+    return Boolean(mod.hasOpenMechanicalLedger({ cwd, sessionId, agent }));
+  } catch {
+    return false;
+  }
+}
+
 async function enforceBeforeStop({ ctx, agent, signal, overrides }) {
   if (isReviewerOrSkippedEnvironment()) return;
   if (signal?.aborted) return;
+  // Yield to Memorix commitment-ledger enforcement: do not spend a reviewer run while mechanical ledger items are still open.
+  try {
+    const ledgerSessionId = String(agent?.session?.id || '');
+    const ledgerCwd = getWorkingDirectory(ctx, agent) || process.cwd();
+    if (ledgerSessionId && await hasOpenMechanicalLedgerForReview({ cwd: ledgerCwd, sessionId: ledgerSessionId, agent: 'dsh' })) return;
+  } catch {}
   const state = getState(agent);
   if (state.reviewing || state.reviewed) return;
 

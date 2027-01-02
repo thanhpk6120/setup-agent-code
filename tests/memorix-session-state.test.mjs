@@ -119,6 +119,14 @@ test('session checkpoint persists goal, recent requests, wider notes, and inject
   assert.equal(rec.assistantNotes.length, 2);
   assert.match(rec.assistantNotes[0], /cap the retry queue to 100 entries/);
 
+  // Derived human-readable goal markdown must exist next to the checkpoint JSON.
+  const mdFile = cpFile.replace(/\.json$/, '.md');
+  assert.ok(fs.existsSync(mdFile), 'session goal markdown must be written next to checkpoint JSON');
+  const md = fs.readFileSync(mdFile, 'utf8');
+  assert.match(md, /# Session Goal/);
+  assert.match(md, /## Goal\nHarden the background retry queue/);
+  assert.match(md, /## Latest task\nFix retry queue backoff jitter/);
+
   const recall = await recallProjectMemories({
     cwd: wsDir,
     prompt: '',
@@ -129,12 +137,29 @@ test('session checkpoint persists goal, recent requests, wider notes, and inject
   });
   assert.equal(recall.ok, true);
   assert.equal(recall.savedCount, 1);
-  assert.match(recall.text, /- Goal: Harden the background retry queue/);
-  assert.match(recall.text, /- Task: Fix retry queue backoff jitter/);
-  assert.match(recall.text, /- Recent requests: .*Update retry metrics/);
-  assert.match(recall.text, /### Ký ức đã lưu trong phiên hiện tại/);
-  assert.match(recall.text, /TAIL_MARKER_FULL_NARRATIVE_501/, 'saved observation must inject full narrative beyond old 210-char cap');
-  assert.equal((recall.text.match(/obs:501/g) || []).length, 1, 'saved observation must not be duplicated in matched section');
+  assert.match(recall.text, /### Trạng thái phiên \(lõi\)/);
+  assert.match(recall.text, /- Mục tiêu: Harden the background retry queue/);
+  assert.match(recall.text, /- Việc hiện tại: Fix retry queue backoff jitter/);
+  assert.match(recall.text, /### Ký ức phiên \(chỉ số/);
+  assert.match(recall.text, /obs:501/);
+  assert.doesNotMatch(recall.text, /TAIL_MARKER_FULL_NARRATIVE_501/, 'pointer mode must not dump full saved narratives after compact');
+  assert.equal((recall.text.match(/obs:501/g) || []).length, 1, 'saved observation index must not be duplicated in matched section');
+  assert.ok(recall.text.length <= 3600, `pointer-mode recall must stay bounded, got ${recall.text.length}`);
+
+  // Rollback flag restores the legacy full-narrative post-compact injection.
+  const prevFull = process.env.MEMORIX_POST_COMPACT_FULL;
+  process.env.MEMORIX_POST_COMPACT_FULL = '1';
+  try {
+    const fullRecall = await recallProjectMemories({
+      cwd: wsDir, prompt: '', reason: 'post-compact', sessionId: 'sess-state-1', agent: 'claude', dataDir
+    });
+    assert.equal(fullRecall.ok, true);
+    assert.match(fullRecall.text, /- Goal: Harden the background retry queue/);
+    assert.match(fullRecall.text, /TAIL_MARKER_FULL_NARRATIVE_501/, 'MEMORIX_POST_COMPACT_FULL=1 must restore full saved narratives');
+  } finally {
+    if (prevFull === undefined) delete process.env.MEMORIX_POST_COMPACT_FULL;
+    else process.env.MEMORIX_POST_COMPACT_FULL = prevFull;
+  }
 });
 
 test('task switch resets epoch goal while same-task saves preserve prior goal', async () => {
@@ -162,9 +187,10 @@ test('task switch resets epoch goal while same-task saves preserve prior goal', 
   const sameTaskRecall = await recallProjectMemories({
     cwd: wsDir, prompt: '', reason: 'post-compact', sessionId: 'sess-switch', agent: 'claude', dataDir
   });
-  assert.match(sameTaskRecall.text, /- Goal: Ship billing exporter v2/);
+  assert.match(sameTaskRecall.text, /- Mục tiêu: Ship billing exporter v2/);
   assert.match(sameTaskRecall.text, /Add retry metrics/);
 
+  // Active-task wording change without explicit pivot keeps the session goal and history.
   await saveCompactionCheckpoint({
     cwd: wsDir,
     sessionId: 'sess-switch',
@@ -176,11 +202,30 @@ test('task switch resets epoch goal while same-task saves preserve prior goal', 
     preserveTask: true,
     dataDir
   });
+  const wordingRecall = await recallProjectMemories({
+    cwd: wsDir, prompt: '', reason: 'post-compact', sessionId: 'sess-switch', agent: 'claude', dataDir
+  });
+  assert.match(wordingRecall.text, /- Việc hiện tại: Build analytics funnel chart/);
+  assert.match(wordingRecall.text, /- Mục tiêu: Ship billing exporter v2/);
+  assert.match(wordingRecall.text, /Add retry metrics/);
+
+  // Explicit pivot updates the session goal and starts a fresh epoch prompt list.
+  await saveCompactionCheckpoint({
+    cwd: wsDir,
+    sessionId: 'sess-switch',
+    agent: 'claude',
+    task: 'đổi sang việc mới: Build analytics funnel chart',
+    goal: 'Build analytics funnel chart',
+    userPrompts: ['Build analytics funnel chart'],
+    mergeExisting: true,
+    preserveTask: true,
+    dataDir
+  });
   const switchedRecall = await recallProjectMemories({
     cwd: wsDir, prompt: '', reason: 'post-compact', sessionId: 'sess-switch', agent: 'claude', dataDir
   });
-  assert.match(switchedRecall.text, /- Task: Build analytics funnel chart/);
-  assert.doesNotMatch(switchedRecall.text, /- Goal: Ship billing exporter v2/);
+  assert.match(switchedRecall.text, /- Mục tiêu: Build analytics funnel chart/);
+  assert.doesNotMatch(switchedRecall.text, /- Mục tiêu: Ship billing exporter v2/);
   assert.doesNotMatch(switchedRecall.text, /Add retry metrics/);
 });
 
@@ -240,12 +285,13 @@ test('post-compact with many saved observations keeps matched slot free and dedu
     agent: 'claude',
     dataDir
   });
-  const matchedPart = recall.text.split('### Liên quan đến yêu cầu hiện tại')[1]?.split('### Ký ức đã lưu')[0] || '';
-  const savedPart = recall.text.split('### Ký ức đã lưu trong phiên hiện tại')[1] || '';
+  const matchedPart = recall.text.split('### Liên quan đến yêu cầu hiện tại')[1]?.split('### Ký ức phiên')[0] || '';
+  const savedPart = recall.text.split('### Ký ức phiên (chỉ số')[1]?.split('### Liên quan đến yêu cầu hiện tại')[0] || '';
   assert.match(matchedPart, /obs:507/, 'non-saved session observation must still fill matched slots when savedObsIds >= 5');
   assert.match(savedPart, /obs:506/);
   assert.doesNotMatch(savedPart, /obs:507/);
-  assert.equal(savedPart.match(/obs:50[1-6]/g)?.length, 6, 'latest saved observations must render in dedicated section');
+  assert.ok(savedPart.match(/obs:50[1-6]/g)?.length <= 5, 'pointer mode keeps at most 5 latest saved observations in the index');
+  assert.match(recall.text, /- Mục tiêu: Stabilize retry queue/);
 });
 
 test('epoch 2 after compaction keeps its own goal and prompts distinct from task, and parallel sessions stay isolated', async () => {
@@ -266,7 +312,7 @@ test('epoch 2 after compaction keeps its own goal and prompts distinct from task
     sessionId: 'sess-epoch',
     agent: 'claude',
     reason: 'pre-compact',
-    task: 'Implement epoch 2 concrete task',
+    task: 'đổi sang: Implement epoch 2 concrete task',
     goal: 'Stabilize epoch 2 outcome',
     userPrompts: ['Stabilize epoch 2 outcome', 'Add metrics for epoch 2', 'Implement epoch 2 concrete task'],
     mergeExisting: true,
@@ -280,7 +326,7 @@ test('epoch 2 after compaction keeps its own goal and prompts distinct from task
   assert.equal(rec.goal, 'Stabilize epoch 2 outcome');
   assert.deepEqual(rec.userPrompts, ['Stabilize epoch 2 outcome', 'Add metrics for epoch 2', 'Implement epoch 2 concrete task']);
   assert.match(rec.summary, /- Goal: Stabilize epoch 2 outcome/);
-  assert.match(rec.summary, /- Recent requests: Add metrics for epoch 2/);
+  assert.match(rec.summary, /- Recent requests: .*Add metrics for epoch 2/);
 
   await saveCompactionCheckpoint({
     cwd: wsDir,

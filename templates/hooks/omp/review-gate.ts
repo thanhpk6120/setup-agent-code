@@ -4,6 +4,7 @@
 //   and tracks edited files until a read-only reviewer subagent runs.
 // - agent_end: if non-trivial files were modified without a subsequent read-only review, sends one followUp reminder.
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -678,11 +679,18 @@ function getPacketTempRootOmp(): string {
 
 function currentOmpSessionId(event?: unknown, ctx?: PiContext): string {
   const ev = event && typeof event === 'object' ? event as Record<string, unknown> : {};
+  const ctxRec = ctx as unknown as Record<string, unknown> | undefined;
+  let fromMgr = '';
+  try {
+    fromMgr = String((ctxRec?.sessionManager as { getSessionId?: () => string } | undefined)?.getSessionId?.() || '').trim();
+  } catch {}
   return String(
-    process.env.PI_SESSION_ID
-    || (ctx as unknown as Record<string, unknown> | undefined)?.sessionId
-    || ((ctx as unknown as Record<string, unknown> | undefined)?.session as Record<string, unknown> | undefined)?.id
+    fromMgr
+    || process.env.PI_SESSION_ID
+    || ctxRec?.sessionId
+    || (ctxRec?.session as Record<string, unknown> | undefined)?.id
     || ev.sessionId
+    || ev.session_id
     || ''
   ).trim();
 }
@@ -1078,6 +1086,71 @@ function formatOmpPartialGuidance(cov: { reviewed: number; total: number; deferr
   return `[Review Gate] Review chưa phủ hết file thay đổi (PARTIAL — ${line}). Bạn PHẢI chạy review bổ sung cho các file deferred (${deferredText}) rồi mới dừng; KHÔNG được coi PARTIAL là \`OK — no issues\`.`;
 }
 
+// agent_end must stay synchronous for OMP, so read the ledger state file directly instead of importing
+// memorix-recall.mjs (mirrors hasOpenMechanicalLedger: session key hash, cap 3, review_pass excluded).
+function ledgerReviewDecisionSync(sessionId: string): 'yield' | 'proceed' {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return 'proceed';
+  const sid = String(sessionId || '').trim();
+  if (!sid) return 'proceed';
+  try {
+    const dataDir = process.env.MEMORIX_DATA_DIR
+      ? path.resolve(process.env.MEMORIX_DATA_DIR)
+      : path.join(os.homedir(), '.memorix', 'data');
+    const stateFile = path.join(
+      dataDir,
+      '.compaction-checkpoints',
+      `sess-${crypto.createHash('sha1').update(`omp:${sid}`).digest('hex').slice(0, 16)}.json`
+    );
+    const rec = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    if (!rec || !Array.isArray(rec.ledger)) return 'proceed';
+    const count = Number(rec.stopBlockState?.count || 0);
+    const openMechanical = rec.ledger.some((it: Record<string, unknown>) => it
+      && it.status === 'open'
+      && (String((it.verify as Record<string, unknown> | undefined)?.kind || 'manual_ack')) !== 'review_pass');
+    if (openMechanical && count > 0 && count <= 3) return 'yield';
+    if (rec.reviewBypass === true) {
+      // Consume under the same wx lock used by memorix-gate and re-read inside it, so a concurrent
+      // ledger write is merged rather than overwritten by this stale copy.
+      const lockFile = `${stateFile}.lock`;
+      let fd: number | null = null;
+      try {
+        for (let attempt = 0; attempt < 40; attempt++) {
+          try {
+            fd = fs.openSync(lockFile, 'wx', 0o600);
+            break;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') break;
+            try {
+              const st = fs.lstatSync(lockFile);
+              if (Date.now() - st.mtimeMs > 3000) { try { fs.unlinkSync(lockFile); } catch {} continue; }
+            } catch {}
+            try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); } catch {}
+          }
+        }
+        if (fd !== null) {
+          const fresh = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+          if (fresh && fresh.reviewBypass === true) {
+            fresh.reviewBypass = false;
+            const tmpFile = `${stateFile}.${process.pid}.tmp`;
+            fs.writeFileSync(tmpFile, JSON.stringify(fresh, null, 2), 'utf8');
+            fs.renameSync(tmpFile, stateFile);
+          }
+        }
+      } catch {
+        // Lock contention: leave the flag in place; review still proceeds (worst case one extra review later).
+      } finally {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+          try { fs.unlinkSync(lockFile); } catch {}
+        }
+      }
+    }
+    return 'proceed';
+  } catch {
+    return 'proceed';
+  }
+}
+
 export default function (pi: PiInstance) {
   let editedFiles = new Set<string>();
   let unknownEdit = false;
@@ -1299,6 +1372,8 @@ export default function (pi: PiInstance) {
     const activeAgent = String(ctx?.agent?.name || (event && typeof event === 'object' ? (event as Record<string, unknown>).agent : '') || '').trim().toLowerCase();
     if (envReadOnly || activeAgent === 'advisor-readonly') return;
     if (event && typeof event === 'object' && (event as Record<string, unknown>).willContinue === true) return;
+    // Yield to Memorix commitment-ledger enforcement: do not spend a reviewer run while mechanical ledger items are still open.
+    if (hostSessionId && ledgerReviewDecisionSync(hostSessionId) === 'yield') return;
     if (pendingFindings && editedFiles.size === 0 && !unknownEdit) {
       pendingFindings = false;
       const cfg = loadConfig();

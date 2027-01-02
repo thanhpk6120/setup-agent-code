@@ -290,6 +290,66 @@ function extractAssistantText(step) {
   return '';
 }
 
+function extractLastAssistantBefore(steps, beforeIdx) {
+  for (let i = Math.min(beforeIdx - 1, steps.length - 1); i >= 0; i--) {
+    const msg = extractAssistantText(steps[i]);
+    if (msg && msg.length >= 20) return msg;
+  }
+  return '';
+}
+
+function rawCallToObject(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return {};
+  if (s.startsWith('{')) {
+    try { return JSON.parse(s); } catch {}
+  }
+  return { patchText: s, input: s };
+}
+
+function collectTurnToolCalls(steps) {
+  const calls = [];
+  const byId = new Map();
+  let seq = 0;
+  for (const step of steps) {
+    for (const call of extractToolCalls(step)) {
+      seq += 1;
+      const rec = { seq, name: call.name, input: rawCallToObject(call.raw), resultText: '', isError: false };
+      calls.push(rec);
+      if (call.id) byId.set(call.id, rec);
+    }
+    const out = extractToolOutputItem(step);
+    if (out && out.callId && byId.has(out.callId)) {
+      const rec = byId.get(out.callId);
+      rec.resultText = extractToolResponseText(out.output);
+      rec.isError = rec.isError || /(?:^|\n)\s*(?:Exit code|exit status|Command failed):[^\n]*\b[1-9]\d*\b/i.test(rec.resultText);
+    }
+  }
+  return calls;
+}
+
+async function computePromptAnchor(payload, steps, lastUserIdx, lastUserText) {
+  if (!recallMod?.captureRealPrompt) return '';
+  try {
+    const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+    const sessionId = String(payload.session_id || payload.sessionId || payload.conversation_id || payload.conversationId || '');
+    // The current prompt is not in the transcript yet; the pending plan is the last assistant message anywhere.
+    const assistantText = extractLastAssistantBefore(steps, steps.length);
+    const cap = recallMod.captureRealPrompt({ cwd, sessionId, agent: 'codex', prompt: lastUserText, assistantText });
+    if (!cap) return '';
+    let bg = '';
+    if (recallMod.recallBackgroundForPrompt) {
+      try {
+        bg = await recallMod.recallBackgroundForPrompt({ cwd, sessionId, prompt: lastUserText, agent: 'codex', commit: false });
+      } catch {}
+    }
+    return [cap.anchor, bg].filter(Boolean).join('\n');
+  } catch {
+    return '';
+  }
+}
+
 function extractSessionStartedAt(steps, transcriptPath) {
   for (const st of steps) {
     if (!st) continue;
@@ -778,6 +838,9 @@ async function handleStart(payload) {
 
   const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
   const isContextGap = !syntheticPrompt && (recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false);
+  const anchorText = (!syntheticPrompt && lastUserText)
+    ? await computePromptAnchor(payload, steps, lastUserIdx, lastUserText)
+    : '';
 
   const gapKey = payloadPrompt
     ? `p:${steps.length}:${crypto.createHash('sha1').update(payloadPrompt).digest('hex').slice(0, 12)}`
@@ -829,6 +892,14 @@ async function handleStart(payload) {
         lastContextGapKey: nextGapKey
       });
     }
+    if (anchorText) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: anchorText
+        }
+      };
+    }
     return {};
   }
 
@@ -865,6 +936,19 @@ async function handleStart(payload) {
     hookEventName: 'UserPromptSubmit',
     fallbackTask: recoverySnap?.task || ''
   });
+  if (anchorText) {
+    const anchorLine = anchorText.split('\n')[0];
+    if (out?.hookSpecificOutput) {
+      out.hookSpecificOutput.additionalContext = `${out.hookSpecificOutput.additionalContext || ''}\n\n${anchorLine}`;
+    } else if (Object.keys(out || {}).length === 0) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: anchorText
+        }
+      };
+    }
+  }
   if (!nextState.seenStart && Object.keys(out).length > 0) {
     writeGateState(hash, { ...nextState, seenStart: true });
   }
@@ -1020,10 +1104,28 @@ function isCliMemorixSave(call) {
 }
 
 function handleStop(payload) {
-  if (payload.stop_hook_active === true) return {};
   const transcriptPath = payload.transcript_path || payload.transcriptPath;
   const { turnStartIdx, steps } = getCurrentTurn(readSteps(transcriptPath));
 
+  // Ledger enforcement runs before the stop_hook_active/save-reminder path so repeated blocks cannot be swallowed.
+  if (recallMod?.evaluateLedgerStop) {
+    try {
+      const cwd = payload.cwd || payload.workspace_root || payload.project_root || process.cwd();
+      const sessionId = String(payload.session_id || payload.sessionId || payload.conversation_id || payload.conversationId || '');
+      if (sessionId) {
+        const toolCalls = collectTurnToolCalls(steps);
+        const rawTurnText = steps.map((st) => JSON.stringify(st?.payload ?? st?.message?.content ?? st?.content ?? '')).join('\n').slice(0, 200000);
+        const evidence = recallMod.extractEvidenceFromToolCalls
+          ? recallMod.extractEvidenceFromToolCalls(toolCalls, { reviewOk: /OK\s*—\s*no issues/i.test(rawTurnText) })
+          : null;
+        const led = recallMod.evaluateLedgerStop({ cwd, sessionId, agent: 'codex', evidence, turnKey: `turn:${turnStartIdx}` });
+        if (led?.block) return { decision: 'block', reason: led.reason };
+        if (led?.escalated && led.statusText) return { systemMessage: led.statusText };
+      }
+    } catch {}
+  }
+
+  if (payload.stop_hook_active === true) return {};
   let seq = 0;
   let lastEditSeq = -1;
   let lastSaveSeq = -1;

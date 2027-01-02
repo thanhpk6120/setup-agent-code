@@ -782,6 +782,33 @@ function summarizeReviewToast(rawText) {
   return { message: `🔍 [Review Gate] Kết quả review:\n${clipped}`, variant: 'warning' };
 }
 
+let _memorixLedgerModPromise = null;
+function loadMemorixLedgerMod() {
+  if (!_memorixLedgerModPromise) {
+    _memorixLedgerModPromise = (async () => {
+      for (const rel of ['../hooks/memorix-recall.mjs', './memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+        try {
+          return await import(new URL(rel, import.meta.url).href);
+        } catch {}
+      }
+      return null;
+    })();
+  }
+  return _memorixLedgerModPromise;
+}
+
+async function hasOpenMechanicalLedgerForReview({ cwd, sessionId, agent }) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const mod = await loadMemorixLedgerMod();
+    if (mod?.shouldYieldReviewGateToLedger) return Boolean(mod.shouldYieldReviewGateToLedger({ cwd, sessionId, agent }));
+    if (!mod?.hasOpenMechanicalLedger) return false;
+    return Boolean(mod.hasOpenMechanicalLedger({ cwd, sessionId, agent }));
+  } catch {
+    return false;
+  }
+}
+
 export default Plugin.define({
   id: 'review-gate',
   async setup(ctx) {
@@ -1127,6 +1154,12 @@ export default Plugin.define({
         return;
       }
       if (Array.isArray(event.background) && event.background.length > 0) return;
+
+      // Yield to Memorix commitment-ledger enforcement: do not spend a reviewer run while mechanical ledger items are still open.
+      try {
+        const ledgerCwd = ctx?.location?.directory || ctx?.location?.project?.directory || event.cwd || process.cwd();
+        if (event.sessionID && await hasOpenMechanicalLedgerForReview({ cwd: ledgerCwd, sessionId: String(event.sessionID), agent: 'opencode' })) return;
+      } catch {}
 
       const st = sessions.get(event.sessionID);
       if (st && st.pendingFindings && st.files.size === 0 && !st.unknownEdit) {

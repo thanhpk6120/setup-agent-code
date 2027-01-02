@@ -9,6 +9,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as U from '../core/lib/util.mjs';
 import { buildFallbackReminder, extractCompactGuidance, extractMemorixRefsFromText, getCompactionFingerprint, isCompactCommandPrompt, isSyntheticPrompt, recallProjectMemories, redactSecrets, resolveProjectIds, saveCompactionCheckpoint } from '../templates/hooks/common/memorix-recall.mjs';
 
+// This legacy suite asserts the detailed post-compact injection contract, so it runs with the full-mode
+// rollback flag enabled; the new bounded pointer-core default is covered by memorix-ledger/session-state tests.
+process.env.MEMORIX_POST_COMPACT_FULL = '1';
+// Keep OMP gates' ephemeral session IDs deterministic even when the test runner inherits a host PI_SESSION_ID.
+delete process.env.PI_SESSION_ID;
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'memorix-gate-suite-'));
 const EMPTY_MEMORIX_DIR = path.join(TMP_ROOT, 'empty-memorix-data');
@@ -201,14 +206,17 @@ test('antigravity memorix-gate: start reminds once per session (fallback) and sk
   assert.deepEqual(roStart, {});
 
   const second = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file });
-  assert.deepEqual(second, {});
+  const secondText = second.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.doesNotMatch(secondText, /\[Memorix Recall/, 'repeat turn must not re-run session-start recall');
+  assert.doesNotMatch(secondText, /\[Memorix Goal\]/, 'same Antigravity user turn must not re-inject the goal anchor on every step');
 
   const tLoaded = makeTranscript([
     { type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'fix bug' },
     { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'mcp_memorix_memorix_project_context', args: {} }] }
   ]);
   const alreadyLoaded = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { session_id: `${sid}-2`, transcriptPath: tLoaded.file });
-  assert.deepEqual(alreadyLoaded, {});
+  const alreadyLoadedText = alreadyLoaded.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.doesNotMatch(alreadyLoadedText, /\[Memorix Recall/, 'memorix_project_context must skip session-start recall');
 });
 
 test('antigravity memorix-gate: auto-recalls with workspacePaths, fresh payload.prompt, array parts, CHECKPOINT, and context-gap', async () => {
@@ -233,7 +241,10 @@ test('antigravity memorix-gate: auto-recalls with workspacePaths, fresh payload.
 
   // 3. Normal follow-up turn -> 0ms no-op
   fs.appendFileSync(t.file, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'run the unit tests now' }) + '\n', 'utf8');
-  assert.deepEqual(runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file, workspacePaths: [wsDir] }, { MEMORIX_DATA_DIR: dataDir }), {});
+  const normalTurn = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file, workspacePaths: [wsDir] }, { MEMORIX_DATA_DIR: dataDir });
+  const normalTurnText = normalTurn.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.doesNotMatch(normalTurnText, /\[Memorix Recall/, 'normal follow-up turn must not re-recall memory');
+  assert.match(normalTurnText, /^\[Memorix Goal\]/);
 
   // 4. Compaction CHECKPOINT step -> automatic post-compact recall
   fs.appendFileSync(t.file, JSON.stringify({ type: 'CHECKPOINT', source: 'SYSTEM', content: '# Resuming from a compaction' }) + '\n', 'utf8');
@@ -243,9 +254,12 @@ test('antigravity memorix-gate: auto-recalls with workspacePaths, fresh payload.
   assert.match(text2, /\[Memorix Recall — post-compact \| project: org\/demo-app\]/);
   assert.match(text2, /obs:102/);
 
-  // 5. Next normal turn -> silent
+  // 5. Next normal turn -> no recall, only the compact goal anchor
   fs.appendFileSync(t.file, JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'ok proceed with patch' }) + '\n', 'utf8');
-  assert.deepEqual(runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file, workspacePaths: [wsDir] }, { MEMORIX_DATA_DIR: dataDir }), {});
+  const plainNextTurn = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file, workspacePaths: [wsDir] }, { MEMORIX_DATA_DIR: dataDir });
+  const plainNextTurnText = plainNextTurn.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.doesNotMatch(plainNextTurnText, /\[Memorix Recall/);
+  assert.match(plainNextTurnText, /^\[Memorix Goal\]/);
 
   // 6. Explicit context-gap via fresh payload.prompt (even before transcript writes USER_INPUT)
   const gapRecall = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', { conversationId: sid, transcriptPath: t.file, workspacePaths: [wsDir], prompt: 'quên mất context rồi, lần trước quyết định deploy blue-green thế nào?' }, { MEMORIX_DATA_DIR: dataDir });
@@ -355,7 +369,10 @@ test('claude memorix-gate: tracks latest user turn, deduplicates SessionStart co
   const start1 = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', { session_id: sid, transcript_path: unpersisted.file, prompt: 'edit auth file' });
   assert.equal(start1.hookSpecificOutput?.hookEventName, 'UserPromptSubmit');
   assert.match(start1.hookSpecificOutput?.additionalContext || '', /memorix_search/);
-  assert.deepEqual(runHook('templates/hooks/claude/memorix-gate.mjs', 'start', { session_id: sid, transcript_path: unpersisted.file, prompt: 'run tests' }), {});
+  const anchorOnly = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', { session_id: sid, transcript_path: unpersisted.file, prompt: 'run tests' });
+  assert.equal(anchorOnly.hookSpecificOutput?.hookEventName, 'UserPromptSubmit');
+  assert.match(anchorOnly.hookSpecificOutput?.additionalContext || '', /^\[Memorix Goal\] Mục tiêu: edit auth file/);
+  assert.doesNotMatch(anchorOnly.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/);
 
   // SessionStart(compact) runs BEFORE compact_boundary is appended -> next UserPromptSubmit must NOT double-recall
   const compactRes = runHook('templates/hooks/claude/memorix-gate.mjs', 'compact', { session_id: `${sid}-db`, transcript_path: unpersisted.file, cwd: wsDir, prompt: 'JWT auth' }, { MEMORIX_DATA_DIR: dataDir });
@@ -364,7 +381,8 @@ test('claude memorix-gate: tracks latest user turn, deduplicates SessionStart co
 
   fs.appendFileSync(unpersisted.file, JSON.stringify({ type: 'system', subtype: 'compact_boundary' }) + '\n', 'utf8');
   const deduped = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', { session_id: `${sid}-db`, transcript_path: unpersisted.file, cwd: wsDir, prompt: 'continue' }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(deduped, {});
+  assert.doesNotMatch(deduped.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/);
+  assert.match(deduped.hookSpecificOutput?.additionalContext || '', /^\[Memorix Goal\]/);
 
   // A subsequent real compaction boundary after a new user turn MUST recall again
   fs.appendFileSync(unpersisted.file, JSON.stringify({ type: 'user', message: { content: 'next feature' } }) + '\n', 'utf8');
@@ -413,7 +431,10 @@ test('codex memorix-gate: tracks latest user turn, recalls on start/compaction, 
   assert.match(start1.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall — session-start \| project: org\/codex-app\]/);
   assert.match(start1.hookSpecificOutput?.additionalContext || '', /obs:101/);
 
-  assert.deepEqual(runHook('templates/hooks/codex/memorix-gate.mjs', 'start', { session_id: sid, transcript_path: unpersisted.file, cwd: wsDir, prompt: 'run lint' }, { MEMORIX_DATA_DIR: dataDir }), {});
+  const codexAnchor = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', { session_id: sid, transcript_path: unpersisted.file, cwd: wsDir, prompt: 'run lint' }, { MEMORIX_DATA_DIR: dataDir });
+  const codexAnchorText = codexAnchor.hookSpecificOutput?.additionalContext || '';
+  assert.doesNotMatch(codexAnchorText, /\[Memorix Recall/, 'normal follow-up must not re-recall memory');
+  assert.match(codexAnchorText, /^\[Memorix Goal\]/);
 
   fs.appendFileSync(unpersisted.file, JSON.stringify({ type: 'event_msg', payload: { type: 'context_compacted' } }) + '\n', 'utf8');
   const afterCompact = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', { session_id: sid, transcript_path: unpersisted.file, cwd: wsDir, prompt: 'continue redis cache' }, { MEMORIX_DATA_DIR: dataDir });
@@ -501,7 +522,9 @@ test('opencode memorix-gate plugin uses official compaction hook, ctx.location.d
 
     const sys2 = [];
     await hooks['session.context']({ sessionID: 's1', messages: [{ id: 'm2', role: 'user', content: 'run tests' }], system: sys2 });
-    assert.equal(sys2.length, 0);
+    assert.equal(sys2.length, 1, 'normal turn injects only the goal anchor');
+    assert.doesNotMatch(sys2[0].text, /\[Memorix Recall/);
+    assert.match(sys2[0].text, /^\[Memorix Goal\]/);
 
     // Repeating same short context-gap phrase later after a normal turn must still trigger recall
     const sysGap1 = [];
@@ -511,7 +534,9 @@ test('opencode memorix-gate plugin uses official compaction hook, ctx.location.d
 
     const sysNormal = [];
     await hooks['session.context']({ sessionID: 's1', messages: [{ id: 'm5', role: 'user', content: 'apply change' }], system: sysNormal });
-    assert.equal(sysNormal.length, 0);
+    assert.equal(sysNormal.length, 1, 'normal turn injects only the goal anchor');
+    assert.doesNotMatch(sysNormal[0].text, /\[Memorix Recall/);
+    assert.match(sysNormal[0].text, /^\[Memorix Goal\]/);
 
     const sysGap2 = [];
     await hooks['session.context']({ sessionID: 's1', messages: [{ id: 'm6', role: 'user', content: 'reload context' }], system: sysGap2 });
@@ -585,14 +610,14 @@ test('opencode memorix-gate plugin uses official compaction hook, ctx.location.d
       sessionID: ocEpochSid,
       messages: [
         { id: 'ea1', role: 'assistant', content: 'Task A assistant note kept for epoch one.' },
-        { id: 'eu2', role: 'user', content: 'Task B concrete request' }
+        { id: 'eu2', role: 'user', content: 'đổi sang việc mới: Task B concrete request' }
       ],
       system: []
     });
     await hooks['tool.execute.after']({ sessionID: ocEpochSid, status: 'completed', tool: 'edit', input: { filePath: 'src/task-b.mjs' } });
     const ocEpochB = JSON.parse(fs.readFileSync(ocEpochCpFile, 'utf8'));
-    assert.equal(ocEpochB.goal, 'Task B concrete request');
-    assert.deepEqual(ocEpochB.userPrompts, ['Task B concrete request']);
+    assert.equal(ocEpochB.goal, 'đổi sang việc mới: Task B concrete request');
+    assert.deepEqual(ocEpochB.userPrompts, ['đổi sang việc mới: Task B concrete request']);
     assert.ok(!ocEpochB.assistantNotes.some((n) => /Task A assistant note kept/.test(n)), 'post-compaction epoch reset must drop Task A notes');
   } finally {
     if (prevEnabled === undefined) delete process.env.MEMORIX_GATE_ENABLED;
@@ -638,7 +663,9 @@ test('omp memorix-gate extension loads ../agent/hooks/memorix-recall.mjs, suppor
     assert.equal(start1?.message?.customType, 'memorix-gate');
     assert.match(start1?.message?.content || '', /\[Memorix Recall — session-start \| project: org\/omp-app\]/);
     assert.match(start1?.message?.content || '', /obs:101/);
-    assert.equal(await handlers.before_agent_start({ prompt: 'run tests' }, { cwd: wsDir }), undefined);
+    const ompAnchor = await handlers.before_agent_start({ prompt: 'run tests' }, { cwd: wsDir });
+    assert.match(ompAnchor?.message?.content || '', /^\[Memorix Goal\]/, 'normal OMP turn injects only the goal anchor');
+    assert.doesNotMatch(ompAnchor?.message?.content || '', /\[Memorix Recall/);
 
     handlers.session_compact();
     // Synthetic [Memorix Gate] follow-up must NOT trigger recall or consume pendingCompact
@@ -784,7 +811,8 @@ test('antigravity PreInvocation does not double-fire context-gap across wrapped 
     cwd: wsDir,
     prompt: 'nhớ lại quyết định JWT RS256'
   }, env);
-  assert.deepEqual(gap2, {}, 'Same turn after USER_INPUT flush with wrapped <USER_REQUEST> must not re-fire context-gap');
+  const gap2Text = gap2.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.doesNotMatch(gap2Text, /\[Memorix Recall/, 'Same turn after USER_INPUT flush with wrapped <USER_REQUEST> must not re-fire context-gap');
 
   // Turn 2 step 3 (more steps appended in same turn) -> still 0ms no-op!
   fs.appendFileSync(tr.file, JSON.stringify({ type: 'GENERIC', content: 'file content' }) + '\n', 'utf8');
@@ -794,7 +822,8 @@ test('antigravity PreInvocation does not double-fire context-gap across wrapped 
     cwd: wsDir,
     prompt: 'nhớ lại quyết định JWT RS256'
   }, env);
-  assert.deepEqual(gap3, {}, 'Additional LLM step in same turn must not re-fire context-gap');
+  const gap3Text = gap3.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.doesNotMatch(gap3Text, /\[Memorix Recall/, 'Additional LLM step in same turn must not re-fire context-gap');
 
   // Turn 3 (new real user turn asking same context-gap phrase again) -> MUST fire!
   fs.appendFileSync(tr.file, JSON.stringify({
@@ -1284,7 +1313,7 @@ test('pre-compact checkpoint save & post-compact recovery works across all 5 age
     // 6b. OMP tool_call/session_compact must respect read-only event.agent and MEMORIX_GATE_ENABLED=0
     ompH.session_compact({ agent: 'advisor-readonly' }, {});
     const ompRoFollow = await ompH.before_agent_start({ prompt: 'normal follow up' }, { cwd: ompWs });
-    assert.equal(ompRoFollow, undefined, 'Read-only event.agent must not arm pendingCompact');
+    assert.doesNotMatch(ompRoFollow?.message?.content || '', /\[Memorix Recall/, 'Read-only event.agent must not arm pendingCompact');
     ompH.session_compact();
     ompH.tool_call({ agent: 'advisor-readonly', toolName: 'memorix_search' }, {});
     const ompAfterRoTool = await ompH.before_agent_start({ prompt: 'after readonly tool' }, { cwd: ompWs });
@@ -1382,7 +1411,7 @@ test('pre-compact checkpoint save & post-compact recovery works across all 5 age
     await ocHooks['session.compaction']({ sessionID: 's-ro-keep', agent: 'advisor-readonly', prompt: 'Should ignore', system: [] });
     const roFollowSys = [];
     await ocHooks['session.context']({ sessionID: 's-ro-keep', messages: [{ id: 'm2', role: 'user', content: 'next regular turn' }], system: roFollowSys });
-    assert.equal(roFollowSys.length, 0, 'OpenCode advisor-readonly compaction must not arm pendingCompact');
+    assert.doesNotMatch(roFollowSys.join('\n'), /\[Memorix Recall/, 'OpenCode advisor-readonly compaction must not arm pendingCompact');
     await ocHooks['session.context']({ sessionID: 's-prio', messages: [{ id: 'm1', role: 'user', content: 'Fix auth rate limit' }], system: [] });
     await ocHooks['tool.execute.after']({ sessionID: 's-prio', status: 'completed', tool: 'edit', input: { filePath: path.join(ocWs, 'src', 'rate.mjs') } });
     await ocHooks['session.compaction']({ sessionID: 's-prio', prompt: '<SYSTEM_MESSAGE>Summarize conversation now</SYSTEM_MESSAGE>', system: [] });
@@ -1401,11 +1430,12 @@ test('pre-compact checkpoint save & post-compact recovery works across all 5 age
     assert.doesNotMatch(recallA.text, /Target task B/);
     const recallUnseenSess = await recallProjectMemories({ cwd: isoWs, reason: 'post-compact', sessionId: 'sess-iso-C', agent: 'claude', dataDir: isoDb });
     assert.equal(recallUnseenSess.hasCheckpoint ?? false, false, 'Unseen sessionId must NOT receive another session checkpoint');
-    await saveCompactionCheckpoint({ cwd: isoWs, sessionId: '', agent: 'omp', task: 'OMP-only fallback', editedFiles: ['omp.ts'], dataDir: isoDb });
-    await saveCompactionCheckpoint({ cwd: isoWs, sessionId: '', agent: 'claude', task: 'Claude-only fallback', editedFiles: ['cl.mjs'], dataDir: isoDb });
+    const ompNoSidSave = await saveCompactionCheckpoint({ cwd: isoWs, sessionId: '', agent: 'omp', task: 'OMP-only fallback', editedFiles: ['omp.ts'], dataDir: isoDb });
+    const claudeNoSidSave = await saveCompactionCheckpoint({ cwd: isoWs, sessionId: '', agent: 'claude', task: 'Claude-only fallback', editedFiles: ['cl.mjs'], dataDir: isoDb });
+    assert.equal(ompNoSidSave.ok, false, 'sessionless OMP save must be read-only');
+    assert.equal(claudeNoSidSave.ok, false, 'sessionless Claude save must be read-only');
     const recallOmpOnly = await recallProjectMemories({ cwd: isoWs, reason: 'post-compact', sessionId: '', agent: 'omp', dataDir: isoDb });
-    assert.match(recallOmpOnly.text, /OMP-only fallback/);
-    assert.doesNotMatch(recallOmpOnly.text, /Claude-only fallback/);
+    assert.doesNotMatch(recallOmpOnly.text || '', /OMP-only fallback|Claude-only fallback/);
     // Seeded isoDb already has FTS5 row obs:102 ('Redis pool leaks on unhandled timeout'); verify large checkpoint does NOT starve matched FTS5 entries in context-gap
     await saveCompactionCheckpoint({
       cwd: isoWs,
@@ -1943,18 +1973,8 @@ test('review-gate shard regressions: empty sessionId isolation, memorixSessionId
   const wsDir = fs.mkdtempSync(path.join(TMP_ROOT, 'ws-shards-reg-'));
   const dataDir = await makeTempMemorixDataDir('org/shards-reg', wsDir);
 
-  // 1. Existing unnamed proj-*.json must NOT bleed into fresh unnamed session (mergeExisting:false),
-  //    AND legacy proj-*.json with foreign named sessionId must be rejected even with mergeExisting:true.
-  await saveCompactionCheckpoint({
-    cwd: wsDir,
-    sessionId: '',
-    agent: 'claude',
-    task: 'Previous unnamed session task',
-    savedObsIds: [99],
-    memorixSessionId: 'mem-old-99',
-    sessionStartedAt: '2026-01-01T00:00:00.000Z',
-    dataDir
-  });
+  // 1. Empty sessionId is read-only: never persist project-scoped proj-*.json, and legacy proj-* rows
+  //    with a foreign named sessionId must never bleed into unnamed recall.
   const unnamedRes = await saveCompactionCheckpoint({
     cwd: wsDir,
     sessionId: '',
@@ -1963,25 +1983,23 @@ test('review-gate shard regressions: empty sessionId isolation, memorixSessionId
     mergeExisting: false,
     dataDir
   });
-  assert.equal(unnamedRes.ok, true);
-  const cpFiles = fs.readdirSync(path.join(dataDir, '.compaction-checkpoints'));
-  const projCpFile = cpFiles.find((f) => f.startsWith('proj-') && f.endsWith('.json'));
-  assert.ok(projCpFile);
-  const projCpPath = path.join(dataDir, '.compaction-checkpoints', projCpFile);
-  const unnamedRec = JSON.parse(fs.readFileSync(projCpPath, 'utf8'));
-  assert.deepEqual(unnamedRec.savedObsIds, []);
-  assert.equal(unnamedRec.memorixSessionId, '');
-  assert.notEqual(unnamedRec.sessionStartedAt, '2026-01-01T00:00:00.000Z');
-
-  // Seed a mismatched named sessionId inside proj-*.json and verify mergeExisting:true for sessionId:'' rejects it
+  assert.equal(unnamedRes.ok, false);
+  assert.equal(unnamedRes.reason, 'no-session-id');
+  const cpDirShards = path.join(dataDir, '.compaction-checkpoints');
+  const cpFiles = fs.existsSync(cpDirShards) ? fs.readdirSync(cpDirShards) : [];
+  assert.equal(cpFiles.some((f) => f.startsWith('proj-')), false, 'empty sessionId must not write proj-*.json');
+  fs.mkdirSync(cpDirShards, { recursive: true });
+  const projCpPath = path.join(cpDirShards, `proj-${crypto.createHash('sha1').update(`${resolveProjectIds(wsDir, dataDir).primaryId}:claude`).digest('hex').slice(0, 16)}.json`);
   fs.writeFileSync(projCpPath, JSON.stringify({
-    ...unnamedRec,
     sessionId: 'named-sess-A',
+    agent: 'claude',
+    summary: '- Task: Foreign named task',
     savedObsIds: [88],
     memorixSessionId: 'mem-named-88',
-    sessionStartedAt: '2026-01-01T00:00:00.000Z'
+    sessionStartedAt: '2026-01-01T00:00:00.000Z',
+    capturedAt: new Date().toISOString()
   }), 'utf8');
-  await saveCompactionCheckpoint({
+  const afterMismatchRes = await saveCompactionCheckpoint({
     cwd: wsDir,
     sessionId: '',
     agent: 'claude',
@@ -1989,10 +2007,12 @@ test('review-gate shard regressions: empty sessionId isolation, memorixSessionId
     mergeExisting: true,
     dataDir
   });
+  assert.equal(afterMismatchRes.ok, false);
   const afterMismatchRec = JSON.parse(fs.readFileSync(projCpPath, 'utf8'));
-  assert.deepEqual(afterMismatchRec.savedObsIds, []);
-  assert.equal(afterMismatchRec.memorixSessionId, '');
-  assert.notEqual(afterMismatchRec.sessionStartedAt, '2026-01-01T00:00:00.000Z');
+  assert.deepEqual(afterMismatchRec.savedObsIds, [88], 'read-only unnamed save must not overwrite legacy proj file');
+  assert.equal(afterMismatchRec.memorixSessionId, 'mem-named-88');
+  const unnamedNoBleedRecall = await recallProjectMemories({ cwd: wsDir, reason: 'post-compact', agent: 'claude', dataDir });
+  assert.doesNotMatch(unnamedNoBleedRecall.text || '', /Foreign named task|obs:88/, 'unnamed recall must not read a proj file with a foreign named sessionId');
 
   // 2. memorixSessionId-only save succeeds and weak "continue"/"ok" never overwrites real task
   const memOnly = await saveCompactionCheckpoint({
@@ -2651,7 +2671,7 @@ test('review-gate final synthesis regressions: taskChanged isolation, truncated 
   }, { MEMORIX_DATA_DIR: dataDir });
   fs.appendFileSync(taskSwitchTr.file, [
     JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'ts-cb1', timestamp: minAgo(12) }),
-    JSON.stringify({ type: 'user', timestamp: minAgo(10), message: { role: 'user', content: 'Build analytics funnel chart components' } }),
+    JSON.stringify({ type: 'user', timestamp: minAgo(10), message: { role: 'user', content: 'đổi sang: Build analytics funnel chart components' } }),
     JSON.stringify({ type: 'assistant', timestamp: minAgo(9), message: { role: 'assistant', content: [{ type: 'tool_use', id: 'ts-e2', name: 'Edit', input: { file_path: path.join(wsDir, 'packages/analytics/chart.ts') } }, { type: 'text', text: 'Task B note: Stacked SVG funnel component layout complete' }] } }),
     JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'ts-cb2', timestamp: minAgo(2) })
   ].join('\n') + '\n', 'utf8');
@@ -3062,7 +3082,7 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
   // 2. Early compact on new Task B right after compact #1 (NO tool calls and NO assistant notes >= 20 chars before compact #2)
   // Must keep Task B and NOT cross compact #1 back into Task A or leak Task A files.
   const taskAMsg = 'Refactor billing exporter queue workers';
-  const taskBMsg = 'Build analytics funnel chart components';
+  const taskBMsg = 'đổi sang: Build analytics funnel chart components';
 
   // 2a. Claude (PreCompact + SessionStart(compact) even with post-compact user prompt appended after compact_boundary #2)
   const ebClSid = `cl-eb-${Date.now()}`;
@@ -3361,11 +3381,11 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     JSON.stringify({ type: 'system', subtype: 'compact_boundary', uuid: 'aw-cb1', timestamp: minAgo(2) }),
     JSON.stringify({ type: 'user', timestamp: minAgo(1), message: { role: 'user', content: 'next follow-up task prompt' } })
   ].join('\n') + '\n', 'utf8');
-  assert.deepEqual(
+  assert.doesNotMatch(
     runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
       session_id: awClSid, transcript_path: awClTr.file, cwd: wsDir, prompt: 'next follow-up task prompt'
-    }, { MEMORIX_DATA_DIR: dataDir }),
-    {},
+    }, { MEMORIX_DATA_DIR: dataDir }).hookSpecificOutput?.additionalContext || '',
+    /\[Memorix Recall/,
     'Claude UserPromptSubmit after flushed boundary+user turn must NOT duplicate SessionStart(compact) recall'
   );
 
@@ -3382,11 +3402,11 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     JSON.stringify({ type: 'compacted', timestamp: minAgo(2), payload: { message: 'compact' } }),
     JSON.stringify({ type: 'event_msg', timestamp: minAgo(1), payload: { type: 'user_message', message: 'next follow-up task prompt' } })
   ].join('\n') + '\n', 'utf8');
-  assert.deepEqual(
+  assert.doesNotMatch(
     runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
       session_id: awCxSid, transcript_path: awCxTr.file, cwd: wsDir, prompt: 'next follow-up task prompt'
-    }, { MEMORIX_DATA_DIR: dataDir }),
-    {},
+    }, { MEMORIX_DATA_DIR: dataDir }).hookSpecificOutput?.additionalContext || '',
+    /\[Memorix Recall/,
     'Codex UserPromptSubmit after flushed compacted+user turn must NOT duplicate SessionStart(compact) recall'
   );
 
@@ -3455,11 +3475,11 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     JSON.stringify({ type: 'user', isCompactSummary: true, uuid: 'p-sum1', timestamp: minAgo(3), message: { role: 'user', content: 'Summary text' } }),
     JSON.stringify({ type: 'user', timestamp: minAgo(1), message: { role: 'user', content: 'continue paired step' } })
   ].join('\n') + '\n', 'utf8');
-  assert.deepEqual(
+  assert.doesNotMatch(
     runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
       session_id: pairClSid, transcript_path: pairClTr.file, cwd: wsDir, prompt: 'continue paired step'
-    }, { MEMORIX_DATA_DIR: dataDir }),
-    {},
+    }, { MEMORIX_DATA_DIR: dataDir }).hookSpecificOutput?.additionalContext || '',
+    /\[Memorix Recall/,
     'Claude adjacent compact_boundary + isCompactSummary flushed together must not re-fire post-compact'
   );
 
@@ -3477,11 +3497,11 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     JSON.stringify({ type: 'response_item', timestamp: minAgo(3), payload: { type: 'compacted' } }),
     JSON.stringify({ type: 'event_msg', timestamp: minAgo(1), payload: { type: 'user_message', message: 'continue paired step' } })
   ].join('\n') + '\n', 'utf8');
-  assert.deepEqual(
+  assert.doesNotMatch(
     runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
       session_id: pairCxSid, transcript_path: pairCxTr.file, cwd: wsDir, prompt: 'continue paired step'
-    }, { MEMORIX_DATA_DIR: dataDir }),
-    {},
+    }, { MEMORIX_DATA_DIR: dataDir }).hookSpecificOutput?.additionalContext || '',
+    /\[Memorix Recall/,
     'Codex adjacent context_compacted + response_item/compacted flushed together must not re-fire post-compact'
   );
 
@@ -3616,9 +3636,22 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
   assert.match(defAgentRecall.text, /Default agent checkpoint check/);
   const noSidWs = fs.mkdtempSync(path.join(TMP_ROOT, 'ws-nosid-def-'));
   const noSidData = fs.mkdtempSync(path.join(TMP_ROOT, 'db-nosid-def-'));
-  await saveCompactionCheckpoint({ cwd: noSidWs, task: 'Empty sessionId default agent check', dataDir: noSidData });
+  const noSidSave = await saveCompactionCheckpoint({ cwd: noSidWs, task: 'Empty sessionId default agent check', dataDir: noSidData });
+  assert.equal(noSidSave.ok, false, 'empty sessionId checkpoint save must be read-only');
+  const noSidCpDir = path.join(noSidData, '.compaction-checkpoints');
+  fs.mkdirSync(noSidCpDir, { recursive: true });
+  const noSidProject = resolveProjectIds(noSidWs, noSidData);
+  const noSidPrimary = noSidProject.primaryId;
+  const legacyProjFile = path.join(noSidCpDir, `proj-${crypto.createHash('sha1').update(`${noSidPrimary}:agent`).digest('hex').slice(0, 16)}.json`);
+  fs.writeFileSync(legacyProjFile, JSON.stringify({
+    projectId: noSidPrimary,
+    projectIds: noSidProject.projectIds,
+    agent: 'agent',
+    summary: '- Task: Empty sessionId default agent check',
+    capturedAt: new Date().toISOString()
+  }), 'utf8');
   const noSidRecall = await recallProjectMemories({ cwd: noSidWs, reason: 'post-compact', dataDir: noSidData });
-  assert.match(noSidRecall.text, /Empty sessionId default agent check/, 'loadLatestCheckpoint without sessionId/agent must read proj-<primaryId:agent>.json');
+  assert.match(noSidRecall.text, /Empty sessionId default agent check/, 'loadLatestCheckpoint without sessionId/agent must still read legacy proj-<primaryId:agent>.json');
   const trimAgentSid = `trim-agent-${Date.now()}`;
   await saveCompactionCheckpoint({ cwd: wsDir, sessionId: trimAgentSid, agent: ' claude ', task: 'Trimmed agent checkpoint check', dataDir });
   const trimAgentRecall = await recallProjectMemories({ cwd: wsDir, reason: 'post-compact', sessionId: trimAgentSid, agent: 'claude', dataDir });
@@ -3652,8 +3685,8 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     if (prevSwEnv.xdgData === undefined) delete process.env.XDG_DATA_HOME; else process.env.XDG_DATA_HOME = prevSwEnv.xdgData;
   }
 
-  // 18. Anonymous (empty sessionId) task change must NOT inherit prior task's savedObsIds/memorixSessionId/sessionStartedAt
-  await saveCompactionCheckpoint({
+  // 18. Anonymous (empty sessionId) saves are read-only and never create anonymous checkpoints that leak across tasks
+  const anonSaveA = await saveCompactionCheckpoint({
     cwd: wsDir,
     sessionId: '',
     agent: 'anon-iso',
@@ -3664,7 +3697,7 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     sessionStartedAt: daysAgo(1),
     dataDir
   });
-  await saveCompactionCheckpoint({
+  const anonSaveB = await saveCompactionCheckpoint({
     cwd: wsDir,
     sessionId: '',
     agent: 'anon-iso',
@@ -3674,9 +3707,10 @@ test('post-review regressions: long /compact guidance (>180 chars) and early-com
     mergeExisting: true,
     dataDir
   });
+  assert.equal(anonSaveA.ok, false);
+  assert.equal(anonSaveB.ok, false);
   const anonRecall = await recallProjectMemories({ cwd: wsDir, reason: 'post-compact', sessionId: '', agent: 'anon-iso', dataDir });
-  assert.match(anonRecall.text, /obs:302/);
-  assert.doesNotMatch(anonRecall.text, /obs:301/, 'Anonymous task switch must NOT inherit prior savedObsIds');
+  assert.doesNotMatch(anonRecall.text || '', /obs:301|obs:302/, 'Anonymous recalls must not see any persisted anonymous checkpoint');
 
   // 19. compactGuidance >6 keywords (keywords 7..12) must still match via guidanceFilterTerms when hasSessionFiles=true
   const deepCgSid = `deep-cg-${Date.now()}`;
@@ -3824,7 +3858,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const agyNoDup = runHook('templates/hooks/antigravity/memorix-gate.mjs', 'start', {
     conversationId: agySid, transcriptPath: agyTr.file, cwd: wsDir, prompt: 'cài rồi'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(agyNoDup, {}, 'Antigravity must NOT re-inject post-compact recall or misclassify recall SYSTEM_MESSAGE as compaction');
+  assert.doesNotMatch(agyNoDup.injectSteps?.[0]?.systemMessage?.systemMessage || '', /\[Memorix Recall — post-compact/, 'Antigravity must NOT re-inject post-compact recall or misclassify recall SYSTEM_MESSAGE as compaction');
 
   // Append a 2nd CHECKPOINT -> now post-compact recall MUST fire once
   fs.appendFileSync(agyTr.file, [
@@ -3849,7 +3883,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const clNoDup = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
     session_id: clSid, transcript_path: clTr.file, cwd: wsDir, prompt: 'cài rồi'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(clNoDup, {}, 'Claude must NOT re-inject post-compact recall when transcript already has one after compact_boundary');
+  assert.doesNotMatch(clNoDup.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Claude must NOT re-inject post-compact recall when transcript already has one after compact_boundary');
 
   // Compact #2 on Claude before boundary #2 is flushed must keep epoch 2 edits and not double-fire when boundary #2 lands
   fs.appendFileSync(clTr.file, [
@@ -3866,7 +3900,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const clAfterBoundary2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
     session_id: clSid, transcript_path: clTr.file, cwd: wsDir, prompt: 'continue'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(clAfterBoundary2, {}, 'Claude must NOT double-fire post-compact when boundary #2 flushes after SessionStart(compact)');
+  assert.doesNotMatch(clAfterBoundary2.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Claude must NOT double-fire post-compact when boundary #2 flushes after SessionStart(compact)');
 
   const cxSid = `cx-dedupe-${Date.now()}`;
   const cxTr = makeTranscript([
@@ -3879,7 +3913,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const cxNoDup = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
     session_id: cxSid, transcript_path: cxTr.file, cwd: wsDir, prompt: 'cài rồi'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(cxNoDup, {}, 'Codex must NOT re-inject post-compact recall when transcript already has one after compacted');
+  assert.doesNotMatch(cxNoDup.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Codex must NOT re-inject post-compact recall when transcript already has one after compacted');
 
   // Compact #2 on Codex before boundary #2 is flushed must keep epoch 2 edits and not double-fire when boundary #2 lands
   fs.appendFileSync(cxTr.file, [
@@ -3896,7 +3930,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const cxAfterBoundary2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
     session_id: cxSid, transcript_path: cxTr.file, cwd: wsDir, prompt: 'continue'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(cxAfterBoundary2, {}, 'Codex must NOT double-fire post-compact when boundary #2 flushes after SessionStart(compact)');
+  assert.doesNotMatch(cxAfterBoundary2.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Codex must NOT double-fire post-compact when boundary #2 flushes after SessionStart(compact)');
 
   // 4. Assistant messages and tool_result steps quoting [Memorix Recall — ...] must NOT suppress post-compact recall
   const clQuoteSid = `cl-quote-${Date.now()}`;
@@ -3988,7 +4022,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const clMultiNoDup = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
     session_id: clMultiSid, transcript_path: clMultiTr.file, cwd: wsDir, prompt: 'cài rồi'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(clMultiNoDup, {}, 'Claude multi-part user step with <system-reminder> recall must prevent duplicate post-compact recall');
+  assert.doesNotMatch(clMultiNoDup.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Claude multi-part user step with <system-reminder> recall must prevent duplicate post-compact recall');
 
   const clHookPrefSid = `cl-hp-${Date.now()}`;
   const clHookPrefTr = makeTranscript([
@@ -4000,7 +4034,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const clHookPrefNoDup = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
     session_id: clHookPrefSid, transcript_path: clHookPrefTr.file, cwd: wsDir, prompt: 'cài rồi'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(clHookPrefNoDup, {}, 'Claude user step with hook additional context prefix must prevent duplicate post-compact recall');
+  assert.doesNotMatch(clHookPrefNoDup.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Claude user step with hook additional context prefix must prevent duplicate post-compact recall');
   const clHookPrefStop = runHook('templates/hooks/claude/memorix-gate.mjs', 'stop', {
     session_id: clHookPrefSid, transcript_path: clHookPrefTr.file, cwd: wsDir
   }, { MEMORIX_DATA_DIR: dataDir });
@@ -4060,7 +4094,7 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const clCmdSyncAfterB2 = runHook('templates/hooks/claude/memorix-gate.mjs', 'start', {
     session_id: clCmdSyncSid, transcript_path: clCmdSyncTr.file, cwd: wsDir, prompt: 'continue'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(clCmdSyncAfterB2, {}, 'Claude must NOT double-fire post-compact after boundary #2 flushes');
+  assert.doesNotMatch(clCmdSyncAfterB2.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Claude must NOT double-fire post-compact after boundary #2 flushes');
 
   // Same Block 7 regression for Codex
   const cxCmdSyncSid = `cx-cmdsync-${Date.now()}`;
@@ -4089,5 +4123,5 @@ test('transcript-injected post-compact recall prevents duplicate firing when tem
   const cxCmdSyncAfterB2 = runHook('templates/hooks/codex/memorix-gate.mjs', 'start', {
     session_id: cxCmdSyncSid, transcript_path: cxCmdSyncTr.file, cwd: wsDir, prompt: 'continue'
   }, { MEMORIX_DATA_DIR: dataDir });
-  assert.deepEqual(cxCmdSyncAfterB2, {}, 'Codex must NOT double-fire post-compact after boundary #2 flushes');
+  assert.doesNotMatch(cxCmdSyncAfterB2.hookSpecificOutput?.additionalContext || '', /\[Memorix Recall/, 'Codex must NOT double-fire post-compact after boundary #2 flushes');
 });

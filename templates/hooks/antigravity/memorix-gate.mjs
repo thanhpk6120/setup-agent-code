@@ -139,6 +139,74 @@ function extractAssistantText(step) {
   return '';
 }
 
+function extractLastAssistantBefore(steps, beforeIdx) {
+  for (let i = Math.min(beforeIdx - 1, steps.length - 1); i >= 0; i--) {
+    const msg = extractAssistantText(steps[i]);
+    if (msg && msg.length >= 20) return msg;
+  }
+  return '';
+}
+
+function normalizeAgyInput(args) {
+  const inp = {};
+  if (!args || typeof args !== 'object') return inp;
+  for (const k of ['Path', 'TargetFile', 'file_path', 'filePath', 'path']) {
+    if (typeof args[k] === 'string' && args[k].trim()) {
+      inp.file_path = unquoteArg(args[k]);
+      break;
+    }
+  }
+  const cmd = args.CommandLine ?? args.command ?? args.cmd;
+  if (typeof cmd === 'string' && cmd.trim()) inp.command = unquoteArg(cmd);
+  return inp;
+}
+
+function collectAgyToolCalls(fullSteps, fromIdx) {
+  const calls = [];
+  let seq = 0;
+  for (let i = Math.max(0, fromIdx); i < fullSteps.length; i++) {
+    const st = fullSteps[i];
+    const tcs = extractToolCalls(st);
+    for (let pos = 0; pos < tcs.length; pos++) {
+      seq += 1;
+      const call = tcs[pos];
+      const rawResp = String(findToolResponseRaw(fullSteps, i, pos) || '');
+      calls.push({
+        seq,
+        name: call.name,
+        input: normalizeAgyInput(call.args),
+        resultText: rawResp,
+        isError: /(?:^|\n)\s*(?:Exit code|exit status|Command failed):[^\n]*\b[1-9]\d*\b/i.test(rawResp)
+      });
+    }
+  }
+  return calls;
+}
+
+async function computePromptAnchorInfo(payload, steps, lastUserIdx, lastUserText, sessionId, turnKey) {
+  if (!recallMod?.captureRealPrompt || !sessionId) return null;
+  try {
+    const cwd = resolvePayloadCwd(payload, []);
+    // The current prompt is not in the transcript yet; the pending plan is the last assistant message anywhere.
+    const assistantText = extractLastAssistantBefore(steps, steps.length);
+    const cap = recallMod.captureRealPrompt({ cwd, sessionId, agent: 'antigravity', prompt: lastUserText, assistantText, perStepMode: true, turnKey });
+    if (!cap) return null;
+    let bg = '';
+    if (!cap.repeated && recallMod.recallBackgroundForPrompt) {
+      try {
+        bg = await recallMod.recallBackgroundForPrompt({ cwd, sessionId, prompt: lastUserText, agent: 'antigravity', commit: false });
+      } catch {}
+    }
+    return { anchor: cap.anchor, bg, repeated: Boolean(cap.repeated) };
+  } catch {
+    return null;
+  }
+}
+
+function agyInject(text) {
+  return { injectSteps: [{ systemMessage: { systemMessage: text } }] };
+}
+
 function extractSessionStartedAt(steps, transcriptPath) {
   for (const st of steps) {
     if (!st) continue;
@@ -362,7 +430,9 @@ function readGateState(hash) {
       lastCompactSig: '',
       lastContextGapUserIdx: -2,
       lastContextGapPromptHash: '',
-      lastContextGapPendingFlush: false
+      lastContextGapPendingFlush: false,
+      lastAnchorPromptHash: '',
+      lastAnchorUserIdx: -2
     };
   }
   const statePath = path.join(os.tmpdir(), `memorix-gate-state-${hash}.json`);
@@ -376,7 +446,9 @@ function readGateState(hash) {
         lastCompactSig: typeof parsed?.lastCompactSig === 'string' ? parsed.lastCompactSig : '',
         lastContextGapUserIdx: Number.isInteger(parsed?.lastContextGapUserIdx) ? parsed.lastContextGapUserIdx : -2,
         lastContextGapPromptHash: typeof parsed?.lastContextGapPromptHash === 'string' ? parsed.lastContextGapPromptHash : '',
-        lastContextGapPendingFlush: Boolean(parsed?.lastContextGapPendingFlush)
+        lastContextGapPendingFlush: Boolean(parsed?.lastContextGapPendingFlush),
+        lastAnchorPromptHash: typeof parsed?.lastAnchorPromptHash === 'string' ? parsed.lastAnchorPromptHash : '',
+        lastAnchorUserIdx: Number.isInteger(parsed?.lastAnchorUserIdx) ? parsed.lastAnchorUserIdx : -2
       };
     }
   } catch {}
@@ -386,7 +458,9 @@ function readGateState(hash) {
     lastCompactSig: '',
     lastContextGapUserIdx: -2,
     lastContextGapPromptHash: '',
-    lastContextGapPendingFlush: false
+    lastContextGapPendingFlush: false,
+    lastAnchorPromptHash: '',
+    lastAnchorUserIdx: -2
   };
 }
 
@@ -710,10 +784,17 @@ async function handleStart(payload) {
 
   const isTrivial = recallMod?.isTrivialPrompt ? recallMod.isTrivialPrompt(lastUserText) : false;
   const isContextGap = !isSynthetic && (recallMod?.isContextGapPrompt ? recallMod.isContextGapPrompt(lastUserText) : false);
+  const anchorTurnKey = `u${lastUserIdx + (hasFreshPayloadPrompt ? 1 : 0)}`;
+  const anchorInfo = (!isSynthetic && lastUserText && sessionId)
+    ? await computePromptAnchorInfo(payload, steps, lastUserIdx, lastUserText, sessionId, anchorTurnKey)
+    : null;
+  // Antigravity PreInvocation fires on every model step of a turn; keep the goal anchor to once per user prompt.
+  const anchorTurnIdx = lastUserIdx >= 0 ? lastUserIdx : -1;
 
   const promptHash = cleanCurrentPrompt
     ? crypto.createHash('sha1').update(cleanCurrentPrompt).digest('hex').slice(0, 12)
     : '';
+  const shouldInjectAnchor = Boolean(anchorInfo && (promptHash ? state.lastAnchorPromptHash !== promptHash : anchorTurnIdx >= 0 && state.lastAnchorUserIdx !== anchorTurnIdx));
 
   const alreadyLoadedThisTurn = !hasFreshPayloadPrompt && lastUserIdx >= 0 && lastLoadIdx > lastUserIdx;
   const realUserTurnsAfterLastGap = state.lastContextGapUserIdx >= -1
@@ -783,6 +864,13 @@ async function handleStart(payload) {
         lastContextGapPendingFlush: !isContextGap ? false : state.lastContextGapPendingFlush
       });
     }
+    if (shouldInjectAnchor) {
+      const text = [anchorInfo.anchor, anchorInfo.bg].filter(Boolean).join('\n');
+      if (text) {
+        writeGateState(hash, { ...readGateState(hash), lastAnchorPromptHash: promptHash, lastAnchorUserIdx: anchorTurnIdx });
+        return agyInject(text);
+      }
+    }
     return {};
   }
 
@@ -792,7 +880,9 @@ async function handleStart(payload) {
     lastCompactSig: compactSig || state.lastCompactSig,
     lastContextGapUserIdx: isContextGap ? lastUserIdx : -2,
     lastContextGapPromptHash: isContextGap ? promptHash : '',
-    lastContextGapPendingFlush: Boolean(isContextGap && hasFreshPayloadPrompt)
+    lastContextGapPendingFlush: Boolean(isContextGap && hasFreshPayloadPrompt),
+    lastAnchorPromptHash: shouldInjectAnchor ? promptHash : state.lastAnchorPromptHash,
+    lastAnchorUserIdx: shouldInjectAnchor ? anchorTurnIdx : state.lastAnchorUserIdx
   };
   writeGateState(hash, nextState);
 
@@ -863,10 +953,13 @@ async function handleStart(payload) {
 
   if (!messageText) {
     if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
+      messageText = anchorInfo?.anchor ? agyInject(anchorInfo.anchor) : {};
+      if (anchorInfo?.anchor) return messageText;
       return {};
     }
     messageText = getFallbackStartText(reason);
   }
+  if (shouldInjectAnchor && anchorInfo?.anchor) messageText = `${messageText}\n\n${anchorInfo.anchor}`;
   if (!nextState.seenStart) {
     writeGateState(hash, { ...nextState, seenStart: true });
   }
@@ -895,12 +988,36 @@ function isCliMemorixSave(call) {
 }
 
 function handleStop(payload) {
-  if (payload.continuationActive === true || (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL')) {
+  const transcriptPath = payload.transcriptPath || payload.transcript_path;
+  const fullSteps = readSteps(transcriptPath);
+  const { turnStartIdx, steps } = getCurrentTurn(fullSteps);
+
+  if (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL') {
     return {};
   }
-  const transcriptPath = payload.transcriptPath || payload.transcript_path;
-  const { turnStartIdx, steps } = getCurrentTurn(readSteps(transcriptPath));
-
+  // Ledger enforcement runs before the continuationActive/save-reminder path so repeated blocks cannot be swallowed.
+  if (recallMod?.evaluateLedgerStop) {
+    try {
+      const sessionId = String(payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || '');
+      if (sessionId) {
+        const cwd = resolvePayloadCwd(payload, extractSessionSnapshot(steps, -1).editedFiles);
+        const toolCalls = collectAgyToolCalls(fullSteps, turnStartIdx >= 0 ? turnStartIdx : 0);
+        const rawTurnText = fullSteps.slice(Math.max(0, turnStartIdx))
+          .map((st) => String(st?.content ?? JSON.stringify(st?.tool_calls ?? '')))
+          .join('\n')
+          .slice(0, 200000);
+        const evidence = recallMod.extractEvidenceFromToolCalls
+          ? recallMod.extractEvidenceFromToolCalls(toolCalls, { reviewOk: /OK\s*—\s*no issues/i.test(rawTurnText) })
+          : null;
+        const led = recallMod.evaluateLedgerStop({ cwd, sessionId, agent: 'antigravity', evidence, turnKey: `turn:${turnStartIdx}` });
+        if (led?.block) return { decision: 'continue', reason: led.reason };
+        if (led?.escalated && led.statusText) return agyInject(led.statusText);
+      }
+    } catch {}
+  }
+  if (payload.continuationActive === true) {
+    return {};
+  }
   let seq = 0;
   let lastEditSeq = -1;
   let lastSaveSeq = -1;

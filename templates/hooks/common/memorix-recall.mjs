@@ -395,7 +395,33 @@ function formatEntryLine(row, maxNarrativeChars = 160) {
 
 function buildFtsQuery(terms) {
   if (!Array.isArray(terms) || terms.length === 0) return '';
-  return terms
+  // SQLite FTS5 unicode61 remove_diacritics folds Vietnamese vowels/tones but NOT đ/Đ,
+  // so expand each đ-token to its d-variant (and ^d tokens to đ-variant) under a hard term cap.
+  const out = [];
+  const seen = new Set();
+  const add = (val) => {
+    const s = String(val || '').trim();
+    if (!s) return false;
+    const key = s.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    out.push(s);
+    return true;
+  };
+  // Pass 1: every base term (including trailing file-name terms) must survive the cap.
+  for (const t of terms) add(t);
+  // Pass 2: đ/d variants only fill remaining slots so high-signal terms are never dropped.
+  for (const t of terms) {
+    if (out.length >= 32) break;
+    const s = String(t || '');
+    if (/[đĐ]/.test(s)) {
+      add(s.replace(/đ/g, 'd').replace(/Đ/g, 'D'));
+    } else if (/^[dD]/.test(s) && s.length >= 3) {
+      add(s.replace(/^d/, 'đ').replace(/^D/, 'Đ'));
+    }
+  }
+  return out
+    .slice(0, 32)
     .map((t) => `"${String(t).replace(/"/g, '""')}"`)
     .join(' OR ');
 }
@@ -485,12 +511,11 @@ function trashFilesSafe(filePaths = []) {
   return removed;
 }
 
-function writeJsonAtomicBestEffort(filePath, payload) {
-  const json = JSON.stringify(payload, null, 2);
+function writeTextAtomicBestEffort(filePath, text) {
   const dir = path.dirname(filePath);
   const tmpPath = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   try {
-    fs.writeFileSync(tmpPath, json, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(tmpPath, String(text ?? ''), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   } catch {
     return;
   }
@@ -508,8 +533,12 @@ function writeJsonAtomicBestEffort(filePath, payload) {
   }
   // Never leave partial payload in tmp file, and prefer overwrite + Recycle Bin over hard deletion.
   try { fs.writeFileSync(tmpPath, '', { encoding: 'utf8', mode: 0o600 }); } catch {}
-  try { fs.writeFileSync(filePath, json, { encoding: 'utf8', mode: 0o600 }); } catch {}
+  try { fs.writeFileSync(filePath, String(text ?? ''), { encoding: 'utf8', mode: 0o600 }); } catch {}
   trashFilesSafe([tmpPath]);
+}
+
+function writeJsonAtomicBestEffort(filePath, payload) {
+  writeTextAtomicBestEffort(filePath, JSON.stringify(payload, null, 2));
 }
 
 const PRUNE_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -526,20 +555,31 @@ function pruneExpiredSessionCheckpoints(cpDir, excludeBase = '') {
   } catch {}
   const expired = [];
   try {
+    const excludeMd = excludeBase.endsWith('.json') ? excludeBase.replace(/\.json$/, '.md') : '';
     for (const name of fs.readdirSync(cpDir)) {
-      if (name === excludeBase || !/^sess-[0-9a-f]{16}\.json$/.test(name)) continue;
+      if (name === excludeBase || name === excludeMd || !/^sess-[0-9a-f]{16}\.(?:json|md)$/.test(name)) continue;
       const fp = path.join(cpDir, name);
       try {
         const st = fs.lstatSync(fp);
         if (!st.isFile() || st.isSymbolicLink()) continue;
         let stale = (now - st.mtimeMs) > CHECKPOINT_MAX_AGE_MS;
-        if (!stale) {
+        if (name.endsWith('.json')) {
           const parsed = readJsonSafe(fp);
-          const ts = parsed?.capturedAt ? Date.parse(parsed.capturedAt) : NaN;
-          if (Number.isFinite(ts) && (now - ts) > CHECKPOINT_MAX_AGE_MS) stale = true;
+          const stamps = [parsed?.capturedAt, parsed?.updatedAt]
+            .map((v) => (v ? Date.parse(v) : NaN))
+            .filter((n) => Number.isFinite(n));
+          // A long-lived session keeps updating updatedAt; only prune when every recorded timestamp is stale.
+          if (stamps.length > 0) {
+            const newest = Math.max(...stamps);
+            if ((now - newest) > CHECKPOINT_MAX_AGE_MS) stale = true;
+            else if (parsed?.updatedAt && Number.isFinite(Date.parse(parsed.updatedAt))) stale = false;
+          }
         }
         if (stale) {
+          if (expired.includes(fp)) continue;
           expired.push(fp);
+          const pairMd = fp.replace(/\.json$/, '.md').replace(/\.md$/, '.md');
+          if (name.endsWith('.json') && fs.existsSync(pairMd) && !expired.includes(pairMd)) expired.push(pairMd);
           if (expired.length >= MAX_PRUNE_BATCH) break;
         }
       } catch {}
@@ -840,6 +880,7 @@ export async function saveCompactionCheckpoint({
   mergeExisting = undefined,
   compactGuidance = '',
   preserveTask = false,
+  resetActivity = false,
   dataDir = undefined
 } = {}) {
   try {
@@ -850,12 +891,12 @@ export async function saveCompactionCheckpoint({
     const cpDir = checkpointDirFor(resolvedDataDir);
     const effSessionId = String(sessionId || '').trim();
     const effAgent = String(agent || 'agent').trim() || 'agent';
-    const sessBaseName = effSessionId ? `sess-${hashShort(`${effAgent}:${effSessionId}`)}.json` : '';
-    const projAgentBaseName = `proj-${hashShort(`${primaryId}:${effAgent}`)}.json`;
+    // Missing host session id = read-only: unnamed project-scoped checkpoints would bleed between
+    // unrelated sessions (same repo, no session key), so never persist them.
+    if (!effSessionId) return { ok: false, reason: 'no-session-id' };
+    const sessBaseName = `sess-${hashShort(`${effAgent}:${effSessionId}`)}.json`;
     const shouldMerge = mergeExisting ?? (reason === 'post-compact-summary' || reason === 'manual-compact');
-    const priorCandidate = sessBaseName
-      ? readJsonSafe(path.join(cpDir, sessBaseName))
-      : readJsonSafe(path.join(cpDir, projAgentBaseName));
+    const priorCandidate = readJsonSafe(path.join(cpDir, sessBaseName));
     const priorCapturedMs = priorCandidate ? Date.parse(priorCandidate.capturedAt || priorCandidate.sessionStartedAt || '') : NaN;
     const priorFresh = Boolean(priorCandidate)
       && (effSessionId ? true : (Number.isFinite(priorCapturedMs) && (Date.now() - priorCapturedMs) <= CHECKPOINT_MAX_AGE_MS));
@@ -976,7 +1017,26 @@ export async function saveCompactionCheckpoint({
 
     const newFiles = (editedFiles || []).map((f) => normalizeCheckpointFilePath(f, root)).filter(Boolean);
     const taskChanged = Boolean(newBaseTask && (priorBaseTask || existingGuidance) && !taskUnchanged);
-    const mergeActivity = Boolean(existingRec && !taskChanged);
+    const priorState = validPrior ? normalizeSessionRecord(validPrior) : null;
+    const priorStateGoalRaw = String(priorState?.sessionGoal || existingTaskRec?.sessionGoal || '').trim();
+    const priorStateGoal = priorStateGoalRaw && !isWeakTaskText(priorStateGoalRaw) ? truncateText(priorStateGoalRaw, 300) : '';
+    const explicitPivot = Boolean(newBaseTask && priorStateGoal && PIVOT_EXPLICIT_RE.test(newBaseTask));
+    const streakPivot = Boolean(
+      newBaseTask
+      && priorStateGoal
+      && (Number(priorState?.lowOverlapStreak) || 0) >= 2
+      && overlapRatio(priorStateGoal, newBaseTask) < 0.1
+    );
+    const sessionPivoted = Boolean(
+      priorStateGoal
+      && newBaseTask
+      && (explicitPivot || streakPivot)
+      && !sameTaskText(newBaseTask, priorStateGoal)
+    );
+    const mergeHistory = Boolean(existingRec && !sessionPivoted && !resetActivity);
+    // A renamed active task is a new operating unit for activity (files/tools/notes) even when the session
+    // goal stays put; directory history (userPrompts) follows the goal epoch instead.
+    const mergeActivity = Boolean(mergeHistory && !taskChanged);
 
     const cleanPromptList = (rawList, maxCount = 6) => {
       const out = [];
@@ -995,12 +1055,12 @@ export async function saveCompactionCheckpoint({
       return out.slice(-maxCount);
     };
     const newPromptList = cleanPromptList(userPrompts, 12);
-    const prevPromptList = mergeActivity && Array.isArray(existingRec?.userPrompts)
+    const prevPromptList = mergeHistory && Array.isArray(existingRec?.userPrompts)
       ? cleanPromptList(existingRec.userPrompts, 6)
       : [];
     let cleanUserPrompts;
-    if (taskChanged) {
-      // Gates pass epoch-scoped goal/prompts: when the epoch task changes, keep the new epoch data intact.
+    if (sessionPivoted) {
+      // Only a real goal pivot starts a new epoch; mere activeTask wording changes keep the session history.
       cleanUserPrompts = newPromptList.length > 0 ? cleanPromptList(newPromptList, 6) : [newBaseTask];
     } else {
       cleanUserPrompts = newPromptList.length > 0
@@ -1021,9 +1081,9 @@ export async function saveCompactionCheckpoint({
     const priorGoal = cleanedExistingGoal && !isWeakTaskText(existingTaskRec.goal) && !isWeakTaskText(cleanedExistingGoal)
       ? truncateText(cleanedExistingGoal, 300)
       : '';
-    const cleanGoal = taskChanged
-      ? (newGoal || cleanBaseTask || priorGoal)
-      : (newGoal || priorGoal || cleanBaseTask);
+    const cleanGoal = sessionPivoted
+      ? (newGoal || cleanBaseTask || priorStateGoal || priorGoal)
+      : (priorStateGoal || priorGoal || newGoal || cleanBaseTask);
     const prevFiles = mergeActivity && Array.isArray(existingRec?.editedFiles)
       ? existingRec.editedFiles.map((f) => normalizeCheckpointFilePath(f, root)).filter(Boolean)
       : [];
@@ -1093,8 +1153,18 @@ export async function saveCompactionCheckpoint({
     lines.push(`- Captured: ${nowIso} (${reason} via ${sourceEvent})`);
     const summary = lines.join('\n').slice(0, 4000);
 
+    const priorLedger = Array.isArray(priorState?.ledger) ? priorState.ledger.map((it) => ({ ...it })) : [];
+    if (sessionPivoted) {
+      for (const it of priorLedger) {
+        if (it.status === 'open') {
+          it.status = 'deferred';
+          it.deferredAt = nowIso;
+        }
+      }
+    }
+
     const record = {
-      version: 1,
+      version: 2,
       id: `gate-${hashShort(`${primaryId}:${effSessionId || 'latest'}:${effAgent}`)}`,
       projectId: primaryId,
       projectIds,
@@ -1115,16 +1185,35 @@ export async function saveCompactionCheckpoint({
       commandHighlights: cleanCmds,
       summary,
       sessionStartedAt: effectiveStartedAt,
-      capturedAt: nowIso
+      capturedAt: nowIso,
+      sessionGoal: cleanGoal,
+      activeTask: cleanTask,
+      ledger: priorLedger,
+      goalEpoch: sessionPivoted ? (Number(priorState?.goalEpoch) || 1) + 1 : (Number(priorState?.goalEpoch) || 1),
+      servedObsIds: Array.isArray(priorState?.servedObsIds) ? priorState.servedObsIds : [],
+      stopBlockState: priorState?.stopBlockState || { key: '', count: 0 },
+      evidence: priorState?.evidence || normalizeEvidence({}),
+      lowOverlapStreak: sessionPivoted ? 0 : (Number(priorState?.lowOverlapStreak) || 0),
+      updatedAt: nowIso
     };
 
     fs.mkdirSync(cpDir, { recursive: true, mode: 0o700 });
-    if (sessBaseName) {
-      writeJsonAtomicBestEffort(path.join(cpDir, sessBaseName), record);
-    } else {
-      writeJsonAtomicBestEffort(path.join(cpDir, projAgentBaseName), record);
-    }
-    if (reason !== 'checkpoint-recovery') {
+    const cpFile = path.join(cpDir, sessBaseName);
+    const finalRecord = normalizeSessionRecord({
+      ...record,
+      projectId: primaryId,
+      projectIds,
+      nextLedgerSeq: priorState?.nextLedgerSeq
+    });
+    const writeRecordNow = () => {
+      writeJsonAtomicBestEffort(cpFile, finalRecord);
+      if (sessBaseName) {
+        writeTextAtomicBestEffort(cpFile.replace(/\.json$/, '.md'), renderGoalMarkdown(finalRecord));
+      }
+    };
+    const wrote = withStateLock(cpFile, () => { writeRecordNow(); return true; });
+    if (wrote !== true) return { ok: false, reason: 'lock-timeout' };
+    if (sessBaseName && ['pre-compact', 'post-compact', 'post-compact-summary', 'compaction', 'manual-compact'].includes(String(reason))) {
       pruneExpiredSessionCheckpoints(cpDir, sessBaseName);
     }
 
@@ -1219,7 +1308,7 @@ function loadLatestCheckpoint({ resolvedDataDir, primaryId, projectIds, sessionI
     const sessAgent = effAgent || 'agent';
     const sessRec = readJsonSafe(path.join(cpDir, `sess-${hashShort(`${sessAgent}:${effSessionId}`)}.json`));
     if (sessRec && sessRec.sessionId === effSessionId && isRecordInProject(sessRec, projectIds)) {
-      candidates.push({ rec: sessRec, sessionMatch: true });
+      candidates.push({ rec: sessRec, sessionMatch: true, stateRecord: true });
     }
   } else if (!effSessionId && primaryId) {
     const projAgent = effAgent || 'agent';
@@ -1298,8 +1387,9 @@ function loadLatestCheckpoint({ resolvedDataDir, primaryId, projectIds, sessionI
   }
 
   const now = Date.now();
-  const valid = candidates.filter(({ rec, sessionMatch }) => {
-    if (!rec || !rec.summary) return false;
+  const valid = candidates.filter(({ rec, sessionMatch, stateRecord }) => {
+    const hasStateCore = Boolean(rec && (rec.sessionGoal || rec.activeTask || rec.task || rec.sessionId) && (Array.isArray(rec.ledger) || rec.summary));
+    if (!rec || (!rec.summary && !(stateRecord && hasStateCore))) return false;
     const recSid = String(rec.sessionId || '').trim();
     if (effSessionId && recSid !== effSessionId) return false;
     if (!effSessionId && recSid) return false;
@@ -1319,6 +1409,989 @@ function loadLatestCheckpoint({ resolvedDataDir, primaryId, projectIds, sessionI
   return valid[0].rec;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Session state v2 + Commitment Ledger (deterministic; no model tool-calls required)
+// ─────────────────────────────────────────────────────────────────────────────
+const LEDGER_STOP_CAP = 3;
+const CORE_BLOCK_MAX_CHARS = 2000;
+const BG_BLOCK_MAX_CHARS = 700;
+const PIVOT_EXPLICIT_RE = /(?:thay\s+vào\s+đó|thay\s+vao\s+do|đổi\s+sang|doi\s+sang|chuyển\s+sang|chuyen\s+sang|bỏ\s+việc\s+cũ|bo\s+viec\s+cu|bỏ\s+task\s+cũ|bo\s+task\s+cu|task\s+mới|task\s+moi|việc\s+mới|viec\s+moi|instead\b|switch\s+to|pivot\s+to|new\s+task|scrap\s+that|forget\s+(?:that|the\s+old)|start\s+over\s+with)/i;
+const LEDGER_CANCEL_RE = /(?<![\p{L}\p{N}_])(?:huỷ|hủy|huy|bỏ(?:\s+qua)?|bo(?:\s+qua)?|cancel|skip|drop|defer)\s+(L\d+)(?![\p{L}\p{N}_])/giu;
+const LEDGER_CLEAR_RE = /^(?:clear\s+ledger|xóa\s+ledger|xoá\s+ledger|xoa\s+ledger|huỷ\s+(?:hết|toàn\s+bộ)\s+ledger|bỏ\s+(?:hết|toàn\s+bộ)\s+ledger)\b/i;
+const COMMIT_HEADER_RE = /^(?:[-*•]\s*)?(?:chốt|chot|yêu\s+cầu|yeu\s+cau|requirements?|acceptance(?:\s+criteria)?|checklist|cần\s+làm|can\s+lam|phải\s+làm|phai\s+lam|todo|done\s+when)\s*[:：]\s*(.*)$/i;
+const COMMIT_MODAL_RE = /\b(?:phải|phai|không\s+được|khong\s+duoc|bắt\s+buộc|bat\s+buoc|must\s+not|must|required)\b/i;
+const PLAN_HEADER_RE = /(?:^|\n)\s*(?:#{1,4}\s*)?(?:plan|kế\s+hoạch|ke\s+hoach|các\s+bước|cac\s+buoc|checklist|sẽ\s+làm|se\s+lam|todo|steps?)\b/i;
+const OPTION_MARKER_RE = /(?:^|\n)\s*(?:[-*•]|\d+[.)])?\s*(?:option|phương\s+án|phuong\s+an)\s*(?:[A-D]|[1-9])\b/i;
+const APPROVAL_REPLY_RE = /^(?:ok(?:ay)?|oke|đồng\s+ý|dong\s+y|chốt|chot|làm\s+đi|lam\s+di|làm\s+thôi|lam\s+thoi|triển\s+khai|trien\s+khai|go|yes|yep|do\s+it|proceed|được|duoc|đúng|dung|fine|agreed|approve|approved)[!.?\s]*$/i;
+const ACTION_PROMPT_RE = /(?<![\p{L}\p{N}_])(?:sửa|sua|fix|thêm|them|add|tạo|tao|create|viết|viet|write|implement|triển\s+khai|trien\s+khai|refactor|cập\s+nhật|cap\s+nhat|update|xoá|xóa|xoa|delete|remove|đổi|doi|rename|move|chuyển|chuyen|deploy|build|chạy|chay|run|test|patch|sửa\s+lỗi|sua\s+loi|bug)(?![\p{L}\p{N}_])/iu;
+// Tools that actually mutate files. Read/Grep/Glob and other read-only tools must never produce edit evidence.
+const EDIT_TOOL_RE = /(?:^|[_\-.])?(?:edit|write|multiedit|multi_edit|notebookedit|notebook_edit|apply_patch|edit_file|write_file|write_to_file|str_replace|str_replace_editor|create_file|delete_file|replace_in_file|replace_file_content|multi_replace_file_content|replace_[a-z_]*content|insert_text|patch)(?:$|[_\-.])|edit|write_file|apply_patch|replace_[a-z_]*content/i;
+const EXIT_FAIL_RE = /(?:^|\n)\s*(?:Exit code|exit status|Command failed|Error|Process exited with code|Command exited with code|exited with code|exit code)[:=\s][^\n]*?(?<!\d)[1-9]\d*(?!\d)/i;
+function isEditToolName(name) {
+  const t = String(name || '').toLowerCase();
+  if (!t) return false;
+  if (/(?:^|[_-])(?:read|read_file|grep|glob|search|list|ls|find|cat|view|open_file|fetch|web)(?:$|[_-])/.test(t)) return false;
+  return EDIT_TOOL_RE.test(t);
+}
+function commandTextFromInput(inp) {
+  const raw = inp && typeof inp === 'object' ? (inp.command ?? inp.cmd ?? '') : '';
+  if (Array.isArray(raw)) return raw.map((x) => String(x ?? '')).join(' ').trim();
+  return String(raw || '').trim();
+}
+const CMD_HINT_RE = /\b(?:npm\s+(?:run\s+\S+|test|install|ci)|pnpm\s+\S+|yarn\s+\S+|npx\s+\S+|node\s+(?:--test\s+)?\S+|pytest|jest|vitest|mocha|tsc|eslint|ruff|go\s+test|cargo\s+(?:test|build)|dotnet\s+\S+|mvn\s+\S+|gradle\s+\S+|pwsh?\s+\S+|bash\s+\S+|python\s+\S+)/;
+const FILE_TARGET_RE = /(?:^|[\s`"'(])([\w./\\-]+\.(?:mjs|cjs|js|jsx|ts|tsx|json|jsonc|ya?ml|toml|md|py|java|kt|cs|go|rs|php|rb|sh|ps1|sql|css|scss|less|html|vue|svelte|c|cc|cpp|h|hpp))(?=$|[\s`"'),.;:])/i;
+
+function normalizeSessionRecord(raw) {
+  const rec = raw && typeof raw === 'object' ? { ...raw } : {};
+  const ledger = Array.isArray(rec.ledger)
+    ? rec.ledger.filter((it) => it && typeof it === 'object' && typeof it.id === 'string' && typeof it.text === 'string')
+    : [];
+  const sessionGoal = typeof rec.sessionGoal === 'string' && rec.sessionGoal.trim()
+    ? rec.sessionGoal
+    : (typeof rec.goal === 'string' ? rec.goal : '');
+  const activeTask = typeof rec.activeTask === 'string' && rec.activeTask.trim()
+    ? rec.activeTask
+    : (typeof rec.task === 'string' ? rec.task : '');
+  const stopBlockStateRaw = rec.stopBlockState && typeof rec.stopBlockState === 'object' ? rec.stopBlockState : {};
+  const evidenceRaw = rec.evidence && typeof rec.evidence === 'object' ? rec.evidence : {};
+  rec.version = Math.max(Number(rec.version) || 1, 2);
+  rec.sessionGoal = sessionGoal;
+  rec.goal = sessionGoal;
+  rec.activeTask = activeTask;
+  rec.task = activeTask;
+  rec.ledger = ledger;
+  rec.nextLedgerSeq = Number.isInteger(rec.nextLedgerSeq) && rec.nextLedgerSeq > 0
+    ? rec.nextLedgerSeq
+    : ledger.reduce((mx, it) => {
+        const n = Number.parseInt(String(it.id).replace(/^L/, ''), 10);
+        return Number.isFinite(n) && n > mx ? n : mx;
+      }, 0) + 1;
+  rec.servedObsIds = Array.isArray(rec.servedObsIds)
+    ? [...new Set(rec.servedObsIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+    : [];
+  rec.stopBlockState = {
+    key: typeof stopBlockStateRaw.key === 'string' ? stopBlockStateRaw.key : '',
+    count: Number.isInteger(stopBlockStateRaw.count) ? stopBlockStateRaw.count : 0
+  };
+  rec.evidence = normalizeEvidence(evidenceRaw);
+  rec.lowOverlapStreak = Number.isInteger(rec.lowOverlapStreak) ? rec.lowOverlapStreak : 0;
+  rec.goalEpoch = Number.isInteger(rec.goalEpoch) && rec.goalEpoch > 0 ? rec.goalEpoch : 1;
+  rec.lastCapturedPrompt = typeof rec.lastCapturedPrompt === 'string' ? rec.lastCapturedPrompt : '';
+  rec.lastCapturedTurnKey = typeof rec.lastCapturedTurnKey === 'string' ? rec.lastCapturedTurnKey : '';
+  rec.evidenceLastTurnKey = typeof rec.evidenceLastTurnKey === 'string' ? rec.evidenceLastTurnKey : '';
+  rec.lastMergedRelSeq = Number.isInteger(rec.lastMergedRelSeq) ? rec.lastMergedRelSeq : 0;
+  rec.lastMergedRelEditSeq = Number.isInteger(rec.lastMergedRelEditSeq) ? rec.lastMergedRelEditSeq : -1;
+  rec.reviewBypass = rec.reviewBypass === true;
+  return rec;
+}
+
+function sessionStateFileFor({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined } = {}) {
+  const effSessionId = String(sessionId || '').trim();
+  const effAgent = String(agent || 'agent').trim() || 'agent';
+  const resolvedDataDir = getMemorixDataDir(dataDir);
+  const effCwd = cwd || process.cwd();
+  if (!effSessionId) return { file: '', mdFile: '', cpDir: '', resolvedDataDir, effSessionId: '', effAgent, cwd: effCwd };
+  const cpDir = checkpointDirFor(resolvedDataDir);
+  const base = `sess-${hashShort(`${effAgent}:${effSessionId}`)}.json`;
+  return {
+    file: path.join(cpDir, base),
+    mdFile: path.join(cpDir, base.replace(/\.json$/, '.md')),
+    cpDir,
+    resolvedDataDir,
+    effSessionId,
+    effAgent,
+    cwd: effCwd
+  };
+}
+
+function withStateLock(filePath, fn) {
+  const lockPath = `${filePath}.lock`;
+  let fd = null;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    let lastErr = null;
+    for (let attempt = 0; attempt < 120; attempt++) {
+      try {
+        fd = fs.openSync(lockPath, 'wx', 0o600);
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code !== 'EEXIST') return null;
+        try {
+          const st = fs.lstatSync(lockPath);
+          if ((Date.now() - st.mtimeMs) > 3000) {
+            try { fs.unlinkSync(lockPath); } catch {}
+            continue;
+          }
+        } catch {}
+        try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15); } catch {}
+      }
+    }
+    if (fd === null) return null;
+    return fn();
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+      try { fs.unlinkSync(lockPath); } catch {}
+    }
+  }
+}
+
+function renderGoalMarkdown(rec) {
+  const lines = [
+    '# Session Goal',
+    `- project: ${rec.projectId || ''}`,
+    `- agent: ${rec.agent || ''}`,
+    `- session: ${rec.sessionId || ''}`,
+    `- updated: ${rec.updatedAt || rec.capturedAt || ''}`
+  ];
+  if (rec.sessionGoal) lines.push('', '## Goal', rec.sessionGoal);
+  if (rec.activeTask && rec.activeTask !== rec.sessionGoal) lines.push('', '## Latest task', rec.activeTask);
+  const prompts = Array.isArray(rec.userPrompts) ? rec.userPrompts.slice(-6) : [];
+  if (prompts.length > 0) {
+    lines.push('', '## Recent requests');
+    for (const p of prompts) lines.push(`- ${p}`);
+  }
+  const open = (rec.ledger || []).filter((it) => it.status === 'open' || it.status === 'needs_user_ack');
+  if (open.length > 0) {
+    lines.push('', '## Open ledger');
+    for (const it of open) lines.push(`- ${it.id} (${it.status}): ${it.text} [${it.verify?.kind || 'manual_ack'}]`);
+  }
+  if (Array.isArray(rec.editedFiles) && rec.editedFiles.length > 0) {
+    lines.push('', '## Files');
+    for (const f of rec.editedFiles.slice(-12)) lines.push(`- ${f}`);
+  }
+  return lines.join('\n').slice(0, 8000);
+}
+
+export function readSessionState({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined } = {}) {
+  try {
+    const info = sessionStateFileFor({ cwd, sessionId, agent, dataDir });
+    if (!info.file) return null;
+    const raw = readJsonSafe(info.file);
+    return raw ? normalizeSessionRecord(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function updateSessionState({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined } = {}, mutate) {
+  try {
+    const info = sessionStateFileFor({ cwd, sessionId, agent, dataDir });
+    if (!info.file) return null;
+    return withStateLock(info.file, () => {
+      const raw = readJsonSafe(info.file) || {};
+      const rec = normalizeSessionRecord(raw);
+      if (!rec.sessionId) {
+        const proj = resolveEffectiveProject({ cwd: cwd || process.cwd(), resolvedDataDir: info.resolvedDataDir });
+        rec.projectId = rec.projectId || proj.primaryId || '';
+        rec.projectIds = Array.isArray(rec.projectIds) && rec.projectIds.length > 0 ? rec.projectIds : proj.projectIds;
+        rec.sessionId = info.effSessionId;
+        rec.agent = rec.agent || info.effAgent;
+        rec.sessionStartedAt = rec.sessionStartedAt || new Date().toISOString();
+      }
+      const beforeSnapshot = JSON.stringify(rec);
+      if (typeof mutate === 'function') mutate(rec);
+      const mutated = JSON.stringify(rec) !== beforeSnapshot;
+      const existed = fs.existsSync(info.file);
+      if (!mutated && existed) return rec;
+      const nowIso = new Date().toISOString();
+      rec.updatedAt = nowIso;
+      if (!rec.capturedAt) rec.capturedAt = nowIso;
+      rec.goal = rec.sessionGoal || rec.goal || '';
+      rec.task = rec.activeTask || rec.task || '';
+      writeJsonAtomicBestEffort(info.file, rec);
+      writeTextAtomicBestEffort(info.mdFile, renderGoalMarkdown(rec));
+      return rec;
+    });
+  } catch {
+    return null;
+  }
+}
+
+function tokenizeOverlap(text) {
+  const folded = normalizeFoldText(text);
+  const out = new Set();
+  for (const m of folded.match(/[a-z0-9_.\-/]{3,}/g) || []) {
+    if (STOPWORDS.has(m)) continue;
+    out.add(m);
+  }
+  return out;
+}
+
+function overlapRatio(a, b) {
+  const sa = tokenizeOverlap(a);
+  const sb = tokenizeOverlap(b);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let inter = 0;
+  for (const t of sa) if (sb.has(t)) inter++;
+  return inter / Math.min(sa.size, sb.size);
+}
+
+function promptMentionsEditedFile(prompt, editedFiles) {
+  const foldedPrompt = normalizeFoldText(prompt);
+  for (const f of editedFiles || []) {
+    const base = normalizeFoldText(path.posix.basename(String(f || '').replace(/\\/g, '/')));
+    if (base && base.length >= 3 && foldedPrompt.includes(base)) return true;
+  }
+  return false;
+}
+
+function evaluateGoalUpdate(rec, prompt) {
+  const newTask = truncateText(prompt, 300);
+  const prevGoal = rec.sessionGoal || '';
+  if (!prevGoal) return { pivoted: false, goal: newTask, lowOverlapStreak: 0 };
+  if (PIVOT_EXPLICIT_RE.test(prompt)) return { pivoted: true, goal: newTask, lowOverlapStreak: 0 };
+  const ratio = overlapRatio(prevGoal, newTask);
+  const touchedOld = promptMentionsEditedFile(prompt, rec.editedFiles || []);
+  if (ratio < 0.1 && !touchedOld) {
+    const streak = (Number(rec.lowOverlapStreak) || 0) + 1;
+    return { pivoted: streak >= 2, goal: newTask, lowOverlapStreak: streak };
+  }
+  return { pivoted: false, goal: prevGoal, lowOverlapStreak: 0 };
+}
+
+function stripNonActionableText(text) {
+  let t = String(text || '');
+  t = t.replace(/```[\s\S]*?```/g, ' ');
+  t = t.replace(/(?:^|\n)\s*>.*(?=\n|$)/g, '\n');
+  t = t.replace(/(?:^|\n)\s+at\s+.*(?=\n|$)/g, '\n');
+  return t.trim();
+}
+
+function isQuestionLike(text) {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  if (/\?\s*$/.test(t)) return true;
+  if (/^(?:tại\s+sao|vì\s+sao|sao\s+(?:lại|vậy|thế(?![\p{L}\p{N}_]))|why(?![\p{L}\p{N}_])|how(?![\p{L}\p{N}_])|what(?![\p{L}\p{N}_])|when(?![\p{L}\p{N}_])|where(?![\p{L}\p{N}_])|who(?![\p{L}\p{N}_])|which(?![\p{L}\p{N}_])|khi\s+nào|làm\s+sao|có\s+phải|phải\s+không|được\s+không|ok\s+chưa|xong\s+chưa)(?![\p{L}\p{N}_])/iu.test(t)) return true;
+  return false;
+}
+
+function inferVerify(text) {
+  const s = String(text || '');
+  const cmdMatch = s.match(CMD_HINT_RE);
+  if (cmdMatch) return { kind: 'cmd_evidence', target: cmdMatch[0].trim() };
+  const fileMatch = s.match(FILE_TARGET_RE);
+  if (fileMatch) return { kind: 'file_diff', target: fileMatch[1].trim() };
+  if (/\b(?:test|kiểm\s+tra|kiem\s+tra|verify|xác\s+minh)\b/i.test(s)) return { kind: 'cmd_evidence', target: '' };
+  return { kind: 'manual_ack', target: '' };
+}
+
+function addLedgerItem(rec, text, source, verifyOverride = null) {
+  const cleanText = truncateText(redactSecrets(String(text || '').replace(/^[-*•\d.)\s]+/, '').trim()), 300);
+  if (!cleanText || cleanText.length < 4) return null;
+  const dup = rec.ledger.find((it) => it.status !== 'cancelled' && normalizeFoldText(it.text) === normalizeFoldText(cleanText));
+  if (dup) return null;
+  const seq = rec.nextLedgerSeq || 1;
+  const item = {
+    id: `L${seq}`,
+    text: cleanText,
+    status: 'open',
+    verify: verifyOverride || inferVerify(cleanText),
+    src: source || '',
+    goalEpoch: Number(rec.goalEpoch) || 1,
+    createdAt: new Date().toISOString(),
+    evidenceSeq: normalizeEvidence(rec.evidence).seq
+  };
+  rec.nextLedgerSeq = seq + 1;
+  rec.ledger.push(item);
+  return item;
+}
+
+function extractPromptCommitments(rawPrompt) {
+  const cleaned = stripNonActionableText(cleanUserPromptText(String(rawPrompt || '')));
+  if (!cleaned || isQuestionLike(cleaned)) return [];
+  const items = [];
+  const seen = new Set();
+  const push = (txt) => {
+    const t = truncateText(redactSecrets(String(txt || '').replace(/^[-*•\d.)\s]+/, '').trim()), 300);
+    if (!t || t.length < 4) return;
+    const key = normalizeFoldText(t);
+    if (seen.has(key)) return;
+    seen.add(key);
+    items.push(t);
+  };
+  let inSection = false;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const header = line.match(COMMIT_HEADER_RE);
+    if (header) {
+      inSection = true;
+      const rest = String(header[1] || '').trim();
+      if (rest && !isQuestionLike(rest)) push(rest);
+      continue;
+    }
+    const bullet = line.match(/^(?:[-*•]|\d+[.)])\s+(.+)$/);
+    if (bullet) {
+      if ((inSection || COMMIT_MODAL_RE.test(line)) && !isQuestionLike(bullet[1])) push(bullet[1]);
+      continue;
+    }
+    if (inSection) {
+      if (/^[a-zà-ỹ].*[:：]$/i.test(line) && line.length < 80) {
+        inSection = false;
+        continue;
+      }
+      if (!isQuestionLike(line)) push(line);
+      continue;
+    }
+    if (COMMIT_MODAL_RE.test(line) && !isQuestionLike(line)) {
+      for (const clause of line.split(/[;.]\s+/)) {
+        if (COMMIT_MODAL_RE.test(clause) && !isQuestionLike(clause)) push(clause);
+      }
+    }
+  }
+  return items.slice(0, 20);
+}
+
+function extractAssistantPlanCommitments(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return [];
+  const body = raw.slice(-8000);
+  if (!PLAN_HEADER_RE.test(body) && !/(?:^|\n)\s*[-*]\s*\[[ xX]\]\s+/.test(body)) return [];
+  if (OPTION_MARKER_RE.test(body)) return [];
+  if (/\?\s*$/.test(body.trim())) return [];
+  const items = [];
+  const seen = new Set();
+  for (const line of body.split(/\r?\n/)) {
+    const m = line.trim().match(/^(?:[-*•]|\d+[.)])\s+(?:\[[ xX]\]\s*)?(.+)$/);
+    if (!m) continue;
+    const t = truncateText(m[1].trim(), 300);
+    if (t.length < 6) continue;
+    const k = normalizeFoldText(t);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    items.push(t);
+    if (items.length >= 12) break;
+  }
+  return items;
+}
+
+function applyLedgerCommands(prompt, rec) {
+  const text = String(prompt || '').trim();
+  if (!text) return false;
+  let changed = false;
+  const nowIso = new Date().toISOString();
+  if (LEDGER_CLEAR_RE.test(text)) {
+    for (const it of rec.ledger) {
+      if (it.status === 'open' || it.status === 'needs_user_ack' || it.status === 'deferred') {
+        it.status = 'cancelled';
+        it.cancelledAt = nowIso;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  for (const m of text.matchAll(LEDGER_CANCEL_RE)) {
+    const id = String(m[1] || '').toUpperCase();
+    for (const it of rec.ledger) {
+      if (it.id.toUpperCase() === id && it.status !== 'done' && it.status !== 'cancelled') {
+        it.status = 'cancelled';
+        it.cancelledAt = nowIso;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function deferOpenLedgerForPivot(rec, newGoal) {
+  const nowIso = new Date().toISOString();
+  for (const it of rec.ledger) {
+    if (it.status === 'open') {
+      it.status = 'deferred';
+      it.deferredAt = nowIso;
+    }
+  }
+  rec.goalEpoch = (Number(rec.goalEpoch) || 1) + 1;
+  rec.sessionGoal = truncateText(newGoal, 300);
+  rec.lowOverlapStreak = 0;
+}
+
+export function renderAnchorLine(state) {
+  const rec = state && typeof state === 'object' && state.sessionGoal !== undefined
+    ? state
+    : normalizeSessionRecord(state || {});
+  const goal = truncateText(rec.sessionGoal || rec.activeTask || '', 90);
+  const open = (rec.ledger || []).filter((it) => it.status === 'open');
+  let line = `[Memorix Goal] Mục tiêu: ${goal || '(chưa rõ)'}`;
+  if (open.length > 0) {
+    const ids = open.slice(0, 4).map((it) => it.id).join(',');
+    line += ` · Ledger: còn ${open.length} mục (${ids}${open.length > 4 ? ',…' : ''})`;
+  }
+  return truncateText(line, 180);
+}
+
+export function renderLedgerStatus(state) {
+  const rec = state && typeof state === 'object' && state.sessionGoal !== undefined
+    ? state
+    : normalizeSessionRecord(state || {});
+  const items = (rec.ledger || []).filter((it) => it.status === 'open' || it.status === 'needs_user_ack' || it.status === 'deferred');
+  if (items.length === 0) return '';
+  const lines = [`[Memorix Ledger] Mục tiêu: ${truncateText(rec.sessionGoal || rec.activeTask || '', 120) || '(chưa rõ)'}`];
+  for (const it of items) lines.push(`- ${it.id} (${it.status}): ${truncateText(it.text, 180)}`);
+  return lines.join('\n');
+}
+
+export function renderCoreBlock(state, maxChars = CORE_BLOCK_MAX_CHARS, opts = {}) {
+  const rec = state && typeof state === 'object' && state.sessionGoal !== undefined
+    ? state
+    : normalizeSessionRecord(state || {});
+  const lines = ['### Trạng thái phiên (lõi)'];
+  const goal = truncateText(rec.sessionGoal || '', 300);
+  const task = truncateText(rec.activeTask || rec.task || '', 300);
+  if (goal) lines.push(`- Mục tiêu: ${goal}`);
+  if (task && task !== goal) lines.push(`- Việc hiện tại: ${task}`);
+  const guidance = truncateText(rec.compactGuidance || '', 180);
+  if (guidance) lines.push(`- Focus: ${guidance}`);
+  const open = (rec.ledger || []).filter((it) => it.status === 'open' || it.status === 'needs_user_ack');
+  if (open.length > 0) {
+    const openCount = open.filter((it) => it.status === 'open').length;
+    lines.push(`- Ledger: ${openCount} mục mở`);
+    for (const it of open.slice(0, 12)) {
+      lines.push(`  - ${it.id} (${it.status}): ${truncateText(it.text, 200)}`);
+    }
+  }
+  const prompts = (Array.isArray(rec.userPrompts) ? rec.userPrompts : [])
+    .filter((p) => p && normalizeFoldText(p) !== normalizeFoldText(goal) && normalizeFoldText(p) !== normalizeFoldText(task))
+    .slice(-2);
+  if (prompts.length > 0) {
+    lines.push(`- Yêu cầu gần nhất: ${prompts.map((p) => truncateText(p, 160)).join(' | ')}`);
+  }
+  if (Array.isArray(rec.editedFiles) && rec.editedFiles.length > 0) {
+    lines.push(`- Files: ${joinBoundedItems(rec.editedFiles.slice(-8), ', ', 400, true)}`);
+  }
+  const obsIds = Array.isArray(rec.savedObsIds) ? rec.savedObsIds.slice(-5) : [];
+  if (obsIds.length > 0 && opts.includeObsIds !== false) lines.push(`- Ký ức phiên: ${obsIds.map((id) => `obs:${id}`).join(', ')}`);
+  const full = lines.join('\n');
+  if (full.length <= maxChars) return full;
+  return `${full.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+export function captureRealPrompt({ cwd = process.cwd(), sessionId = '', agent = 'agent', prompt = '', assistantText = '', dataDir = undefined, perStepMode = false, turnKey = '' } = {}) {
+  try {
+    const rawPrompt = String(prompt || '').trim();
+    if (!rawPrompt) return null;
+    if (isSyntheticPrompt(rawPrompt) || isGateFollowUpPrompt(rawPrompt) || isCompactCommandPrompt(rawPrompt)) return null;
+    const cleanedPrompt = cleanUserPromptText(rawPrompt);
+    if (!cleanedPrompt) return null;
+    const approvalsEarly = cleanedPrompt.length <= 40 && APPROVAL_REPLY_RE.test(cleanedPrompt) && !isQuestionLike(cleanedPrompt);
+    if (!approvalsEarly && isTrivialPrompt(rawPrompt)) return null;
+    const info = sessionStateFileFor({ cwd, sessionId, agent, dataDir });
+    if (!info.file) return null;
+    const isContinuation = isContinuationPrompt(cleanedPrompt);
+    const added = [];
+    let pivot = false;
+    let goalUpdated = false;
+    let repeated = false;
+    const promptKey = normalizeFoldText(cleanedPrompt);
+    const perStep = perStepMode === true;
+    const stepTurnKey = String(turnKey || '');
+    const sameStepTurn = (rec) => !perStep || (rec.lastCapturedTurnKey || '') === stepTurnKey;
+    if (perStep) {
+      // Hot path for per-step hooks: read-only check first so a repeated step performs no lock/write at all.
+      const preState = readSessionState({ cwd, sessionId, agent, dataDir });
+      if (preState && preState.lastCapturedPrompt === promptKey && sameStepTurn(preState)) {
+        return {
+          anchor: renderAnchorLine(preState),
+          state: preState,
+          ledgerAdded: [],
+          pivot: false,
+          goalUpdated: false,
+          repeated: true
+        };
+      }
+    }
+    const state = updateSessionState({ cwd, sessionId, agent, dataDir }, (rec) => {
+      // Per-step hooks (Antigravity/OpenCode/DSH) replay the same user prompt on every model step;
+      // only the first capture of a prompt may touch goal/streak/ledger.
+      if (perStep && rec.lastCapturedPrompt && rec.lastCapturedPrompt === promptKey && sameStepTurn(rec)) {
+        repeated = true;
+        return;
+      }
+      rec.lastCapturedPrompt = promptKey;
+      rec.lastCapturedTurnKey = stepTurnKey;
+      if (isContinuation) {
+        if (cleanedPrompt) rec.activeTask = rec.activeTask || truncateText(cleanedPrompt, 300);
+        return;
+      }
+      const replyIsApproval = cleanedPrompt.length <= 40 && APPROVAL_REPLY_RE.test(cleanedPrompt) && !isQuestionLike(cleanedPrompt);
+      if (replyIsApproval) {
+        // Approval replies only freeze the pending plan checklist; they never move the goal/active task.
+        const planItems = extractAssistantPlanCommitments(assistantText);
+        for (const t of planItems) {
+          const it = addLedgerItem(rec, t, 'approved-plan');
+          if (it) added.push(it.id);
+        }
+        return;
+      }
+      if (isQuestionLike(cleanedPrompt)) return; // questions never move goal/task nor cancel items
+      const hadCancelCommand = applyLedgerCommands(cleanedPrompt, rec);
+      if (hadCancelCommand && cleanedPrompt.length <= 60) return; // pure cancel command must not move goal/task
+
+      // New actionable user turn starts a new evidence window (keep the monotonic seq so stale evidence cannot pass).
+      const prevEv = normalizeEvidence(rec.evidence);
+      rec.evidence = { seq: prevEv.seq, lastEditSeq: -1, commands: [], editedFiles: [], fileEdits: [], reviewOk: false, reviewVerdict: '' };
+      rec.evidenceLastTurnKey = '';
+      rec.lastMergedRelSeq = 0;
+      rec.lastMergedRelEditSeq = -1;
+      rec.stopBlockState = { key: '', count: 0 };
+
+      // 1) Goal engine first: a pivot defers the old epoch's open items BEFORE the new prompt is captured.
+      const g = evaluateGoalUpdate(rec, cleanedPrompt);
+      rec.lowOverlapStreak = Number(g.lowOverlapStreak) || 0;
+      if (g.pivoted) {
+        pivot = true;
+        goalUpdated = true;
+        deferOpenLedgerForPivot(rec, g.goal);
+      } else if (!rec.sessionGoal) {
+        rec.sessionGoal = g.goal || truncateText(cleanedPrompt, 300);
+        goalUpdated = true;
+      }
+      rec.activeTask = truncateText(cleanedPrompt, 300);
+      const entry = truncateText(cleanedPrompt, 240);
+      const existing = Array.isArray(rec.userPrompts) ? rec.userPrompts : [];
+      if (entry && !existing.some((p) => normalizeFoldText(p) === normalizeFoldText(entry))) {
+        rec.userPrompts = [...existing, entry].slice(-6);
+      }
+
+      // 2) Commitments from this prompt (only when it is not a question).
+      const promptItems = extractPromptCommitments(cleanedPrompt);
+      for (const t of promptItems) {
+        const it = addLedgerItem(rec, t, 'user-prompt');
+        if (it) added.push(it.id);
+      }
+      if (promptItems.length === 0 && !isQuestionLike(cleanedPrompt) && !isContextGapPrompt(cleanedPrompt) && ACTION_PROMPT_RE.test(cleanedPrompt)) {
+        const it = addLedgerItem(rec, cleanedPrompt, 'root-task', { kind: 'root_evidence', target: '' });
+        if (it) added.push(it.id);
+      }
+    });
+    if (!state) return null;
+    return { anchor: renderAnchorLine(state), state, ledgerAdded: added, pivot, goalUpdated, repeated };
+  } catch {
+    return null;
+  }
+}
+
+function normalizeEvidence(raw) {
+  const ev = raw && typeof raw === 'object' ? raw : {};
+  return {
+    seq: Number.isInteger(ev.seq) ? ev.seq : 0,
+    lastEditSeq: Number.isInteger(ev.lastEditSeq) ? ev.lastEditSeq : -1,
+    commands: Array.isArray(ev.commands) ? ev.commands.filter((c) => c && typeof c === 'object') : [],
+    editedFiles: Array.isArray(ev.editedFiles) ? ev.editedFiles.map(String).filter(Boolean) : [],
+    fileEdits: Array.isArray(ev.fileEdits)
+      ? ev.fileEdits.filter((x) => x && typeof x === 'object' && typeof x.path === 'string' && Number.isInteger(x.seq))
+      : [],
+    reviewOk: ev.reviewOk === true,
+    reviewVerdict: typeof ev.reviewVerdict === 'string' ? ev.reviewVerdict : ''
+  };
+}
+
+function mergeEvidence(a, b) {
+  const base = normalizeEvidence(a);
+  const inc = normalizeEvidence(b);
+  const commands = [...base.commands];
+  for (const c of inc.commands) {
+    if (!commands.some((x) => x.seq === c.seq && x.cmd === c.cmd && x.ok === c.ok)) commands.push(c);
+  }
+  const fileEdits = [...base.fileEdits];
+  for (const fe of inc.fileEdits) {
+    if (!fileEdits.some((x) => x.seq === fe.seq && x.path === fe.path)) fileEdits.push(fe);
+  }
+  return {
+    seq: Math.max(base.seq, inc.seq),
+    lastEditSeq: Math.max(base.lastEditSeq, inc.lastEditSeq),
+    commands: commands.slice(-30),
+    editedFiles: [...new Set([...base.editedFiles, ...inc.editedFiles])].slice(-40),
+    fileEdits: fileEdits.slice(-80),
+    reviewOk: base.reviewOk || inc.reviewOk,
+    reviewVerdict: inc.reviewVerdict || base.reviewVerdict || ''
+  };
+}
+
+function collectPathsFromToolInput(inp) {
+  const paths = [];
+  if (!inp || typeof inp !== 'object') return paths;
+  for (const k of ['file_path', 'filePath', 'path', 'file', 'notebook_path']) {
+    if (typeof inp[k] === 'string' && inp[k].trim()) paths.push(inp[k].trim());
+  }
+  if (Array.isArray(inp.edits)) {
+    for (const e of inp.edits) {
+      if (e && typeof e === 'object') {
+        for (const k of ['file_path', 'filePath', 'path']) {
+          if (typeof e[k] === 'string' && e[k].trim()) paths.push(e[k].trim());
+        }
+      }
+    }
+  }
+  for (const patchKey of ['patchText', 'patch', 'input']) {
+    if (typeof inp[patchKey] === 'string') {
+      for (const m of inp[patchKey].matchAll(/^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move to):\s+(.+)$/gm)) {
+        if (m[1] && m[1].trim()) paths.push(m[1].trim());
+      }
+    }
+  }
+  return paths;
+}
+
+export function recordToolEvidence({ cwd = process.cwd(), sessionId = '', agent = 'agent', tool = '', input = null, resultText = '', isError = false, ok = undefined, dataDir = undefined } = {}) {
+  try {
+    const info = sessionStateFileFor({ cwd, sessionId, agent, dataDir });
+    if (!info.file) return null;
+    const t = String(tool || '').toLowerCase();
+    const inp = input && typeof input === 'object' ? input : {};
+    const editTool = isEditToolName(t);
+    const shellLike = /(?:bash|shell|exec|run[_-]?command|terminal|powershell|pwsh)/i.test(t) || typeof inp.command !== 'undefined' || typeof inp.cmd !== 'undefined';
+    // Read-only tools change nothing in the ledger evidence; skip lock + file writes entirely.
+    if (!editTool && !shellLike) return null;
+    return updateSessionState({ cwd, sessionId, agent, dataDir }, (rec) => {
+      const ev = normalizeEvidence(rec.evidence);
+      ev.seq += 1;
+      const seq = ev.seq;
+      if (editTool && !isError) {
+        const paths = collectPathsFromToolInput(inp);
+        if (paths.length > 0) {
+          ev.lastEditSeq = seq;
+          for (const p of paths) {
+            if (!ev.editedFiles.includes(p)) ev.editedFiles.push(p);
+            ev.fileEdits.push({ path: p, seq });
+          }
+          ev.editedFiles = ev.editedFiles.slice(-40);
+          ev.fileEdits = ev.fileEdits.slice(-80);
+        }
+      }
+      if (shellLike) {
+        const cmd = commandTextFromInput(inp);
+        if (cmd) {
+          const text = String(resultText || '');
+          const exitFail = EXIT_FAIL_RE.test(text);
+          const passed = ok !== undefined ? Boolean(ok) : (!(isError === true) && !exitFail);
+          ev.commands = [...ev.commands, { cmd: cmd.slice(0, 300), ok: passed, seq, at: new Date().toISOString() }].slice(-20);
+        }
+      }
+      rec.evidence = ev;
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function recordReviewEvidence({ cwd = process.cwd(), sessionId = '', agent = 'agent', ok = false, verdict = '', dataDir = undefined } = {}) {
+  return updateSessionState({ cwd, sessionId, agent, dataDir }, (rec) => {
+    const ev = normalizeEvidence(rec.evidence);
+    ev.reviewOk = Boolean(ok);
+    ev.reviewVerdict = String(verdict || '').slice(0, 400);
+    rec.evidence = ev;
+  });
+}
+
+function cmdMatchesTarget(cmd, target) {
+  if (!target) return true;
+  const c = normalizeFoldText(cmd);
+  const t = normalizeFoldText(target);
+  return c.includes(t) || t.includes(c);
+}
+
+function verifyItemSatisfied(item, evidence) {
+  const v = item.verify || { kind: 'manual_ack' };
+  const kind = v.kind || 'manual_ack';
+  const createdSeq = Number.isInteger(item.evidenceSeq) ? item.evidenceSeq : -1;
+  if (kind === 'review_pass') return evidence.reviewOk === true;
+  if (kind === 'cmd_evidence') {
+    return evidence.commands.some((c) => c && c.ok === true
+      && Number(c.seq) > Number(evidence.lastEditSeq)
+      && Number(c.seq) > createdSeq
+      && cmdMatchesTarget(String(c.cmd || ''), String(v.target || '')));
+  }
+  if (kind === 'file_diff' || kind === 'root_evidence') {
+    if (kind === 'root_evidence') {
+      return evidence.lastEditSeq > createdSeq
+        || evidence.commands.some((c) => c && c.ok === true && Number(c.seq) > createdSeq);
+    }
+    if (v.target) {
+      if (!(evidence.lastEditSeq > createdSeq)) return false;
+      const targetFold = normalizeFoldText(String(v.target).replace(/\\/g, '/'));
+      const base = normalizeFoldText(path.posix.basename(String(v.target).replace(/\\/g, '/')));
+      const matchesTarget = (f) => {
+        const ff = normalizeFoldText(String(f).replace(/\\/g, '/'));
+        return ff === targetFold || ff.endsWith(`/${targetFold}`) || (base.length >= 3 && path.posix.basename(ff) === base);
+      };
+      if (evidence.fileEdits.length > 0) {
+        return evidence.fileEdits.some((fe) => fe && Number(fe.seq) > createdSeq && matchesTarget(fe.path));
+      }
+      return evidence.editedFiles.some(matchesTarget);
+    }
+    return evidence.lastEditSeq > createdSeq;
+  }
+  return false;
+}
+
+function applyPassiveVerify(rec, evidence) {
+  const ev = normalizeEvidence(evidence);
+  let changed = false;
+  for (const it of rec.ledger || []) {
+    if (!it || it.status !== 'open') continue;
+    const kind = it.verify?.kind || 'manual_ack';
+    if (kind === 'manual_ack') continue;
+    if (verifyItemSatisfied(it, ev)) {
+      it.status = 'done';
+      it.doneAt = new Date().toISOString();
+      it.doneBy = 'passive-verify';
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export function hasOpenMechanicalLedger({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined } = {}) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const rec = readSessionState({ cwd, sessionId, agent, dataDir });
+    if (!rec) return false;
+    // Cap is exhausted only after the release evaluation (count = CAP + 1); while count <= CAP the Stop is still blocked.
+    if ((rec.stopBlockState?.count || 0) > LEDGER_STOP_CAP) return false;
+    return rec.ledger.some((it) => it.status === 'open' && (it.verify?.kind || 'manual_ack') !== 'review_pass');
+  } catch {
+    return false;
+  }
+}
+
+// Review-gate yield predicate: only yield once memorix-gate actually blocked a Stop for this ledger cycle.
+// On the first Stop (count 0) review-gate proceeds, so a ledger verified later in that same Stop can never
+// silently lose its independent review run due to parallel hook ordering.
+export function shouldYieldReviewGateToLedger({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined } = {}) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const rec = readSessionState({ cwd, sessionId, agent, dataDir });
+    if (!rec) return false;
+    const count = Number(rec.stopBlockState?.count) || 0;
+    if (count <= 0 || count > LEDGER_STOP_CAP) return false;
+    return rec.ledger.some((it) => it.status === 'open' && (it.verify?.kind || 'manual_ack') !== 'review_pass');
+  } catch {
+    return false;
+  }
+}
+
+// Review-gate calls this when it is about to honor stop_hook_active: returns true once after a ledger cycle released
+// (verified or capped), so the review run is not silently skipped by stop_hook_active.
+export function consumeReviewGateBypassStopActive({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined } = {}) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const info = sessionStateFileFor({ cwd, sessionId, agent, dataDir });
+    if (!info.file) return false;
+    let bypass = false;
+    updateSessionState({ cwd, sessionId, agent, dataDir }, (rec) => {
+      bypass = rec.reviewBypass === true;
+      if (bypass) rec.reviewBypass = false;
+    });
+    return bypass;
+  } catch {
+    return false;
+  }
+}
+
+function buildLedgerBlockReason(rec, open) {
+  const lines = [
+    `[Memorix Ledger] Còn ${open.length} mục đã chốt chưa hoàn tất (Mục tiêu: ${truncateText(rec.sessionGoal || rec.activeTask || '', 150) || '(chưa rõ)'}):`
+  ];
+  for (const it of open) {
+    const kind = it.verify?.kind || 'manual_ack';
+    const target = it.verify?.target ? ` — ${it.verify.target}` : '';
+    lines.push(`- ${it.id} [${kind}${target}]: ${it.text}`);
+  }
+  lines.push('Làm nốt các mục trên và cung cấp bằng chứng kiểm được: mục cmd_evidence cần lệnh chạy exit code 0 SAU lần sửa cuối; file_diff cần sửa đúng file đích; mục manual_ack cần trình bày rõ kết quả. Không kết thúc khi còn mục mở; nếu người dùng đã huỷ một mục, ghi "huỷ L<id>".');
+  return lines.join('\n');
+}
+
+export function evaluateLedgerStop({ cwd = process.cwd(), sessionId = '', agent = 'agent', dataDir = undefined, evidence = null, turnKey = '' } = {}) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return { block: false };
+  try {
+    const info = sessionStateFileFor({ cwd, sessionId, agent, dataDir });
+    if (!info.file) return { block: false };
+    const out = { block: false };
+    updateSessionState({ cwd, sessionId, agent, dataDir }, (rec) => {
+      let ev = normalizeEvidence(rec.evidence);
+      const evTurnKey = `${turnKey || ''}`;
+      if (evidence) {
+        // Stop-hook transcript evidence has turn-relative seq: offset by the running seq and only merge entries
+        // newer than what this turn already merged, so stale evidence never satisfies a fresh edit/commitment.
+        const rel = normalizeEvidence(evidence);
+        const sameTurn = rec.evidenceLastTurnKey === evTurnKey;
+        const prevRelSeq = sameTurn ? (Number(rec.lastMergedRelSeq) || 0) : 0;
+        const prevRelEdit = sameTurn ? (Number.isInteger(rec.lastMergedRelEditSeq) ? rec.lastMergedRelEditSeq : -1) : -1;
+        if (rel.seq > prevRelSeq) {
+          const base = ev.seq;
+          const tailCommands = rel.commands.filter((c) => Number(c.seq) > prevRelSeq);
+          const tailEdit = rel.lastEditSeq > prevRelEdit ? rel.lastEditSeq : -1;
+          ev = mergeEvidence(ev, {
+            ...rel,
+            seq: base + rel.seq,
+            lastEditSeq: tailEdit >= 0 ? base + tailEdit : -1,
+            commands: tailCommands.map((c) => ({ ...c, seq: base + Number(c.seq) }))
+          });
+          rec.evidenceLastTurnKey = evTurnKey;
+          rec.lastMergedRelSeq = rel.seq;
+          rec.lastMergedRelEditSeq = Math.max(prevRelEdit, rel.lastEditSeq);
+        }
+      }
+      rec.evidence = ev;
+      applyPassiveVerify(rec, ev);
+      // Key the cap counter on every item still in play (open + needs_user_ack), so converting manual_ack to
+      // needs_user_ack does not reset the block counter mid-cycle.
+      const inPlay = rec.ledger.filter((it) => it.status === 'open' || it.status === 'needs_user_ack');
+      const openHash = hashShort(inPlay.map((it) => `${it.id}:${it.verify?.kind || ''}`).join('|'));
+      const key = `${turnKey || ''}:${openHash}`;
+      const prev = rec.stopBlockState || { key: '', count: 0 };
+      const count = prev.key === key ? (Number(prev.count) || 0) + 1 : 1;
+      for (const it of rec.ledger) {
+        if (it.status === 'open' && (it.verify?.kind || 'manual_ack') === 'manual_ack' && it.manualAckAsked === true) {
+          it.status = 'needs_user_ack';
+          it.needsUserAckAt = new Date().toISOString();
+        }
+      }
+      if (inPlay.length === 0) {
+        if ((Number(prev.count) || 0) > 0) rec.reviewBypass = true;
+        rec.stopBlockState = { key: '', count: 0 };
+        out.block = false;
+        out.statusText = '';
+        return;
+      }
+      const open = rec.ledger.filter((it) => it.status === 'open' && (it.verify?.kind || 'manual_ack') !== 'review_pass');
+      if (open.length === 0) {
+        if ((Number(prev.count) || 0) > 0) rec.reviewBypass = true;
+        rec.stopBlockState = { key: '', count: 0 };
+        out.block = false;
+        out.statusText = '';
+        return;
+      }
+      rec.stopBlockState = { key, count };
+      if (count > LEDGER_STOP_CAP) {
+        rec.reviewBypass = true;
+        out.block = false;
+        out.escalated = true;
+        out.statusText = renderLedgerStatus(rec);
+        return;
+      }
+      for (const it of open) {
+        if ((it.verify?.kind || 'manual_ack') === 'manual_ack') it.manualAckAsked = true;
+      }
+      out.block = true;
+      out.reason = buildLedgerBlockReason(rec, open);
+      out.statusText = renderLedgerStatus(rec);
+    });
+    return out;
+  } catch {
+    return { block: false };
+  }
+}
+
+export function extractEvidenceFromToolCalls(toolCalls = [], opts = {}) {
+  const ev = normalizeEvidence({});
+  for (const call of toolCalls) {
+    if (!call) continue;
+    const seq = Number.isInteger(call.seq) ? call.seq : (ev.seq + 1);
+    ev.seq = Math.max(ev.seq, seq);
+    const t = String(call.name || '').toLowerCase();
+    const inp = call.input && typeof call.input === 'object' ? call.input : {};
+    const isError = call.isError === true;
+    if (isEditToolName(t) && !isError) {
+      const paths = collectPathsFromToolInput(inp);
+      if (paths.length > 0) {
+        ev.lastEditSeq = seq;
+        for (const p of paths) {
+          if (!ev.editedFiles.includes(p)) ev.editedFiles.push(p);
+          ev.fileEdits.push({ path: p, seq });
+        }
+        ev.editedFiles = ev.editedFiles.slice(-40);
+        ev.fileEdits = ev.fileEdits.slice(-80);
+      }
+    }
+    const shellLike = /(?:bash|shell|exec|run[_-]?command|terminal|powershell|pwsh)/i.test(t) || typeof inp.command !== 'undefined';
+    if (shellLike) {
+      const cmd = commandTextFromInput(inp);
+      if (cmd) {
+        const text = String(call.resultText || '');
+        const exitFail = EXIT_FAIL_RE.test(text);
+        ev.commands.push({ cmd: cmd.slice(0, 300), ok: !isError && !exitFail, seq, at: new Date().toISOString() });
+        ev.commands = ev.commands.slice(-30);
+      }
+    }
+  }
+  if (opts.reviewOk === true) {
+    ev.reviewOk = true;
+    ev.reviewVerdict = String(opts.reviewVerdict || 'OK').slice(0, 400);
+  }
+  return ev;
+}
+
+export async function recallBackgroundForPrompt({ cwd = process.cwd(), prompt = '', sessionId = '', agent = 'agent', dataDir = undefined, maxItems = 2, commit = true } = {}) {
+  try {
+    if (process.env.MEMORIX_AUTO_RECALL === '0') return '';
+    const cleanPrompt = cleanUserPromptText(String(prompt || ''));
+    if (!cleanPrompt) return '';
+    const terms = extractSearchTerms(cleanPrompt, 6);
+    if (terms.length < 2) return '';
+    const resolvedDataDir = getMemorixDataDir(dataDir);
+    const dbPath = path.join(resolvedDataDir, 'memorix.db');
+    if (!fs.existsSync(dbPath)) return '';
+    const { primaryId, projectIds } = resolveEffectiveProject({ cwd, resolvedDataDir });
+    if (!primaryId || projectIds.length === 0) return '';
+    const state = readSessionState({ cwd, sessionId, agent, dataDir });
+    const served = new Set((state?.servedObsIds || []).map(Number));
+    const ftsQuery = buildFtsQuery(terms.slice(0, 8));
+    if (!ftsQuery) return '';
+    let db = null;
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 300;');
+      const hasFts = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'observations_fts'").get());
+      if (!hasFts) return '';
+      const placeholders = projectIds.map(() => '?').join(', ');
+      let rows = [];
+      try {
+        const cols = db.prepare('PRAGMA table_info(observations)').all();
+        const hasSourceDetail = cols.some((c) => c && c.name === 'sourceDetail');
+        const hookClause = hasSourceDetail
+          ? "AND (o.source IS NULL OR o.source != 'hook') AND (o.sourceDetail IS NULL OR o.sourceDetail != 'hook')"
+          : "AND (o.source IS NULL OR o.source != 'hook')";
+        rows = db.prepare(`
+          SELECT o.id, o.entityName, o.type, o.title, o.narrative, o.projectId,
+                 bm25(observations_fts, 2.0, 3.0, 1.0, 1.0, 0.8, 1.5, 0.3) AS rank
+          FROM observations_fts
+          JOIN observations o ON o.id = observations_fts.rowid
+          WHERE observations_fts MATCH ?
+            AND o.projectId IN (${placeholders})
+            AND (o.status IS NULL OR o.status = 'active')
+            AND (o.type IS NULL OR o.type != 'probe')
+            AND (o.entityName IS NULL OR o.entityName != 'user-profile')
+            ${hookClause}
+          ORDER BY rank ASC, o.id DESC
+          LIMIT 12
+        `).all(ftsQuery, ...projectIds).filter((r) => !isNoiseRow(r));
+      } catch {
+        rows = [];
+      }
+      const picked = rows.filter((r) => !served.has(Number(r.id))).slice(0, maxItems);
+      if (picked.length === 0) return '';
+      const lines = picked.map((r) => `- \`obs:${r.id}\` [${r.type || 'note'}] ${truncateText(String(r.title || ''), 90)}: ${truncateText(String(r.narrative || '').replace(/\s+/g, ' '), 180)}`);
+      const block = truncateText(`[Memorix nền — ký ức liên quan prompt này]\n${lines.join('\n')}`, BG_BLOCK_MAX_CHARS);
+      if (sessionId && commit !== false) {
+        const pickedIds = picked.map((r) => Number(r.id));
+        updateSessionState({ cwd, sessionId, agent, dataDir }, (rec) => {
+          rec.servedObsIds = [...new Set([...(rec.servedObsIds || []), ...pickedIds])].slice(-50);
+        });
+      }
+      return block;
+    } finally {
+      try { db?.close?.(); } catch {}
+    }
+  } catch {
+    return '';
+  }
+}
+
 export async function recallProjectMemories({
   cwd = process.cwd(),
   prompt = '',
@@ -1335,10 +2408,12 @@ export async function recallProjectMemories({
   const started = Date.now();
   const isPostCompact = reason === 'post-compact';
   const isContextGap = reason === 'context-gap';
-  const effMaxMatched = maxMatched ?? (isPostCompact ? 5 : 4);
+  const postCompactFull = isPostCompact && ['1', 'true'].includes(String(process.env.MEMORIX_POST_COMPACT_FULL || '').trim().toLowerCase());
+  const pointerPostCompact = isPostCompact && !postCompactFull;
+  const effMaxMatched = maxMatched ?? (isPostCompact ? (pointerPostCompact ? 2 : 5) : 4);
   const effMaxRecent = maxRecent ?? (isPostCompact ? 0 : 4);
   const effMaxProfile = maxProfile ?? (isPostCompact ? 0 : 2);
-  const effMaxChars = maxChars ?? (isPostCompact ? 12500 : 2600);
+  const effMaxChars = maxChars ?? (isPostCompact ? (pointerPostCompact ? 3400 : 12500) : 2600);
   const effSessionId = String(sessionId || '').trim();
   const resolvedDataDir = getMemorixDataDir(dataDir);
   const dbPath = path.join(resolvedDataDir, 'memorix.db');
@@ -1372,9 +2447,10 @@ export async function recallProjectMemories({
   }
 
   try {
-    const checkpoint = (isPostCompact || reason === 'context-gap')
+    const rawCheckpoint = (isPostCompact || reason === 'context-gap')
       ? loadLatestCheckpoint({ resolvedDataDir, primaryId, projectIds, sessionId, agent, db })
       : null;
+    const checkpoint = rawCheckpoint ? normalizeSessionRecord(rawCheckpoint) : null;
 
     const cleanedFb = redactSecrets(cleanUserPromptText(String(fallbackTask || '')));
     const effFallbackTask = (!cleanedFb || isSyntheticPrompt(fallbackTask) || isCompactCommandPrompt(fallbackTask) || isTrivialPrompt(fallbackTask) || isContinuationPrompt(fallbackTask))
@@ -1598,10 +2674,13 @@ export async function recallProjectMemories({
           }
           return false;
         };
+        // `checkpoint.task` tracks the live activeTask (moved by captureRealPrompt each turn), so only
+        // `baseTask` identifies the task the checkpoint was saved for; compare task only for legacy records
+        // that predate baseTask.
         const sameAsCheckpointOrFallback = Boolean(
           normCleanPrompt
           && (matchesCheckpointText(checkpoint?.baseTask)
-            || matchesCheckpointText(checkpoint?.task)
+            || (!checkpoint?.baseTask && matchesCheckpointText(checkpoint?.task))
             || matchesCheckpointText(effFallbackTask))
         );
         const guidanceFilterTerms = guidanceFull;
@@ -1750,7 +2829,15 @@ export async function recallProjectMemories({
     const bodyBudget = Math.max(600, effMaxChars - reservedChars);
     let usedChars = 0;
 
-    if (checkpoint && checkpoint.summary) {
+    if (pointerPostCompact && checkpoint) {
+      // Pointer/core mode: only the bounded mandatory core block is injected; full summaries stay on disk/DB.
+      const core = renderCoreBlock(checkpoint, Math.min(CORE_BLOCK_MAX_CHARS, bodyBudget), { includeObsIds: savedObsRows.length === 0 });
+      if (core) {
+        bodySections.push('', ...core.split('\n'));
+        usedChars += core.length + 1;
+        hasCheckpointSection = true;
+      }
+    } else if (checkpoint && checkpoint.summary) {
       const cpHeading = '### Trạng thái phiên trước lúc compact';
       const cpMaxBudget = isContextGap
         ? Math.min(Math.floor(bodyBudget * 0.25), 560)
@@ -1815,7 +2902,26 @@ export async function recallProjectMemories({
     const matchedHeading = '### Liên quan đến yêu cầu hiện tại';
     let savedSec = null;
     let matchedSec = null;
-    if (isPostCompact) {
+    if (pointerPostCompact) {
+      // Background layer: compact 1-line index for saved observations (≤5) + at most 1-2 matched rows in ≤700 chars.
+      const idxRows = savedObsRows.slice(0, 5);
+      let idxCostUsed = 0;
+      if (idxRows.length > 0) {
+        const idxHeading = '### Ký ức phiên (chỉ số — memorix_detail khi cần)';
+        const idxLines = idxRows.map((r) => `- \`obs:${r.id}\` [${r.type || 'note'}] ${truncateText(String(r.title || ''), 70)}`);
+        const idxCost = idxHeading.length + idxLines.join('\n').length + 3;
+        if (bodyBudget - usedChars >= idxCost) {
+          bodySections.push('', idxHeading, ...idxLines);
+          usedChars += idxCost;
+          idxCostUsed = idxCost;
+          renderedSaved += idxLines.length;
+        }
+      }
+      // The whole background layer (index rows + matched rows) shares the 700-char cap.
+      const bgBudget = Math.min(Math.max(0, BG_BLOCK_MAX_CHARS - idxCostUsed), Math.max(0, bodyBudget - usedChars));
+      matchedSec = renderSection(matchedHeading, matched.slice(0, 2), 100, () => { renderedMatched += 1; }, bgBudget);
+      if (matchedSec) usedChars += matchedSec.cost;
+    } else if (isPostCompact) {
       // Reserve saved-observation budget first so long checkpoints + matched rows cannot starve full session memories.
       savedSec = renderSection(savedHeading, savedObsRows, 360, () => { renderedSaved += 1; }, 5000);
       if (savedSec) usedChars += savedSec.cost;

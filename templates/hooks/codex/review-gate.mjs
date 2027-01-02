@@ -3906,6 +3906,44 @@ async function evaluatePartialStopOutput({ accel, analysis, payload, transcriptP
   return null;
 }
 
+let _memorixLedgerModPromise = null;
+function loadMemorixLedgerMod() {
+  if (!_memorixLedgerModPromise) {
+    _memorixLedgerModPromise = (async () => {
+      for (const rel of ['./memorix-recall.mjs', '../hooks/memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+        try {
+          return await import(new URL(rel, import.meta.url).href);
+        } catch {}
+      }
+      return null;
+    })();
+  }
+  return _memorixLedgerModPromise;
+}
+
+async function hasOpenMechanicalLedgerForReview({ cwd, sessionId, agent }) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const mod = await loadMemorixLedgerMod();
+    if (mod.shouldYieldReviewGateToLedger) return Boolean(mod.shouldYieldReviewGateToLedger({ cwd, sessionId, agent }));
+    if (!mod?.hasOpenMechanicalLedger) return false;
+    return Boolean(mod.hasOpenMechanicalLedger({ cwd, sessionId, agent }));
+  } catch {
+    return false;
+  }
+}
+
+async function consumeMemorixLedgerBypassForReview({ cwd, sessionId, agent }) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const mod = await loadMemorixLedgerMod();
+    if (!mod?.consumeReviewGateBypassStopActive) return false;
+    return Boolean(mod.consumeReviewGateBypassStopActive({ cwd, sessionId, agent }));
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const cliOpts = parseReviewGateCliArgs(process.argv.slice(2));
   if ((cliOpts.preTool ? 1 : 0) + (cliOpts.run ? 1 : 0) + (cliOpts.postTool ? 1 : 0) + (cliOpts.clearCooldown ? 1 : 0) > 1) {
@@ -3953,7 +3991,20 @@ async function main() {
     return;
   }
 
-  if (payload.stop_hook_active === true) {
+  const ledgerCtx = {
+    cwd: payload.cwd || payload.workspace_root || payload.project_root || process.cwd(),
+    sessionId: String(payload.session_id || payload.sessionId || payload.conversation_id || payload.conversationId || ''),
+    agent: 'codex'
+  };
+  // Yield to Memorix commitment-ledger enforcement: do not spend a reviewer run while mechanical ledger items are still open.
+  if (await hasOpenMechanicalLedgerForReview(ledgerCtx)) {
+    process.stdout.write('{}\n');
+    return;
+  }
+  const ledgerBypassStopActive = payload.stop_hook_active === true
+    && await consumeMemorixLedgerBypassForReview(ledgerCtx);
+
+  if (payload.stop_hook_active === true && !ledgerBypassStopActive) {
     try {
       const transcriptPath = payload.transcript_path || payload.transcriptPath;
       const steps = getCurrentTurnSteps(transcriptPath);

@@ -4703,6 +4703,44 @@ async function runPreToolGuard() {
   })}\n`);
 }
 
+let _memorixLedgerModPromise = null;
+function loadMemorixLedgerMod() {
+  if (!_memorixLedgerModPromise) {
+    _memorixLedgerModPromise = (async () => {
+      for (const rel of ['./memorix-recall.mjs', '../hooks/memorix-recall.mjs', '../common/memorix-recall.mjs']) {
+        try {
+          return await import(new URL(rel, import.meta.url).href);
+        } catch {}
+      }
+      return null;
+    })();
+  }
+  return _memorixLedgerModPromise;
+}
+
+async function hasOpenMechanicalLedgerForReview({ cwd, sessionId, agent }) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const mod = await loadMemorixLedgerMod();
+    if (mod?.shouldYieldReviewGateToLedger) return Boolean(mod.shouldYieldReviewGateToLedger({ cwd, sessionId, agent }));
+    if (!mod?.hasOpenMechanicalLedger) return false;
+    return Boolean(mod.hasOpenMechanicalLedger({ cwd, sessionId, agent }));
+  } catch {
+    return false;
+  }
+}
+
+async function consumeMemorixLedgerBypassForReview({ cwd, sessionId, agent }) {
+  if (process.env.MEMORIX_LEDGER_ENABLED === '0') return false;
+  try {
+    const mod = await loadMemorixLedgerMod();
+    if (!mod?.consumeReviewGateBypassStopActive) return false;
+    return Boolean(mod.consumeReviewGateBypassStopActive({ cwd, sessionId, agent }));
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const cliOpts = parseReviewGateCliArgs(argv);
@@ -4745,11 +4783,29 @@ async function main() {
     return;
   }
 
+  // Yield to Memorix commitment-ledger enforcement before continuation/stop gating.
+  let ledgerBypass = false;
+  try {
+    const ledgerSessionId = String(payload.conversationId || payload.session_id || payload.sessionId || payload.conversation_id || '');
+    if (ledgerSessionId) {
+      const ledgerCtx = {
+        cwd: payload.cwd || payload.workspace_root || payload.project_root || process.cwd(),
+        sessionId: ledgerSessionId,
+        agent: 'antigravity'
+      };
+      if (await hasOpenMechanicalLedgerForReview(ledgerCtx)) {
+        process.stdout.write('{}\n');
+        return;
+      }
+      ledgerBypass = await consumeMemorixLedgerBypassForReview(ledgerCtx);
+    }
+  } catch {}
+
   // Allow multi-round fix -> re-review (including /goal) up to executionNum <= 6,
   // and always stop at executionNum >= 7 or when continuationActive has no executionNum.
   const execNum = Number(payload.executionNum);
   const allowContinuationRecheck = payload.continuationActive === true && Number.isInteger(execNum) && execNum >= 1 && execNum <= 6;
-  if ((payload.continuationActive === true && !allowContinuationRecheck) || (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL')) {
+  if ((payload.continuationActive === true && !allowContinuationRecheck && !ledgerBypass) || (payload.terminationReason && payload.terminationReason !== 'NO_TOOL_CALL')) {
     process.stdout.write('{}\n');
     return;
   }

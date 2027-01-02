@@ -479,6 +479,18 @@
           }
         },
         {
+          "whenMcp": "memorix",
+          "template": "hooks/claude/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/settings.json",
+            "event": "Stop",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
+            "timeout": 10
+          }
+        },
+        {
           "template": "hooks/claude/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
@@ -523,18 +535,6 @@
             "matcher": ".*memorix_.*",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event post",
-            "timeout": 5
-          }
-        },
-        {
-          "whenMcp": "memorix",
-          "template": "hooks/claude/memorix-gate.mjs",
-          "dest": "<dir>/hooks/memorix-gate.mjs",
-          "register": {
-            "file": "<dir>/settings.json",
-            "event": "Stop",
-            "shape": "claude",
-            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
             "timeout": 5
           }
         },
@@ -1077,6 +1077,18 @@
           }
         },
         {
+          "whenMcp": "memorix",
+          "template": "hooks/codex/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<dir>/hooks.json",
+            "event": "Stop",
+            "shape": "claude",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
+            "timeout": 10
+          }
+        },
+        {
           "template": "hooks/codex/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
@@ -1161,18 +1173,6 @@
             "matcher": ".*memorix_.*|apply_patch|write_file|edit_file|create_file|replace_file_content",
             "shape": "claude",
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event post",
-            "timeout": 5
-          }
-        },
-        {
-          "whenMcp": "memorix",
-          "template": "hooks/codex/memorix-gate.mjs",
-          "dest": "<dir>/hooks/memorix-gate.mjs",
-          "register": {
-            "file": "<dir>/hooks.json",
-            "event": "Stop",
-            "shape": "claude",
-            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
             "timeout": 5
           }
         },
@@ -1389,14 +1389,6 @@
           "comment": "DSH fix: ReplaceFileW -> rename() async (chống treo app). Rollback: xoá 3 dòng dưới."
         },
         {
-          "id": "review-gate",
-          "label": "Review Gate (Independent Reviewer read-only truoc khi ket thuc luot)",
-          "template": "dsh/local-plugins/review-gate.js",
-          "dest": "<dir>/local-plugins/review-gate.js",
-          "patch": "<profile>/cordis.patch.yml",
-          "comment": "Review Gate DSH plugin: reviewer doc lap read-only khi luot co file thay doi."
-        },
-        {
           "id": "memorix-gate",
           "label": "Memorix Gate (tu dong luu checkpoint truoc compact va recall sau compact)",
           "template": "dsh/local-plugins/memorix-gate.js",
@@ -1407,6 +1399,14 @@
             "<dir>/hooks/memorix-recall.mjs"
           ],
           "comment": "Memorix Gate DSH plugin: checkpoint truoc compact, recall sau compact/context-gap."
+        },
+        {
+          "id": "review-gate",
+          "label": "Review Gate (Independent Reviewer read-only truoc khi ket thuc luot)",
+          "template": "dsh/local-plugins/review-gate.js",
+          "dest": "<dir>/local-plugins/review-gate.js",
+          "patch": "<profile>/cordis.patch.yml",
+          "comment": "Review Gate DSH plugin: reviewer doc lap read-only khi luot co file thay doi."
         }
       ],
       "hooks": [
@@ -1718,6 +1718,19 @@
           }
         },
         {
+          "whenMcp": "memorix",
+          "template": "hooks/antigravity/memorix-gate.mjs",
+          "dest": "<dir>/hooks/memorix-gate.mjs",
+          "register": {
+            "file": "<geminiConfig>/hooks.json",
+            "name": "memorix-gate",
+            "shape": "antigravity",
+            "event": "Stop",
+            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
+            "timeout": 10
+          }
+        },
+        {
           "template": "hooks/antigravity/review-gate.mjs",
           "dest": "<dir>/hooks/review-gate.mjs",
           "register": {
@@ -1776,19 +1789,6 @@
             "shape": "antigravity",
             "event": "PostInvocation",
             "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event post",
-            "timeout": 5
-          }
-        },
-        {
-          "whenMcp": "memorix",
-          "template": "hooks/antigravity/memorix-gate.mjs",
-          "dest": "<dir>/hooks/memorix-gate.mjs",
-          "register": {
-            "file": "<geminiConfig>/hooks.json",
-            "name": "memorix-gate",
-            "shape": "antigravity",
-            "event": "Stop",
-            "command": "node \"<dirPath>/hooks/memorix-gate.mjs\" --event stop",
             "timeout": 5
           }
         },

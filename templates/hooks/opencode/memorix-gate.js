@@ -52,6 +52,18 @@ function isReadOnlyAgent(event) {
   return String(name).trim().toLowerCase() === 'advisor-readonly';
 }
 
+function extractLastAssistantText(messages) {
+  if (!Array.isArray(messages)) return '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m && m.role === 'assistant') {
+      const t = extractText(m.content ?? m.text ?? m.parts).trim();
+      if (t.length >= 20) return t;
+    }
+  }
+  return '';
+}
+
 function extractLastRealTaskFromMessages(event, recallMod) {
   if (!Array.isArray(event?.messages)) return '';
   for (let i = event.messages.length - 1; i >= 0; i--) {
@@ -275,7 +287,28 @@ export default Plugin.define({
         : /^(?:Stop hook blocked termination:|\[CHECK-IN REQUIRED\]|\[Review Gate\]|\[Memorix Gate\])/i.test(String(prompt || '').trim());
       if (isGateFollowUp) return;
 
+      const cwd = ctx?.location?.directory
+        || ctx?.location?.project?.directory
+        || event.cwd
+        || event.directory
+        || event.workspaceRoot
+        || process.cwd();
       const meta = getMeta(event.sessionID);
+      if (!meta.hydrated && recallMod?.readSessionState) {
+        meta.hydrated = true;
+        try {
+          const st = recallMod.readSessionState({ cwd, sessionId: event.sessionID, agent: 'opencode' });
+          if (st) {
+            if (st.sessionGoal) meta.goal = st.sessionGoal;
+            if (st.activeTask) meta.task = st.activeTask;
+            if (Array.isArray(st.userPrompts) && st.userPrompts.length > 0) meta.userPrompts = st.userPrompts.slice(-6);
+            if (Array.isArray(st.savedObsIds)) meta.savedObsIds = st.savedObsIds.slice(-20);
+            if (st.memorixSessionId) meta.memorixSessionId = st.memorixSessionId;
+            if (Array.isArray(st.editedFiles)) meta.files = st.editedFiles.slice(-15);
+            if (st.sessionStartedAt) meta.startedAt = st.sessionStartedAt;
+          }
+        } catch {}
+      }
       const isCompactPending = pendingCompact.has(event.sessionID);
       const isSynth = Boolean(prompt && (recallMod?.isSyntheticPrompt ? recallMod.isSyntheticPrompt(prompt) : SYNTHETIC_PROMPT_RE.test(prompt.trim())));
       if (isSynth && !isCompactPending) return;
@@ -288,12 +321,13 @@ export default Plugin.define({
       const trimmedPrompt = String(prompt || '').trim();
       if (trimmedPrompt && !isSynth && !recallMod?.isCompactCommandPrompt?.(trimmedPrompt) && !isTrivial && !isContinuation) {
         if (meta.pendingEpochReset) {
-          meta.goal = '';
+          // Post-compaction epoch reset must NOT erase the session goal or ledger.
           meta.userPrompts = [];
           meta.assistantNotes = [];
           meta.epochMessageFloor = Array.isArray(event?.messages) ? event.messages.length : 0;
           meta.epochAssistantCursor = meta.epochMessageFloor;
           meta.pendingEpochReset = false;
+          meta.pendingResetActivity = true;
         }
         meta.task = trimmedPrompt;
         if (!meta.goal) meta.goal = trimmedPrompt;
@@ -318,6 +352,35 @@ export default Plugin.define({
         lastGapKey.delete(event.sessionID);
       }
 
+      let anchorInfo = null;
+      if (trimmedPrompt && !isSynth && recallMod?.captureRealPrompt) {
+        try {
+          const lastUserMsg = (Array.isArray(event.messages) ? event.messages : [])
+            .slice()
+            .reverse()
+            .find((m) => m && m.role === 'user');
+          const stepTurnKey = String(lastUserMsg?.id || lastUserMsg?.info?.id || trimmedPrompt);
+          const cap = recallMod.captureRealPrompt({
+            cwd,
+            sessionId: event.sessionID,
+            agent: 'opencode',
+            prompt: trimmedPrompt,
+            assistantText: extractLastAssistantText(event.messages),
+            perStepMode: true,
+            turnKey: stepTurnKey
+          });
+          if (cap) {
+            let bg = '';
+            if (!cap.repeated && recallMod?.recallBackgroundForPrompt) {
+              try {
+                bg = await recallMod.recallBackgroundForPrompt({ cwd, sessionId: event.sessionID, prompt: trimmedPrompt, agent: 'opencode', commit: false });
+              } catch {}
+            }
+            anchorInfo = { anchor: cap.anchor, bg, repeated: Boolean(cap.repeated) };
+          }
+        } catch {}
+      }
+
       let reason = '';
       if (isCompactPending) {
         pendingCompact.delete(event.sessionID);
@@ -331,15 +394,15 @@ export default Plugin.define({
         lastGapKey.set(event.sessionID, promptKey);
         reason = 'context-gap';
       } else {
+        if (anchorInfo && !anchorInfo.repeated) {
+          const anchorText = [anchorInfo.anchor, anchorInfo.bg].filter(Boolean).join('\n');
+          if (anchorText && Array.isArray(event.system)) {
+            event.system.push({ type: 'text', text: anchorText });
+          }
+        }
         return;
       }
 
-      const cwd = ctx?.location?.directory
-        || ctx?.location?.project?.directory
-        || event.cwd
-        || event.directory
-        || event.workspaceRoot
-        || process.cwd();
       let text = '';
       let recalled = null;
       if (recallMod?.recallProjectMemories && process.env.MEMORIX_AUTO_RECALL !== '0') {
@@ -364,12 +427,16 @@ export default Plugin.define({
       }
       if (!text) {
         if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
-          return;
+          if (!(anchorInfo?.anchor && !anchorInfo.repeated)) return;
+          text = anchorInfo.anchor;
+          anchorInfo.anchor = '';
+        } else {
+          text = recallMod?.buildFallbackReminder
+            ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
+            : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
         }
-        text = recallMod?.buildFallbackReminder
-          ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
-          : '[Memorix] Đầu session mới: hãy gọi MCP tool `memorix_search({ query: "<từ khóa task>" })` (hybrid semantic + FTS5; hoặc thêm `quality: "fast"` nếu chỉ cần tra từ khóa nhanh) để nạp ngữ cảnh dự án.';
       }
+      if (anchorInfo?.anchor && !anchorInfo.repeated) text = text ? `${text}\n\n${anchorInfo.anchor}` : anchorInfo.anchor;
       remindedStart.add(event.sessionID);
       if (Array.isArray(event.system)) {
         event.system.push({ type: 'text', text });
@@ -380,6 +447,25 @@ export default Plugin.define({
       if (isReadOnlyAgent(event) || process.env.MEMORIX_GATE_ENABLED === '0' || process.env.REVIEW_GATE_READONLY === '1' || process.env.REVIEW_GATE_READONLY === 'true') return;
       if (event.status !== 'completed' || !event.sessionID) return;
       const tool = String(event.tool || '').toLowerCase();
+      {
+        const recallMod = await loadRecallMod();
+        const cwd = ctx?.location?.directory || ctx?.location?.project?.directory || event.cwd || process.cwd();
+        if (recallMod?.recordToolEvidence) {
+          try {
+            recallMod.recordToolEvidence({
+              cwd,
+              sessionId: event.sessionID,
+              agent: 'opencode',
+              tool: String(event.tool || ''),
+              input: event.input || event.args || event.arguments || null,
+              resultText: extractText(event.output ?? event.result ?? event.metadata?.output ?? event.error),
+              isError: event.isError === true || event.ok === false || event.status === 'failed' || event.status === 'error'
+                || (Number.isFinite(Number(event.exitCode)) && Number(event.exitCode) !== 0)
+                || (Number.isFinite(Number(event.metadata?.exitCode)) && Number(event.metadata.exitCode) !== 0)
+            });
+          } catch {}
+        }
+      }
       if (MEMORIX_ANY_RE.test(tool)) {
         if (MEMORIX_REF_RE.test(tool)) {
           const meta = getMeta(event.sessionID);
@@ -415,8 +501,10 @@ export default Plugin.define({
                 savedObsIds: meta.savedObsIds,
                 memorixSessionId: meta.memorixSessionId,
                 sessionStartedAt: meta.startedAt,
-                mergeExisting: true
+                mergeExisting: true,
+                resetActivity: Boolean(meta.pendingResetActivity)
               });
+              if (meta.pendingResetActivity) meta.pendingResetActivity = false;
             }
           }
         }
@@ -473,8 +561,10 @@ export default Plugin.define({
               savedObsIds: meta.savedObsIds,
               memorixSessionId: meta.memorixSessionId,
               sessionStartedAt: meta.startedAt,
-              mergeExisting: true
+              mergeExisting: true,
+              resetActivity: Boolean(meta.pendingResetActivity)
             });
+            if (meta.pendingResetActivity) meta.pendingResetActivity = false;
           }
         }
       }
@@ -486,6 +576,23 @@ export default Plugin.define({
         return;
       }
       if (Array.isArray(event.background) && event.background.length > 0) return;
+      {
+        const recallMod = await loadRecallMod();
+        const cwd = ctx?.location?.directory || ctx?.location?.project?.directory || event.cwd || process.cwd();
+        if (recallMod?.evaluateLedgerStop && event.sessionID) {
+          try {
+            const led = recallMod.evaluateLedgerStop({ cwd, sessionId: event.sessionID, agent: 'opencode', turnKey: 'idle' });
+            if (led?.block) {
+              await ctx.session.synthetic({ sessionID: event.sessionID, text: led.reason });
+              return;
+            }
+            if (led?.escalated && led.statusText) {
+              await ctx.session.synthetic({ sessionID: event.sessionID, text: led.statusText });
+              return;
+            }
+          } catch {}
+        }
+      }
       const st = editState.get(event.sessionID);
       if (!st || !st.dirty) return;
       if (st.blockedOnce) {

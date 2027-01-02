@@ -243,7 +243,8 @@ function getState(session) {
       lastCheckpointAt: 0,
       lastFilesSig: '',
       dirty: false,
-      blockedOnce: false
+      blockedOnce: false,
+      hydrated: false
     };
     states.set(key, state);
   }
@@ -251,6 +252,7 @@ function getState(session) {
 }
 
 function saveCheckpoint(state, reason, sourceEvent, extra = {}) {
+  const resetActivity = Boolean(state.pendingResetActivity);
   const promise = (async () => {
     const recallMod = await loadRecallMod();
     if (!recallMod?.saveCompactionCheckpoint) return null;
@@ -273,10 +275,14 @@ function saveCheckpoint(state, reason, sourceEvent, extra = {}) {
       sessionStartedAt: state.startedAt,
       mergeExisting: true,
       preserveTask: true,
+      resetActivity,
       ...extra
     }).catch(() => null);
   })();
   state.checkpointPromise = promise;
+  if (resetActivity) {
+    promise.finally(() => { state.pendingResetActivity = false; });
+  }
   return promise;
 }
 
@@ -344,6 +350,34 @@ async function maybeInjectRecall(state, session, decision, prompt, key) {
   }
   if (!isContextGap) state.lastGapKey = '';
 
+  const cwdForAnchor = state.cwd || session?.header?.cwd || process.cwd();
+  const sessionIdForAnchor = state.sessionId || String(session?.id || '');
+  let anchorInfo = null;
+  if (trimmedPrompt && !isSynth && sessionIdForAnchor && recallMod?.captureRealPrompt) {
+    try {
+      const lastAssistant = (state.assistantNotes || []).slice(-1)[0] || '';
+      const cap = recallMod.captureRealPrompt({
+        cwd: cwdForAnchor,
+        sessionId: sessionIdForAnchor,
+        agent: 'dsh',
+        prompt: trimmedPrompt,
+        assistantText: lastAssistant,
+        perStepMode: true,
+        turnKey: String(key || trimmedPrompt)
+      });
+      if (cap) {
+        if (cap.state?.sessionGoal) state.goal = cap.state.sessionGoal;
+        let bg = '';
+        if (!cap.repeated && recallMod?.recallBackgroundForPrompt) {
+          try {
+            bg = await recallMod.recallBackgroundForPrompt({ cwd: cwdForAnchor, sessionId: sessionIdForAnchor, prompt: trimmedPrompt, agent: 'dsh', commit: false });
+          } catch {}
+        }
+        anchorInfo = { anchor: cap.anchor, bg, repeated: Boolean(cap.repeated) };
+      }
+    } catch {}
+  }
+
   let reason = '';
   if (state.pendingCompact) {
     state.pendingCompact = false;
@@ -356,6 +390,12 @@ async function maybeInjectRecall(state, session, decision, prompt, key) {
     state.lastGapKey = key;
     reason = 'context-gap';
   } else {
+    if (anchorInfo && !anchorInfo.repeated) {
+      const anchorText = [anchorInfo.anchor, anchorInfo.bg].filter(Boolean).join('\n');
+      if (anchorText) {
+        return { ...decision, messages: [...decision.messages, makeNoticeMessage(anchorText, 'goal')] };
+      }
+    }
     return decision;
   }
 
@@ -380,25 +420,33 @@ async function maybeInjectRecall(state, session, decision, prompt, key) {
         reason,
         sessionId: state.sessionId || String(session?.id || ''),
         agent: 'dsh',
-        ...(reason === 'post-compact' ? { maxChars: POST_COMPACT_RECALL_MAX_CHARS } : {})
+        ...(reason === 'post-compact' && (process.env.MEMORIX_POST_COMPACT_FULL === '1' || process.env.MEMORIX_POST_COMPACT_FULL === 'true')
+          ? { maxChars: POST_COMPACT_RECALL_MAX_CHARS }
+          : {})
       });
       if (recalled?.ok && recalled.text) text = recalled.text;
     } catch {}
   }
   if (!text) {
-    if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') return decision;
-    text = recallMod?.buildFallbackReminder
-      ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
-      : '[Memorix] Hãy gọi MCP tool `memorix_search` để nạp ngữ cảnh dự án.';
+    if (reason === 'post-compact' && recalled && !recalled.ok && recalled.reason === 'empty') {
+      if (!(anchorInfo?.anchor && !anchorInfo.repeated)) return decision;
+      text = anchorInfo.anchor;
+      anchorInfo.anchor = '';
+    } else {
+      text = recallMod?.buildFallbackReminder
+        ? recallMod.buildFallbackReminder({ reason, includeAppBindHint: false })
+        : '[Memorix] Hãy gọi MCP tool `memorix_search` để nạp ngữ cảnh dự án.';
+    }
   }
+  if (anchorInfo?.anchor && !anchorInfo.repeated) text = `${text}\n\n${anchorInfo.anchor}`;
   state.seenStart = true;
   return { ...decision, messages: [...decision.messages, makeNoticeMessage(text, reason)] };
 }
 
-function recordToolResult(ctx, exec, result) {
+async function recordToolResult(ctx, exec, result) {
   const agent = exec?.agent;
   const session = agent?.session;
-  if (!session || result?.isError) return;
+  if (!session) return;
   if (isDisabledGate()) return;
   const toolName = String(exec?.name || '');
   const state = getState(session);
@@ -407,6 +455,24 @@ function recordToolResult(ctx, exec, result) {
   if (currentCwd) state.cwd = currentCwd;
   if (!state.tools.includes(toolName)) state.tools.push(toolName);
 
+  // Persist passive verification evidence (edits/commands + exit codes) for ALL tools, including shell failures.
+  try {
+    const recallMod = await loadRecallMod();
+    const sessionId = state.sessionId || String(session.id || '');
+    if (recallMod?.recordToolEvidence && sessionId) {
+      recallMod.recordToolEvidence({
+        cwd: state.cwd || process.cwd(),
+        sessionId,
+        agent: 'dsh',
+        tool: toolName,
+        input: exec?.arguments ?? exec?.input ?? exec?.args ?? exec?.parameters ?? null,
+        resultText: extractText(result?.content ?? result?.value ?? result),
+        isError: result?.isError === true
+      });
+    }
+  } catch {}
+
+  if (result?.isError) return;
   if (isMemorixTool(toolName)) {
     const normalized = normalizeMemorixToolName(toolName);
     if (MEMORIX_SAVE_TOOLS.has(normalized)) {
@@ -437,8 +503,6 @@ function recordToolResult(ctx, exec, result) {
     }).catch(() => {});
     return;
   }
-
-  if (SHELL_TOOLS.has(toolName)) return;
 
   const paths = extractToolPaths(exec);
   if (paths.length === 0) return;
@@ -505,16 +569,33 @@ export function apply(ctx) {
           && !(recallMod?.isGateFollowUpPrompt?.(prompt));
         if (isRealTask) {
           if (prepared.state.pendingEpochReset) {
+            // Post-compaction epoch reset must NOT erase the session goal or ledger.
             const messagesLen = Array.isArray(payload?.messages) ? payload.messages.length : 0;
-            prepared.state.goal = '';
             prepared.state.userPrompts = [];
             prepared.state.assistantNotes = [];
             prepared.state.epochMessageFloor = messagesLen;
             prepared.state.epochAssistantCursor = messagesLen;
             prepared.state.pendingEpochReset = false;
+            prepared.state.pendingResetActivity = true;
           }
           prepared.state.task = prompt;
           recordUserPrompt(prepared.state, prompt);
+        }
+        if (!prepared.state.hydrated && recallMod?.readSessionState) {
+          prepared.state.hydrated = true;
+          try {
+            const sessionId = prepared.state.sessionId || String(prepared.session?.id || '');
+            const st = recallMod.readSessionState({ cwd: prepared.state.cwd || process.cwd(), sessionId, agent: 'dsh' });
+            if (st) {
+              if (st.sessionGoal) prepared.state.goal = st.sessionGoal;
+              if (st.activeTask) prepared.state.task = st.activeTask;
+              if (Array.isArray(st.userPrompts) && st.userPrompts.length > 0) prepared.state.userPrompts = st.userPrompts.slice(-6);
+              if (Array.isArray(st.editedFiles)) prepared.state.editedFiles = st.editedFiles.slice(-15);
+              if (Array.isArray(st.savedObsIds)) prepared.state.savedObsIds = st.savedObsIds.slice(-20);
+              if (st.memorixSessionId) prepared.state.memorixSessionId = st.memorixSessionId;
+              if (st.sessionStartedAt) prepared.state.startedAt = st.sessionStartedAt;
+            }
+          } catch {}
         }
       }
       if (prepared) collectNewAssistantNotes(prepared.state, payload);
@@ -527,8 +608,8 @@ export function apply(ctx) {
       return decision;
     }
   });
-  ctx.on('tools/result', (exec, result) => {
-    try { recordToolResult(ctx, exec, result); } catch {}
+  ctx.on('tools/result', async (exec, result) => {
+    try { await recordToolResult(ctx, exec, result); } catch {}
   });
   ctx.on('session/event', (session, event) => {
     try { handleSessionEvent(ctx, session, event); } catch {}
@@ -545,6 +626,22 @@ export function apply(ctx) {
       const state = getState(payload.agent.session);
       const turnNotes = collectAssistantNotes(payload);
       if (turnNotes.length > 0) state.assistantNotes = mergeAssistantNotes(state.assistantNotes, turnNotes);
+      const recallMod = await loadRecallMod();
+      const sessionId = state.sessionId || String(payload.agent.session?.id || '');
+      const cwd = state.cwd || payload.agent.session?.header?.cwd || process.cwd();
+      if (recallMod?.evaluateLedgerStop && sessionId) {
+        try {
+          const led = recallMod.evaluateLedgerStop({ cwd, sessionId, agent: 'dsh', turnKey: 'turn-stop' });
+          if (led?.block) {
+            try { payload.agent?.steer?.(makeNoticeMessage(led.reason, 'ledger')); } catch {}
+            return;
+          }
+          if (led?.escalated && led.statusText) {
+            try { payload.agent?.steer?.(makeNoticeMessage(led.statusText, 'ledger')); } catch {}
+            return;
+          }
+        } catch {}
+      }
       await remindUnsaved(state, payload.agent);
     } catch {}
   });
